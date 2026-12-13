@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -1739,6 +1740,19 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 			var decoded uint64
 			for _, section := range image.Sections {
 				n := uint64(max(section.RawBytes, section.Length))
+				var v2Entries uint64
+				var isV2Dict bool
+				if section.Kind == typedcolumn.ColumnPartImageSectionDictionaries {
+					if v2Raw, v2Count, ok, verr := nativeTypedIndexedDictionarySectionBounds(asset, section); verr != nil {
+						return verr
+					} else if ok {
+						isV2Dict = true
+						if v2Raw > n {
+							n = v2Raw
+						}
+						v2Entries = v2Count
+					}
+				}
 				if e = nativeTypedCheckedAdd(&decoded, n); e != nil {
 					return e
 				}
@@ -1753,11 +1767,20 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 				if section.Kind == typedcolumn.ColumnPartImageSectionDictionaries {
 					typedStringBytes = max(typedStringBytes, n)
 					if shape != nil {
-						minimum := uint64(12)
-						if section.Encoding == typedcolumn.EncodingDictionaryDense {
-							minimum = 4
+						var slots uint64
+						if isV2Dict {
+							slots = v2Entries
+							if e = nativeTypedCheckedAdd(&slots, n/8); e != nil {
+								return e
+							}
+						} else {
+							minimum := uint64(12)
+							if section.Encoding == typedcolumn.EncodingDictionaryDense {
+								minimum = 4
+							}
+							slots = n/minimum + n/8
 						}
-						if e = nativeTypedCheckedAdd(&shape.dictionarySlots, n/minimum+n/8); e != nil {
+						if e = nativeTypedCheckedAdd(&shape.dictionarySlots, slots); e != nil {
 							return e
 						}
 					}
@@ -1795,4 +1818,111 @@ func nativeTypedFamilyReadCapacity(meta CollectionMeta, snapshot *backenddb.Snap
 		}
 	}
 	return extra, typedJSON, nil
+}
+
+// nativeTypedIndexedDictionarySectionBounds inspects a v2 per-column indexed
+// dictionary section's uncompressed index table (without decompressing any
+// column blocks) and returns the total uncompressed byte bound (index header +
+// sum of per-column raw_len) and total entry count across all columns.
+func nativeTypedIndexedDictionarySectionBounds(asset []byte, section typedcolumn.ColumnPartImageSection) (uint64, uint64, bool, error) {
+	if section.Encoding != typedcolumn.EncodingDictionaryDense || section.Compression != typedcolumn.CompressionNone {
+		return 0, 0, false, nil
+	}
+	if section.Offset < 0 || section.Length < 12 || section.Offset > len(asset) || section.Length > len(asset)-section.Offset {
+		return 0, 0, false, nil
+	}
+	payload := asset[section.Offset : section.Offset+section.Length]
+	if binary.LittleEndian.Uint32(payload[0:4]) != columnMetaDictDenseMagic {
+		return 0, 0, false, nil
+	}
+	version := binary.LittleEndian.Uint16(payload[4:6])
+	if version != columnMetaDictIndexedVersion {
+		return 0, 0, false, nil
+	}
+	if binary.LittleEndian.Uint16(payload[6:8]) != 0 {
+		return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary reserved header is non-zero")
+	}
+	count := binary.LittleEndian.Uint32(payload[8:12])
+	off := 12
+	if uint64(count)*columnMetaDictIndexedMinEntryBytes > uint64(len(payload)-off) {
+		return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary count=%d exceeds section bytes=%d", count, len(payload)-off)
+	}
+	var totalRaw uint64
+	var totalEntries uint64
+	var expectedBlockOffs []uint64
+	var blockCompLens []uint64
+	if count > 0 {
+		expectedBlockOffs = make([]uint64, 0, int(count))
+		blockCompLens = make([]uint64, 0, int(count))
+	}
+	for i := uint32(0); i < count; i++ {
+		if len(payload)-off < 4 {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary truncated name length")
+		}
+		nameLen := binary.LittleEndian.Uint32(payload[off : off+4])
+		off += 4
+		if uint64(nameLen) > uint64(len(payload)-off) {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary name length=%d exceeds remaining=%d", nameLen, len(payload)-off)
+		}
+		off += int(nameLen)
+		if len(payload)-off < 32 {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary truncated entry header")
+		}
+		entryCount := binary.LittleEndian.Uint32(payload[off : off+4])
+		flags := binary.LittleEndian.Uint16(payload[off+4 : off+6])
+		codecU16 := binary.LittleEndian.Uint16(payload[off+6 : off+8])
+		blockOff := binary.LittleEndian.Uint64(payload[off+8 : off+16])
+		compLen := binary.LittleEndian.Uint64(payload[off+16 : off+24])
+		rawLen := binary.LittleEndian.Uint64(payload[off+24 : off+32])
+		off += 32
+
+		if flags&^columnMetaDictIndexedFlagDense != 0 {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary unsupported flags=0x%x", flags)
+		}
+		if codecU16 > math.MaxUint8 {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary unsupported codec=%d", codecU16)
+		}
+		codec := typedcolumn.Compression(codecU16)
+		switch codec {
+		case typedcolumn.CompressionNone,
+			typedcolumn.CompressionSnappy,
+			typedcolumn.CompressionLZ4,
+			typedcolumn.CompressionZSTD,
+			typedcolumn.CompressionMinLZ:
+		default:
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary unsupported codec=%s", codec)
+		}
+		if codec == typedcolumn.CompressionNone {
+			if compLen != rawLen {
+				return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary uncompressed len=%d raw=%d mismatch", compLen, rawLen)
+			}
+		} else if compLen == 0 || rawLen == 0 {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary compressed/raw len=(%d,%d) invalid", compLen, rawLen)
+		}
+		if err := nativeTypedCheckedAdd(&totalRaw, rawLen); err != nil {
+			return 0, 0, false, err
+		}
+		if err := nativeTypedCheckedAdd(&totalEntries, uint64(entryCount)); err != nil {
+			return 0, 0, false, err
+		}
+		expectedBlockOffs = append(expectedBlockOffs, blockOff)
+		blockCompLens = append(blockCompLens, compLen)
+	}
+	cursor := uint64(off)
+	for i := range expectedBlockOffs {
+		if expectedBlockOffs[i] != cursor {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary block[%d] offset=%d want %d", i, expectedBlockOffs[i], cursor)
+		}
+		if blockCompLens[i] > uint64(len(payload))-cursor {
+			return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary block[%d] exceeds section length", i)
+		}
+		cursor += blockCompLens[i]
+	}
+	if cursor != uint64(len(payload)) {
+		return 0, 0, false, fmt.Errorf("collections: native typed v2 dictionary trailing bytes=%d", uint64(len(payload))-cursor)
+	}
+	if err := nativeTypedCheckedAdd(&totalRaw, uint64(off)); err != nil {
+		return 0, 0, false, err
+	}
+	return totalRaw, totalEntries, true, nil
 }

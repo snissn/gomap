@@ -979,14 +979,17 @@ func matchWildcardRunes(s, p []rune) bool {
 }
 
 const (
-	columnMetaDictDenseMagic          uint32 = 0x54434944 // "DICT", little-endian
-	columnMetaDictDenseVersion        uint16 = 1
-	columnMetaMaxDictSectionRawBytes         = 256 << 20
-	columnMetaMaxDictStringBytes             = 1 << 20
-	columnMetaDictStreamBufBytes             = 64 << 10
-	columnMetaDictScratchMaxKeepBytes        = 16 << 20
-	columnMetaStringCacheMaxEntries          = 4096
-	columnMetaStringCacheMaxValBytes         = 4096
+	columnMetaDictDenseMagic           uint32 = 0x54434944 // "DICT", little-endian
+	columnMetaDictDenseVersion         uint16 = 1
+	columnMetaDictIndexedVersion       uint16 = 2
+	columnMetaDictIndexedFlagDense     uint16 = 1 << 0
+	columnMetaDictIndexedMinEntryBytes        = 36
+	columnMetaMaxDictSectionRawBytes          = 256 << 20
+	columnMetaMaxDictStringBytes              = 1 << 20
+	columnMetaDictStreamBufBytes              = 64 << 10
+	columnMetaDictScratchMaxKeepBytes         = 16 << 20
+	columnMetaStringCacheMaxEntries           = 4096
+	columnMetaStringCacheMaxValBytes          = 4096
 )
 
 type columnMetaStringMinMax struct {
@@ -1181,7 +1184,7 @@ func extractColumnPartStringDictMinMax(
 		if len(payload) != rawBytes {
 			return fmt.Errorf("dictionaries section bytes=%d want raw bytes=%d", len(payload), rawBytes)
 		}
-		return scanColumnMetaDictBytes(payload, sec.Encoding, wantIdx, out)
+		return scanColumnMetaDictBytes(payload, sec.Encoding, wantIdx, out, ws)
 	case typedcolumn.CompressionZSTD:
 		return scanColumnMetaDictZSTDStream(payload, rawBytes, sec.Encoding, wantIdx, out, ws)
 	case typedcolumn.CompressionMinLZ:
@@ -1205,7 +1208,7 @@ func extractColumnPartStringDictMinMax(
 			ws.trimDictScratch()
 			return fmt.Errorf("dictionaries minlz decoded length=%d want=%d", len(decoded), rawBytes)
 		}
-		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out)
+		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out, nil)
 		ws.trimDictScratch()
 		return err
 	case typedcolumn.CompressionSnappy:
@@ -1226,7 +1229,7 @@ func extractColumnPartStringDictMinMax(
 			ws.trimDictScratch()
 			return fmt.Errorf("dictionaries snappy decoded length=%d want=%d", len(decoded), rawBytes)
 		}
-		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out)
+		err = scanColumnMetaDictBytes(decoded, sec.Encoding, wantIdx, out, nil)
 		ws.trimDictScratch()
 		return err
 	case typedcolumn.CompressionLZ4:
@@ -1240,7 +1243,7 @@ func extractColumnPartStringDictMinMax(
 			ws.trimDictScratch()
 			return fmt.Errorf("dictionaries lz4 decoded length=%d want=%d", n, rawBytes)
 		}
-		err = scanColumnMetaDictBytes(dst[:n], sec.Encoding, wantIdx, out)
+		err = scanColumnMetaDictBytes(dst[:n], sec.Encoding, wantIdx, out, nil)
 		ws.trimDictScratch()
 		return err
 	default:
@@ -1268,6 +1271,7 @@ func scanColumnMetaDictBytes(
 	encoding typedcolumn.Encoding,
 	wantIdx map[string]int,
 	out []columnMetaStringMinMax,
+	ws *columnMetaWorkerScratch,
 ) error {
 	off := 0
 	isDense := encoding == typedcolumn.EncodingDictionaryDense
@@ -1280,12 +1284,15 @@ func scanColumnMetaDictBytes(
 			return fmt.Errorf("invalid dense dictionary magic 0x%x", magic)
 		}
 		version := binary.LittleEndian.Uint16(data[4:6])
-		if version != columnMetaDictDenseVersion {
-			return fmt.Errorf("unsupported dense dictionary version %d", version)
-		}
 		reserved := binary.LittleEndian.Uint16(data[6:8])
 		if reserved != 0 {
 			return fmt.Errorf("dense dictionary reserved=%d want 0", reserved)
+		}
+		if version == columnMetaDictIndexedVersion {
+			return scanColumnMetaDictIndexedV2(data, wantIdx, out, ws)
+		}
+		if version != columnMetaDictDenseVersion {
+			return fmt.Errorf("unsupported dense dictionary version %d", version)
 		}
 		off = 8
 	}
@@ -1420,6 +1427,298 @@ func scanColumnMetaDictBytes(
 		return fmt.Errorf("trailing %d bytes in dictionary section", len(data)-off)
 	}
 	return nil
+}
+
+type columnMetaDictIndexedEntry struct {
+	name          string
+	entryCount    uint32
+	flags         uint16
+	codec         typedcolumn.Compression
+	offset        int
+	compressedLen int
+	rawLen        int
+}
+
+func scanColumnMetaDictIndexedV2(
+	data []byte,
+	wantIdx map[string]int,
+	out []columnMetaStringMinMax,
+	ws *columnMetaWorkerScratch,
+) error {
+	if len(data) < 12 {
+		return fmt.Errorf("truncated indexed dictionary header")
+	}
+	count := binary.LittleEndian.Uint32(data[8:12])
+	off := 12
+	if uint64(count)*columnMetaDictIndexedMinEntryBytes > uint64(len(data)-off) {
+		return fmt.Errorf("indexed dictionary count=%d exceeds remaining bytes=%d", count, len(data)-off)
+	}
+	entries := make([]columnMetaDictIndexedEntry, 0, int(count))
+	seenNames := make(map[string]struct{}, int(count))
+	for idx := uint32(0); idx < count; idx++ {
+		if len(data)-off < 4 {
+			return fmt.Errorf("truncated indexed dictionary column name length")
+		}
+		nameLen := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		if uint64(nameLen) > columnMetaMaxDictStringBytes || uint64(nameLen) > uint64(len(data)-off) {
+			return fmt.Errorf("invalid indexed dictionary column name length=%d", nameLen)
+		}
+		name := string(data[off : off+int(nameLen)])
+		off += int(nameLen)
+		if _, exists := seenNames[name]; exists {
+			return fmt.Errorf("duplicate indexed dictionary column %q", name)
+		}
+		seenNames[name] = struct{}{}
+		if len(data)-off < 32 {
+			return fmt.Errorf("truncated indexed dictionary table entry for %q", name)
+		}
+		entryCount := binary.LittleEndian.Uint32(data[off : off+4])
+		flags := binary.LittleEndian.Uint16(data[off+4 : off+6])
+		codecU16 := binary.LittleEndian.Uint16(data[off+6 : off+8])
+		blockOffU64 := binary.LittleEndian.Uint64(data[off+8 : off+16])
+		compLenU64 := binary.LittleEndian.Uint64(data[off+16 : off+24])
+		rawLenU64 := binary.LittleEndian.Uint64(data[off+24 : off+32])
+		off += 32
+
+		if flags&^columnMetaDictIndexedFlagDense != 0 {
+			return fmt.Errorf("indexed dictionary %q unsupported flags=0x%x", name, flags)
+		}
+		if codecU16 > math.MaxUint8 {
+			return fmt.Errorf("indexed dictionary %q unsupported compression code=%d", name, codecU16)
+		}
+		codec := typedcolumn.Compression(codecU16)
+		switch codec {
+		case typedcolumn.CompressionNone,
+			typedcolumn.CompressionSnappy,
+			typedcolumn.CompressionLZ4,
+			typedcolumn.CompressionZSTD,
+			typedcolumn.CompressionMinLZ:
+		default:
+			return fmt.Errorf("indexed dictionary %q unsupported compression=%s", name, codec)
+		}
+		if blockOffU64 > uint64(math.MaxInt) || compLenU64 > uint64(math.MaxInt) || rawLenU64 > uint64(math.MaxInt) {
+			return fmt.Errorf("indexed dictionary %q lengths exceed host int", name)
+		}
+		blockOff := int(blockOffU64)
+		compLen := int(compLenU64)
+		rawLen := int(rawLenU64)
+		if codec == typedcolumn.CompressionNone {
+			if compLen != rawLen {
+				return fmt.Errorf("indexed dictionary %q uncompressed len=%d raw=%d mismatch", name, compLen, rawLen)
+			}
+		} else {
+			if compLen == 0 || rawLen == 0 {
+				return fmt.Errorf("indexed dictionary %q compressed/raw len=(%d,%d) invalid", name, compLen, rawLen)
+			}
+			if rawLen > columnMetaMaxDictSectionRawBytes {
+				return fmt.Errorf("indexed dictionary %q raw bytes=%d exceeds max=%d", name, rawLen, columnMetaMaxDictSectionRawBytes)
+			}
+		}
+		entryMinBytes := uint64(12)
+		if flags&columnMetaDictIndexedFlagDense != 0 {
+			entryMinBytes = 4
+		}
+		if uint64(entryCount)*entryMinBytes > uint64(rawLen) {
+			return fmt.Errorf("indexed dictionary %q entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+		}
+		entries = append(entries, columnMetaDictIndexedEntry{
+			name:          name,
+			entryCount:    entryCount,
+			flags:         flags,
+			codec:         codec,
+			offset:        blockOff,
+			compressedLen: compLen,
+			rawLen:        rawLen,
+		})
+	}
+	expectedOff := off
+	for _, entry := range entries {
+		if entry.offset != expectedOff {
+			return fmt.Errorf("indexed dictionary %q offset=%d want %d", entry.name, entry.offset, expectedOff)
+		}
+		if entry.compressedLen > len(data)-expectedOff {
+			return fmt.Errorf("indexed dictionary %q offset=%d len=%d exceeds section bytes=%d", entry.name, entry.offset, entry.compressedLen, len(data))
+		}
+		expectedOff += entry.compressedLen
+	}
+	if expectedOff != len(data) {
+		return fmt.Errorf("trailing %d bytes in indexed dictionary section", len(data)-expectedOff)
+	}
+
+	var localWS columnMetaWorkerScratch
+	if ws == nil {
+		ws = &localWS
+		defer localWS.close()
+	}
+
+	for _, entry := range entries {
+		colIdx, wanted := wantIdx[entry.name]
+		if !wanted {
+			continue
+		}
+		out[colIdx].found = true
+		if entry.rawLen == 0 {
+			if entry.codec != typedcolumn.CompressionNone || entry.compressedLen != 0 || entry.entryCount != 0 {
+				return fmt.Errorf("indexed dictionary %q empty block invalid codec=%s comp=%d entries=%d", entry.name, entry.codec, entry.compressedLen, entry.entryCount)
+			}
+			continue
+		}
+		payload := data[entry.offset : entry.offset+entry.compressedLen]
+		blockBytes, err := decompressColumnMetaDictV2Block(entry.name, payload, entry.codec, entry.rawLen, ws)
+		if err != nil {
+			ws.trimDictScratch()
+			return err
+		}
+		isDense := entry.flags&columnMetaDictIndexedFlagDense != 0
+		blockOff := 0
+		var hasVal bool
+		var minB, maxB []byte
+		if isDense {
+			for j := uint32(0); j < entry.entryCount; j++ {
+				if len(blockBytes)-blockOff < 4 {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed dense dictionary %q string length", entry.name)
+				}
+				sLen := binary.LittleEndian.Uint32(blockBytes[blockOff : blockOff+4])
+				blockOff += 4
+				if uint64(sLen) > uint64(len(blockBytes)-blockOff) {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed dense dictionary %q string payload", entry.name)
+				}
+				s := blockBytes[blockOff : blockOff+int(sLen)]
+				blockOff += int(sLen)
+				if !hasVal {
+					minB, maxB, hasVal = s, s, true
+				} else if bytes.Compare(s, minB) < 0 {
+					minB = s
+				} else if bytes.Compare(s, maxB) > 0 {
+					maxB = s
+				}
+			}
+		} else {
+			for j := uint32(0); j < entry.entryCount; j++ {
+				if len(blockBytes)-blockOff < 12 {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed sparse dictionary %q entry", entry.name)
+				}
+				code := int64(binary.LittleEndian.Uint64(blockBytes[blockOff : blockOff+8]))
+				if code < 0 {
+					ws.trimDictScratch()
+					return fmt.Errorf("negative dictionary code %d in %q", code, entry.name)
+				}
+				blockOff += 8
+				sLen := binary.LittleEndian.Uint32(blockBytes[blockOff : blockOff+4])
+				blockOff += 4
+				if uint64(sLen) > uint64(len(blockBytes)-blockOff) {
+					ws.trimDictScratch()
+					return fmt.Errorf("truncated indexed sparse dictionary %q string payload", entry.name)
+				}
+				s := blockBytes[blockOff : blockOff+int(sLen)]
+				blockOff += int(sLen)
+				if !hasVal {
+					minB, maxB, hasVal = s, s, true
+				} else if bytes.Compare(s, minB) < 0 {
+					minB = s
+				} else if bytes.Compare(s, maxB) > 0 {
+					maxB = s
+				}
+			}
+		}
+		if blockOff != len(blockBytes) {
+			ws.trimDictScratch()
+			return fmt.Errorf("trailing %d bytes in indexed dictionary block %q", len(blockBytes)-blockOff, entry.name)
+		}
+		if hasVal {
+			out[colIdx].hasValue = true
+			out[colIdx].minStr = string(minB)
+			out[colIdx].maxStr = string(maxB)
+		}
+		ws.trimDictScratch()
+	}
+	return nil
+}
+
+func decompressColumnMetaDictV2Block(
+	name string,
+	payload []byte,
+	codec typedcolumn.Compression,
+	rawLen int,
+	ws *columnMetaWorkerScratch,
+) ([]byte, error) {
+	switch codec {
+	case typedcolumn.CompressionNone:
+		if len(payload) != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q bytes=%d want raw bytes=%d", name, len(payload), rawLen)
+		}
+		return payload, nil
+	case typedcolumn.CompressionZSTD:
+		if ws.zstdState == nil {
+			st, err := getColumnMetaZSTDStreamState()
+			if err != nil {
+				return nil, fmt.Errorf("indexed dictionary %q zstd reader: %w", name, err)
+			}
+			ws.zstdState = st
+		}
+		dst := ws.allocDictScratch(rawLen + zstdDecodeFastSlack)
+		decoded, err := ws.zstdState.dec.DecodeAll(payload, dst[:0])
+		if err != nil {
+			return nil, fmt.Errorf("indexed dictionary %q zstd decode: %w", name, err)
+		}
+		if len(decoded) != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q zstd decoded length=%d want=%d", name, len(decoded), rawLen)
+		}
+		return decoded, nil
+	case typedcolumn.CompressionMinLZ:
+		isMLZ, decodedLen, err := minlz.IsMinLZ(payload)
+		if err != nil {
+			return nil, fmt.Errorf("indexed dictionary %q minlz decoded length: %w", name, err)
+		}
+		if !isMLZ {
+			return nil, fmt.Errorf("indexed dictionary %q minlz payload is not valid minlz", name)
+		}
+		if decodedLen != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q minlz decoded length=%d want=%d", name, decodedLen, rawLen)
+		}
+		dst := ws.allocDictScratch(rawLen)
+		decoded, err := minlz.Decode(dst, payload)
+		if err != nil {
+			return nil, fmt.Errorf("indexed dictionary %q minlz decode: %w", name, err)
+		}
+		if len(decoded) != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q minlz decoded length=%d want=%d", name, len(decoded), rawLen)
+		}
+		return decoded, nil
+	case typedcolumn.CompressionSnappy:
+		decodedLen, err := s2.DecodedLen(payload)
+		if err != nil {
+			return nil, fmt.Errorf("indexed dictionary %q snappy decoded length: %w", name, err)
+		}
+		if decodedLen != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q snappy decoded length=%d want=%d", name, decodedLen, rawLen)
+		}
+		dst := ws.allocDictScratch(rawLen)
+		decoded, err := s2.Decode(dst, payload)
+		if err != nil {
+			return nil, fmt.Errorf("indexed dictionary %q snappy decode: %w", name, err)
+		}
+		if len(decoded) != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q snappy decoded length=%d want=%d", name, len(decoded), rawLen)
+		}
+		return decoded, nil
+	case typedcolumn.CompressionLZ4:
+		dst := ws.allocDictScratch(rawLen)
+		n, err := lz4.UncompressBlock(payload, dst)
+		if err != nil {
+			return nil, fmt.Errorf("indexed dictionary %q lz4 decode: %w", name, err)
+		}
+		if n != rawLen {
+			return nil, fmt.Errorf("indexed dictionary %q lz4 decoded length=%d want=%d", name, n, rawLen)
+		}
+		return dst[:n], nil
+	default:
+		return nil, fmt.Errorf("indexed dictionary %q compression=%s is unsupported", name, codec)
+	}
 }
 
 type columnMetaDictStreamCursor struct {

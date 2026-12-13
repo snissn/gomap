@@ -3372,7 +3372,12 @@ compression policy.
 
 When `ColumnPartImageOptions.PerColumnDictionaryBlocks` is enabled, writers
 persist `dictionaries` with encoding `dictionary_dense`, outer section
-compression `none` (`RawBytes == Length`), and `version = 2`:
+compression `none` (`RawBytes == Length`), and `version = 2`. By default,
+`TreeDB/collections` publication (`typed_column_publication.go`) enables
+`PerColumnDictionaryBlocks: true` when publishing `typed_column_part` images
+with 2 or more non-metadata data dictionary columns, while single-dictionary-column
+parts remain on the version 1 monolithic layout to avoid per-column index
+overhead:
 
 ```text
 u32 magic = 0x54434944  // "DICT" little-endian bytes

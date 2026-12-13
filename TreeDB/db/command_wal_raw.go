@@ -2422,7 +2422,7 @@ func (db *DB) captureCommandWALExternalDependencies(intent *commandWALBatchInten
 	if intent.dependencyResources != nil {
 		return intent.dependencyResources, nil
 	}
-	if intent.kind != commitlog.CommandKindRawKVBatch {
+	if intent.kind != commitlog.CommandKindRawKVBatch || intent.trustedNoExternalRIDs {
 		return nil, nil
 	}
 	fence, err := commitlog.ExternalRefFenceV1FromRawKVPayload(intent.payload)
@@ -2759,11 +2759,13 @@ func (db *DB) appendPublicCommandWALIntent(intent *CommandWALIntent, sync bool) 
 	if len(intent.inner.durablePrefixGroup) != 0 {
 		return db.appendCommandWALDurablePrefixGroup(intent)
 	}
-	if intent.inner.fromReplay && intent.inner.lsn == 0 {
-		return 0, fmt.Errorf("%w: replay intent missing assigned lsn", ErrCommandWALRejected)
-	}
-	if err := db.checkCommandWALReplayIntentActive(&intent.inner); err != nil {
-		return 0, err
+	if intent.inner.fromReplay {
+		if intent.inner.lsn == 0 {
+			return 0, fmt.Errorf("%w: replay intent missing assigned lsn", ErrCommandWALRejected)
+		}
+		if err := db.checkCommandWALReplayIntentActive(&intent.inner); err != nil {
+			return 0, err
+		}
 	}
 	if intent.inner.lsn != 0 {
 		if !intent.inner.fromReplay {
@@ -2926,12 +2928,15 @@ func (db *DB) AppendStagedCommandWALIntent(intent *CommandWALIntent, sync bool) 
 	if db != nil && db.readOnly {
 		return 0, ErrReadOnly
 	}
+	if intent == nil {
+		return 0, nil
+	}
 	sync = commandWALIntentPublishSync(intent, sync)
 	lsn, err := db.appendPublicCommandWALIntent(intent, sync)
 	if err != nil {
 		return 0, err
 	}
-	if intent != nil && lsn != 0 {
+	if lsn != 0 {
 		intent.inner.staged = true
 	}
 	return lsn, nil
@@ -2988,8 +2993,8 @@ func (db *DB) AppendRawKVSingleCommandWAL(op commitlog.RawKVOperation, sync bool
 	if db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{op})
 	if err != nil {
@@ -3094,8 +3099,8 @@ func (db *DB) appendRawKVPointCommandWALTrustedWithRevision(op commitlog.RawKVOp
 	if db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	return db.appendRawKVPointCommandWALV2Direct(op, key, value, revision, rawKVCommandWALAppendMode(sync))
 }
@@ -3125,8 +3130,8 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 	if db.closing.Load() || db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	sync := mode.sync()
 	capturedDurable := mode == RawKVCommandWALAppendCapturedDurable
@@ -3545,11 +3550,13 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	if intent == nil {
 		return 0, nil
 	}
-	if intent.fromReplay && intent.lsn == 0 {
-		return 0, fmt.Errorf("%w: replay intent missing assigned lsn", ErrCommandWALRejected)
-	}
-	if err := db.checkCommandWALReplayIntentActive(intent); err != nil {
-		return 0, err
+	if intent.fromReplay {
+		if intent.lsn == 0 {
+			return 0, fmt.Errorf("%w: replay intent missing assigned lsn", ErrCommandWALRejected)
+		}
+		if err := db.checkCommandWALReplayIntentActive(intent); err != nil {
+			return 0, err
+		}
 	}
 	if intent.lsn != 0 {
 		// The frame was already durably appended. Fail closed if poison was set
@@ -3575,8 +3582,8 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	if db.closing.Load() || db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	planningStart := time.Time{}
 	if requestTiming != nil {
@@ -3646,24 +3653,37 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			return db.syncCommandWALDependenciesWithOptions(^uint64(0), dependencies, commitlog.SealedRotationDebt{}, deferRotNS)
 		}
 	}
-	afterAppend := func(lsn uint64, rotations []*commitlog.CommandJournalStableRotation) error {
-		rotationFiles := commandWALStableRotationTokens(rotations)
-		if err := db.commandWALDebt.add(lsn, rotationFiles, dependencies); err != nil {
-			for _, token := range rotationFiles {
-				token.Release()
-			}
-			if intent.dependencyResources != nil {
-				intent.dependencyResources.Release()
-				intent.dependencyResources = nil
-			}
-			return err
+	var afterAppend func(uint64, []*commitlog.CommandJournalStableRotation) error
+	if dependencies == nil && intent.dependencyResources == nil {
+		afterAppend = db.commandWALAfterAppendHook
+		if afterAppend == nil {
+			afterAppend = db.recordCommandWALStableRotations
 		}
-		intent.dependencyResources = nil
-		return nil
+	} else {
+		afterAppend = func(lsn uint64, rotations []*commitlog.CommandJournalStableRotation) error {
+			rotationFiles := commandWALStableRotationTokens(rotations)
+			if err := db.commandWALDebt.add(lsn, rotationFiles, dependencies); err != nil {
+				for _, token := range rotationFiles {
+					token.Release()
+				}
+				if intent.dependencyResources != nil {
+					intent.dependencyResources.Release()
+					intent.dependencyResources = nil
+				}
+				return err
+			}
+			intent.dependencyResources = nil
+			return nil
+		}
 	}
-	db.mu.RLock()
-	baseAppliedLSN := db.meta.AppliedCommandLSN
-	db.mu.RUnlock()
+	var baseAppliedLSN uint64
+	if st := db.state.Load(); st != nil {
+		baseAppliedLSN = st.AppliedCommandLSN
+	} else {
+		db.mu.RLock()
+		baseAppliedLSN = db.meta.AppliedCommandLSN
+		db.mu.RUnlock()
+	}
 	if requestTiming != nil {
 		requestTiming.BackendIntentPlanningSerialization += time.Since(planningStart)
 	}
@@ -3672,7 +3692,10 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		class = commitlog.CommandDurabilityDurable
 	}
 	deferCapturedFixed := db.commandJournalPool == nil && !sync && (intent.capturedDurable || intent.deferredDurableParticipant)
-	appendStart := time.Now()
+	var appendStart time.Time
+	if requestTiming != nil {
+		appendStart = time.Now()
+	}
 	var lsn uint64
 	var fixedFlushDeferred bool
 	poolHandledFlush := false
@@ -3716,9 +3739,10 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			HasPayloadCRC:          intent.hasPayloadCRC,
 		}, beforeAppend, afterAppend)
 	}
-	appendElapsed := time.Since(appendStart)
+	var appendElapsed time.Duration
 	postAppendStart := time.Time{}
 	if requestTiming != nil {
+		appendElapsed = time.Since(appendStart)
 		requestTiming.Append = appendElapsed
 		requestTiming.AppendObserved = lsn != 0 || err == nil
 		requestTiming.PostAppendPendingLSNBookkeepingObserved = true
@@ -3760,7 +3784,25 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	}
 	var flushErr error
 	if !skipPostAppendFlush {
-		flushErr = db.flushCommandWALForPath(sync, true, appendPath)
+		if requestTiming == nil && !sync && db.commandJournalPool == nil {
+			journal := db.commandJournal
+			if db.closing.Load() {
+				flushErr = ErrClosed
+			} else if poisonErr := db.commandWALPoisonedError(); poisonErr != nil {
+				flushErr = poisonErr
+			} else if journal != nil {
+				flushErr = journal.FlushObserved(false)
+				if flushErr == nil && db.testFailCommandWALFlush.Load() {
+					flushErr = errTestCommandWALFlushFailpoint
+				}
+				db.observeCommandWALFlush(appendPath, false, 0)
+				if flushErr != nil {
+					db.commandWALFlushPoisoned.Store(true)
+				}
+			}
+		} else {
+			flushErr = db.flushCommandWALForPath(sync, true, appendPath)
+		}
 	} else if poolHandledFlush && !intent.capturedDurable && db.testFailCommandWALFlush.Load() {
 		flushErr = errTestCommandWALFlushFailpoint
 	}

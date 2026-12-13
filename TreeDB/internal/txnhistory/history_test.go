@@ -404,6 +404,11 @@ func verifyHistoryInvariants(t *testing.T, j *History) {
 	recordMask := len(j.records) - 1
 	indexMask := uint32(len(j.index) - 1)
 
+	type pointKey struct {
+		ns  Namespace
+		key string
+	}
+	wantLatest := make(map[pointKey]uint64, j.count)
 	live := make([]bool, len(j.records))
 	liveRanges := 0
 	for k := 0; k < j.count; k++ {
@@ -421,15 +426,23 @@ func verifyHistoryInvariants(t *testing.T, j *History) {
 				t.Fatalf("non-point record slot %d has indexSlot=%d want -1", slot, rec.indexSlot)
 			}
 		} else if rec.indexSlot >= 0 {
+			pk := pointKey{ns: rec.namespace, key: rec.key}
+			if rec.seq > wantLatest[pk] {
+				wantLatest[pk] = rec.seq
+			}
 			idx := int(rec.indexSlot)
 			if idx >= len(j.index) {
 				t.Fatalf("record slot %d indexSlot=%d out of range", slot, idx)
 			}
 			ent := j.index[idx]
-			if ent.seq != rec.seq || ent.namespace != rec.namespace || ent.key != rec.key || ent.recordSlot != int32(slot) {
+			if ent.seq != rec.seq || j.namespaceForID(ent.nsID()) != rec.namespace || ent.key != rec.key || ent.recordSlot() != int32(slot) {
 				t.Fatalf("record slot %d -> index[%d] mismatch: rec=%+v ent=%+v", slot, idx, *rec, ent)
 			}
 		} else if rec.indexSlot == -1 {
+			pk := pointKey{ns: rec.namespace, key: rec.key}
+			if rec.seq > wantLatest[pk] {
+				wantLatest[pk] = rec.seq
+			}
 			idx := j.slotIn(rec.namespace, rec.key)
 			if j.index[idx].seq <= rec.seq {
 				t.Fatalf("superseded record slot %d (seq=%d key=%q) lacks newer index entry: got %+v", slot, rec.seq, rec.key, j.index[idx])
@@ -456,23 +469,34 @@ func verifyHistoryInvariants(t *testing.T, j *History) {
 			continue
 		}
 		occupied++
-		wantHome := uint32(j.hashKey(ent.namespace, ent.key)) & indexMask
-		if ent.home != wantHome {
-			t.Fatalf("index[%d].home=%d want %d", idx, ent.home, wantHome)
+		entNS := j.namespaceForID(ent.nsID())
+		fullHash := j.hashKey(entNS, ent.key)
+		wantHome := uint32(fullHash) & indexMask
+		if ent.home() != wantHome {
+			t.Fatalf("index[%d].home=%d want %d", idx, ent.home(), wantHome)
 		}
-		if got := j.slotIn(ent.namespace, ent.key); got != idx {
-			t.Fatalf("slotIn(%+v, %q)=%d want %d (cluster broken after backward shift)", ent.namespace, ent.key, got, idx)
+		recSlot := ent.recordSlot()
+		if recSlot < 0 || int(recSlot) >= len(j.records) || !live[recSlot] {
+			t.Fatalf("index[%d].recordSlot=%d is not live", idx, recSlot)
 		}
-		if ent.recordSlot < 0 || int(ent.recordSlot) >= len(j.records) || !live[ent.recordSlot] {
-			t.Fatalf("index[%d].recordSlot=%d is not live", idx, ent.recordSlot)
+		wantMeta := packLatestMeta(packLatestTagHomeNS(wantHome, fullHash, ent.nsID()), recSlot)
+		if ent.meta != wantMeta {
+			t.Fatalf("index[%d].meta=%#x want %#x", idx, ent.meta, wantMeta)
 		}
-		rec := &j.records[ent.recordSlot]
-		if rec.indexSlot != int32(idx) || rec.seq != ent.seq || rec.namespace != ent.namespace || rec.key != ent.key {
-			t.Fatalf("index[%d] -> record[%d] mismatch: ent=%+v rec=%+v", idx, ent.recordSlot, ent, *rec)
+		if got := j.slotIn(entNS, ent.key); got != idx {
+			t.Fatalf("slotIn(%+v, %q)=%d want %d (cluster broken after backward shift)", entNS, ent.key, got, idx)
+		}
+		rec := &j.records[recSlot]
+		if rec.indexSlot != int32(idx) || rec.seq != ent.seq || rec.namespace != entNS || rec.key != ent.key {
+			t.Fatalf("index[%d] -> record[%d] mismatch: ent=%+v rec=%+v", idx, recSlot, ent, *rec)
+		}
+		wantSeq, ok := wantLatest[pointKey{ns: entNS, key: ent.key}]
+		if !ok || wantSeq != ent.seq {
+			t.Fatalf("index[%d] (%+v, %q) seq=%d want live seq=%d (ok=%v)", idx, entNS, ent.key, ent.seq, wantSeq, ok)
 		}
 	}
-	if occupied != j.points {
-		t.Fatalf("points count=%d want %d", j.points, occupied)
+	if occupied != j.points || occupied != len(wantLatest) {
+		t.Fatalf("points count=%d occupied=%d want %d", j.points, occupied, len(wantLatest))
 	}
 }
 

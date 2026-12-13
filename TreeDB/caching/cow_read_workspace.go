@@ -37,6 +37,7 @@ type cowReadCodec struct {
 	id         uint64
 	codec      valuelog.BlockCodec
 	decoder    cowReadDecoder
+	decode     valuelog.COWDecodeFunc
 	definition *dictdb.DictionaryReadDefinition // nil when borrowed from the cut
 	input, raw []byte
 	lease      *memtable.COWExternalLease
@@ -475,7 +476,7 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 		owner.Close()
 		return nil, err
 	}
-	c := &cowReadCodec{id: shape.DictID, codec: shape.Codec, decoder: decoder, definition: owner, input: make([]byte, input), raw: make([]byte, raw), lease: lease, charge: bytes}
+	c := &cowReadCodec{id: shape.DictID, codec: shape.Codec, decoder: decoder, decode: decoder.Decode, definition: owner, input: make([]byte, input), raw: make([]byte, raw), lease: lease, charge: bytes}
 	w.codecs[slot] = c
 	return c, nil
 }
@@ -483,6 +484,7 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 func (c *cowReadCodec) close() {
 	c.decoder.Close()
 	c.decoder = nil
+	c.decode = nil
 	c.input = nil
 	c.raw = nil
 	c.definition.Close()
@@ -759,7 +761,7 @@ func (w *cowReadWorkspace) readInspected(f *valuelog.File, ptr page.ValuePtr, sh
 	}
 	var decode valuelog.COWDecodeFunc
 	if codec != nil {
-		decode = codec.decoder.Decode
+		decode = codec.decode
 	}
 	if leaf {
 		return f.ReadCOWLeafPage(ptr, shape, input, raw, dst, decode)
@@ -774,7 +776,7 @@ func (w *cowReadWorkspace) readInspectedAndCache(f *valuelog.File, ptr page.Valu
 	}
 	var decode valuelog.COWDecodeFunc
 	if codec != nil {
-		decode = codec.decoder.Decode
+		decode = codec.decode
 	}
 	return f.ReadCOWRecordFromInputAndCache(ptr, shape, recordInput, fromMmap, input, raw, w.output, decode)
 }
@@ -786,7 +788,7 @@ func (w *cowReadWorkspace) readPinnedLeaf(record *backenddb.PinnedCOWLeafRead, d
 	}
 	var decode valuelog.COWDecodeFunc
 	if codec != nil {
-		decode = codec.decoder.Decode
+		decode = codec.decode
 	}
 	return record.ReadPage(input, raw, dst, decode)
 }
@@ -916,7 +918,7 @@ func (w *cowReadWorkspace) appendInspected(f *valuelog.File, ptr page.ValuePtr, 
 	}
 	var decode valuelog.COWDecodeFunc
 	if codec != nil {
-		decode = codec.decoder.Decode
+		decode = codec.decode
 	}
 	return f.AppendCOWRecord(ptr, shape, input, raw, dst, decode)
 }
@@ -928,7 +930,7 @@ func (w *cowReadWorkspace) appendInspectedAndCache(f *valuelog.File, ptr page.Va
 	}
 	var decode valuelog.COWDecodeFunc
 	if codec != nil {
-		decode = codec.decoder.Decode
+		decode = codec.decode
 	}
 	return f.AppendCOWRecordFromInputAndCache(ptr, shape, recordInput, fromMmap, input, raw, dst, decode)
 }
