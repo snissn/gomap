@@ -112,11 +112,6 @@ func createStandaloneCOWBSONCollection(t testing.TB, manager *collections.Collec
 
 func populateStandaloneCOWBSONChurn(t testing.TB, database *DB, col *collections.Collection, docCount, rounds int) map[string]int {
 	t.Helper()
-	return populateStandaloneCOWBSONPartialChurn(t, database, col, docCount, 0, rounds)
-}
-
-func populateStandaloneCOWBSONPartialChurn(t testing.TB, database *DB, col *collections.Collection, docCount, hotStart, rounds int) map[string]int {
-	t.Helper()
 	const batchSize = 64
 	payloadA := strings.Repeat("a", 512)
 	payloadB := strings.Repeat("b", 512)
@@ -146,7 +141,7 @@ func populateStandaloneCOWBSONPartialChurn(t testing.TB, database *DB, col *coll
 		if round%2 == 0 {
 			payload = payloadA
 		}
-		for start := hotStart; start < docCount; start += batchSize {
+		for start := 0; start < docCount; start += batchSize {
 			end := min(start+batchSize, docCount)
 			items := make([]collections.UpdateBatchItem, 0, end-start)
 			for i := start; i < end; i++ {
@@ -174,17 +169,6 @@ func populateStandaloneCOWBSONPartialChurn(t testing.TB, database *DB, col *coll
 
 func verifyStandaloneCOWBSONState(t testing.TB, col *collections.Collection, docCount, lastRound int, scores map[string]int, extraID string) {
 	t.Helper()
-	verifyStandaloneCOWBSONStateWithColdPrefix(t, col, docCount, 0, lastRound, scores, extraID)
-}
-
-func verifyStandaloneCOWBSONStateWithColdPrefix(t testing.TB, col *collections.Collection, docCount, hotStart, lastRound int, scores map[string]int, extraID string) {
-	t.Helper()
-	expectedRound := func(i int) int {
-		if i < hotStart {
-			return 0
-		}
-		return lastRound
-	}
 	for i := 0; i < docCount; i++ {
 		id := fmt.Sprintf("doc-%05d", i)
 		raw, err := col.Get([]byte(id))
@@ -200,16 +184,14 @@ func verifyStandaloneCOWBSONStateWithColdPrefix(t testing.TB, col *collections.C
 		if err := bson.Unmarshal(raw, &doc); err != nil {
 			t.Fatalf("bson.Unmarshal(%s): %v", id, err)
 		}
-		wantRound := expectedRound(i)
-		wantEmail := fmt.Sprintf("user-%s-r%d@example.com", id, wantRound)
-		if doc.ID != id || doc.Email != wantEmail || int(doc.Score) != scores[id] || int(doc.Round) != wantRound {
-			t.Fatalf("doc %s mismatch: got %+v want email=%s score=%d round=%d", id, doc, wantEmail, scores[id], wantRound)
+		wantEmail := fmt.Sprintf("user-%s-r%d@example.com", id, lastRound)
+		if doc.ID != id || doc.Email != wantEmail || int(doc.Score) != scores[id] || int(doc.Round) != lastRound {
+			t.Fatalf("doc %s mismatch: got %+v want email=%s score=%d round=%d", id, doc, wantEmail, scores[id], lastRound)
 		}
 	}
-	// Verify equality secondary index lookup (hot doc, and cold doc when present).
-	probeIdx := docCount / 2
-	probeID := fmt.Sprintf("doc-%05d", probeIdx)
-	probeEmail := fmt.Sprintf("user-%s-r%d@example.com", probeID, expectedRound(probeIdx))
+	// Verify equality secondary index lookup.
+	probeID := fmt.Sprintf("doc-%05d", docCount/2)
+	probeEmail := fmt.Sprintf("user-%s-r%d@example.com", probeID, lastRound)
 	matched, err := col.FindByIndex("idx_email", probeEmail)
 	if err != nil {
 		t.Fatalf("FindByIndex(idx_email, %s): %v", probeEmail, err)
@@ -217,20 +199,9 @@ func verifyStandaloneCOWBSONStateWithColdPrefix(t testing.TB, col *collections.C
 	if len(matched) != 1 || string(matched[0]) != probeID {
 		t.Fatalf("FindByIndex(idx_email, %s)=%q want [%s]", probeEmail, matched, probeID)
 	}
-	if hotStart > 0 {
-		coldID := fmt.Sprintf("doc-%05d", 0)
-		coldEmail := fmt.Sprintf("user-%s-r0@example.com", coldID)
-		coldMatched, err := col.FindByIndex("idx_email", coldEmail)
-		if err != nil {
-			t.Fatalf("FindByIndex(idx_email, %s): %v", coldEmail, err)
-		}
-		if len(coldMatched) != 1 || string(coldMatched[0]) != coldID {
-			t.Fatalf("FindByIndex(idx_email, %s)=%q want [%s]", coldEmail, coldMatched, coldID)
-		}
-	}
 	// Verify range secondary index lookup.
-	lowScore := int64(10*10 + expectedRound(10))
-	highScore := int64(19*10 + expectedRound(19))
+	lowScore := int64(10*10 + lastRound)
+	highScore := int64(19*10 + lastRound)
 	rangeIDs, _, err := col.FindByIndexRange("idx_score", collections.IndexRangeOptions{
 		Lower: collections.IndexRangeBound{Value: lowScore, Inclusive: true},
 		Upper: collections.IndexRangeBound{Value: highScore, Inclusive: true},
@@ -240,20 +211,6 @@ func verifyStandaloneCOWBSONStateWithColdPrefix(t testing.TB, col *collections.C
 	}
 	if len(rangeIDs) != 10 {
 		t.Fatalf("FindByIndexRange(idx_score) returned %d ids want 10", len(rangeIDs))
-	}
-	if hotStart > 0 && hotStart+20 <= docCount {
-		hotLow := int64((hotStart+10)*10 + expectedRound(hotStart+10))
-		hotHigh := int64((hotStart+19)*10 + expectedRound(hotStart+19))
-		hotRangeIDs, _, err := col.FindByIndexRange("idx_score", collections.IndexRangeOptions{
-			Lower: collections.IndexRangeBound{Value: hotLow, Inclusive: true},
-			Upper: collections.IndexRangeBound{Value: hotHigh, Inclusive: true},
-		})
-		if err != nil {
-			t.Fatalf("FindByIndexRange(idx_score hot): %v", err)
-		}
-		if len(hotRangeIDs) != 10 {
-			t.Fatalf("FindByIndexRange(idx_score hot) returned %d ids want 10", len(hotRangeIDs))
-		}
 	}
 	if extraID != "" {
 		raw, err := col.Get([]byte(extraID))
@@ -372,18 +329,20 @@ func TestCompactStorageFullStandaloneCOWLeafPackPromotionAndReopen(t *testing.T)
 		}
 	})
 
+	// Seed a disjoint cold collection first so its outer leaf pages remain live
+	// inside sealed generation 1 while hot churn in "users" seals generation 1
+	// with high dead-byte ratio, deterministically producing a partially-live
+	// leaf-generation pack candidate regardless of GOMAXPROCS or leaf batching.
+	coldCol := createStandaloneCOWBSONCollection(t, manager, "cold_users")
+	const coldDocCount = 64
+	coldScores := populateStandaloneCOWBSONChurn(t, database, coldCol, coldDocCount, 0)
+
 	col := createStandaloneCOWBSONCollection(t, manager, "users")
-	// Keep a cold prefix (docs 0..63) untouched after seed so its outer leaf
-	// pages remain live inside sealed generation 1 while hot churn (docs
-	// 64..255) seals generation 1 with high dead-byte ratio, deterministically
-	// producing a partially-live leaf-generation pack candidate independent of
-	// leaf-log frame batching boundaries.
 	const (
 		docCount = 256
-		hotStart = 64
-		rounds   = 8
+		rounds   = 6
 	)
-	scores := populateStandaloneCOWBSONPartialChurn(t, database, col, docCount, hotStart, rounds)
+	scores := populateStandaloneCOWBSONChurn(t, database, col, docCount, rounds)
 
 	stats, err := database.CompactStorage(context.Background(), CompactStorageOptions{
 		Mode:          CompactStorageFull,
@@ -407,7 +366,8 @@ func TestCompactStorageFullStandaloneCOWLeafPackPromotionAndReopen(t *testing.T)
 	if stats.LeafGenerationGC.FilesDeleted == 0 || leafAfter >= leafBefore {
 		t.Fatalf("expected packed leaf_vlog reclamation: files_deleted=%d before=%d after=%d", stats.LeafGenerationGC.FilesDeleted, leafBefore, leafAfter)
 	}
-	verifyStandaloneCOWBSONStateWithColdPrefix(t, col, docCount, hotStart, rounds, scores, "")
+	verifyStandaloneCOWBSONState(t, coldCol, coldDocCount, 0, coldScores, "")
+	verifyStandaloneCOWBSONState(t, col, docCount, rounds, scores, "")
 
 	if err := manager.Close(); err != nil {
 		t.Fatalf("manager.Close: %v", err)
@@ -422,11 +382,16 @@ func TestCompactStorageFullStandaloneCOWLeafPackPromotionAndReopen(t *testing.T)
 		_ = reopenedMgr.Close()
 		_ = reopenedDB.Close()
 	}()
+	reopenedColdCol, err := reopenedMgr.OpenCollection("cold_users")
+	if err != nil {
+		t.Fatalf("reopened OpenCollection(cold_users): %v", err)
+	}
+	verifyStandaloneCOWBSONState(t, reopenedColdCol, coldDocCount, 0, coldScores, "")
 	reopenedCol, err := reopenedMgr.OpenCollection("users")
 	if err != nil {
 		t.Fatalf("reopened OpenCollection(users): %v", err)
 	}
-	verifyStandaloneCOWBSONStateWithColdPrefix(t, reopenedCol, docCount, hotStart, rounds, scores, "")
+	verifyStandaloneCOWBSONState(t, reopenedCol, docCount, rounds, scores, "")
 }
 
 func TestCompactStorageFullStandaloneCOWIndexVacuumRequiredDebtUnsupported(t *testing.T) {
