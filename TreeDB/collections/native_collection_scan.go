@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -167,6 +168,27 @@ func (c *Collection) nativeScanBorrowedDocuments(afterID []byte, maxDocuments in
 	return read.scanBorrowedDocuments(afterID, maxDocuments, fn)
 }
 
+type nativeBorrowedScanCallback struct {
+	id   []byte
+	next bool
+	fn   func(BorrowedDocumentRecord) (bool, error)
+	call func([]byte) error
+}
+
+var nativeBorrowedScanCallbackPool = sync.Pool{
+	New: func() any {
+		cb := new(nativeBorrowedScanCallback)
+		cb.call = cb.invoke
+		return cb
+	},
+}
+
+func (cb *nativeBorrowedScanCallback) invoke(val []byte) error {
+	var err error
+	cb.next, err = cb.fn(BorrowedDocumentRecord{ID: cb.id, Document: val})
+	return err
+}
+
 func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -217,6 +239,18 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 		typed := nativeTypedMeta(r.meta)
 		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		physicalValBorrowed, hasValBorrowed := r.capture.(nativePhysicalValueBorrowedReader)
+		var borrowedCB *nativeBorrowedScanCallback
+		if hasValBorrowed && !reconstruct {
+			borrowedCB = nativeBorrowedScanCallbackPool.Get().(*nativeBorrowedScanCallback)
+			borrowedCB.fn = fn
+			defer func() {
+				borrowedCB.id = nil
+				borrowedCB.fn = nil
+				borrowedCB.next = false
+				nativeBorrowedScanCallbackPool.Put(borrowedCB)
+			}()
+		}
 		scanned := 0
 		forward := false
 		for {
@@ -250,6 +284,23 @@ func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int,
 			if !handled {
 				if !reconstruct {
 					if entry.Flags&node.FlagPointer != 0 {
+						if borrowedCB != nil && page.ValuePtrIsGrouped(entry.ValuePtr) {
+							borrowedCB.id = id
+							borrowedCB.next = false
+							borrowedHandled, err := physicalValBorrowed.NativeValueAtPointerBorrowed(entry.ValuePtr, borrowedCB.call)
+							borrowedCB.id = nil
+							if err != nil {
+								return false, err
+							}
+							if borrowedHandled {
+								entry = node.LeafEntry{}
+								scanned++
+								if !borrowedCB.next {
+									return false, nil
+								}
+								continue
+							}
+						}
 						if hasValInto {
 							var val []byte
 							val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)

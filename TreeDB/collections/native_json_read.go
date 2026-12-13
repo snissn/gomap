@@ -50,6 +50,10 @@ type nativePhysicalValueIntoReader interface {
 	NativeValueAtPointerInto(ptr page.ValuePtr, dst []byte, admitOutput func(uint64) error) ([]byte, error)
 }
 
+type nativePhysicalValueBorrowedReader interface {
+	NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error)
+}
+
 func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, resultErr error) {
 	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeJSONRead{})))
 	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
