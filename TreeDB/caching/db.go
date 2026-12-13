@@ -19476,7 +19476,7 @@ func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64
 			if est < 0 {
 				est = 0
 			}
-			if est > 0 && w.Size() > 0 && w.Size() > maxBytes-est {
+			if est > 0 && w.Size() > maxBytes-est {
 				if rotateErr := db.rotateValueLogMuHeldCapture(l, capture); rotateErr != nil {
 					l.vlogMu.Unlock()
 					return nil, nil, rotateErr
@@ -19512,7 +19512,18 @@ func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64
 		ptrs = cowValueLogPtrs(len(records), observer)
 		for fi := range preparedDictFrames {
 			pf := &preparedDictFrames[fi]
-			if maxBytes := db.valueLogMaxSegmentBytesForLane(l); maxBytes > 0 && w.Size() > 0 && len(pf.body) > 0 && (w.Size() > maxBytes || (maxBytes > int64(len(pf.body)) && w.Size() > maxBytes-int64(len(pf.body)))) {
+			shouldRotate := false
+			if maxBytes := db.valueLogMaxSegmentBytesForLane(l); maxBytes > 0 && len(pf.body) > 0 {
+				if leafLogAppend {
+					// Match the direct outer-leaf writer loop's post-threshold rotation
+					// policy (w.Size() > maxBytes) so off-lock prepared frames produce
+					// identical generation boundaries on small LeafSegmentTargetBytes.
+					shouldRotate = w.Size() > maxBytes
+				} else {
+					shouldRotate = w.Size() > maxBytes-int64(len(pf.body))
+				}
+			}
+			if shouldRotate {
 				if delta := w.Size() - segmentStartSize; delta > 0 {
 					bytesWrittenTotal += delta
 				}
