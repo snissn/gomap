@@ -891,3 +891,62 @@ func BenchmarkI4PerColDictSelect1Of30(b *testing.B) {
 		}
 	})
 }
+
+func TestI4PerColDictSectionByteAccounting(t *testing.T) {
+	part, dicts := i4PerColDictBuildWidePart(t, 2, 256, 128, 16)
+
+	findDictSection := func(t *testing.T, img ColumnPartImage) ColumnPartImageSectionByteAccounting {
+		t.Helper()
+		for _, sec := range img.SectionByteAccounting() {
+			if sec.Kind == ColumnPartImageSectionDictionaries {
+				return sec
+			}
+		}
+		t.Fatalf("missing dictionaries section in SectionByteAccounting()")
+		return ColumnPartImageSectionByteAccounting{}
+	}
+
+	t.Run("snappy", func(t *testing.T) {
+		img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              dicts,
+			SectionCompression:        CompressionSnappy,
+			PerColumnDictionaryBlocks: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(snappy): %v", err)
+		}
+		sec := findDictSection(t, img)
+		if sec.Compression != CompressionSnappy {
+			t.Fatalf("v2 snappy dict section compression=%s want snappy", sec.Compression)
+		}
+		if sec.StoredBytes <= 0 || sec.RawBytes <= sec.StoredBytes {
+			t.Fatalf("v2 snappy dict section bytes stored=%d raw=%d want raw > stored > 0", sec.StoredBytes, sec.RawBytes)
+		}
+
+		// Header-only image (Bytes=nil) must fall back safely without panicking.
+		headerOnly := img
+		headerOnly.Bytes = nil
+		hSec := findDictSection(t, headerOnly)
+		if hSec.Compression != CompressionNone || hSec.RawBytes != hSec.StoredBytes {
+			t.Fatalf("header-only fallback=%+v want none with raw==stored", hSec)
+		}
+	})
+
+	t.Run("none", func(t *testing.T) {
+		img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:              dicts,
+			SectionCompression:        CompressionNone,
+			PerColumnDictionaryBlocks: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(none): %v", err)
+		}
+		sec := findDictSection(t, img)
+		if sec.Compression != CompressionNone {
+			t.Fatalf("v2 none dict section compression=%s want none", sec.Compression)
+		}
+		if sec.StoredBytes <= 0 || sec.RawBytes != sec.StoredBytes {
+			t.Fatalf("v2 none dict section bytes stored=%d raw=%d want raw == stored > 0", sec.StoredBytes, sec.RawBytes)
+		}
+	})
+}
