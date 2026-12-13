@@ -3038,7 +3038,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	store *radixSpillStore,
 	shift uint,
 	bufLimit int,
-	maxMem int64,
+	perWorkerPreAggBudget int64, // < 0 means unbounded; >= 0 caps per-worker dict pre-agg bytes
 	filtered bool,
 	matched []int,
 ) error {
@@ -3053,8 +3053,8 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				dictLen = len(sc.Dict)
 			}
 			maxDictBytes := int64(8 << 20)
-			if maxMem > 0 && maxMem/4 < maxDictBytes {
-				maxDictBytes = maxMem / 4
+			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+				maxDictBytes = perWorkerPreAggBudget
 			}
 			if dictLen > 0 && dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
 				codes := sc.DictCodes
@@ -3063,7 +3063,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				scMissing := sc.Missing
 				nullable := scValid != nil || scMissing != nil
 				uDict := uint32(dictLen)
-				useSparse := filtered && len(matched) < dictLen/4 && int64(dictLen)*12 <= maxDictBytes
+				useSparse := filtered && len(matched) < dictLen/4 && int64(dictLen)*16 <= maxDictBytes
 
 				if useSparse {
 					curGen := w.nextDictGen(dictLen)
@@ -3277,10 +3277,10 @@ func (cp *CompiledPlan) partitionBatchRadix(
 			}
 			numAggs := len(plan.aggs)
 			maxPreAggBytes := int64(16 << 20)
-			if maxMem > 0 && maxMem/8 < maxPreAggBytes {
-				maxPreAggBytes = maxMem / 8
+			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
+				maxPreAggBytes = perWorkerPreAggBudget
 			}
-			needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 4)
+			needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 8)
 			if dictLen > 0 && dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
 				curGen := w.nextDictGen(dictLen)
 				gen := w.dictGen
@@ -3459,10 +3459,10 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				dictLen = len(sc.Dict)
 			}
 			maxDictBytes := int64(8 << 20)
-			if maxMem > 0 && maxMem/8 < maxDictBytes {
-				maxDictBytes = maxMem / 8
+			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+				maxDictBytes = perWorkerPreAggBudget
 			}
-			if dictLen > 0 && dictLen <= 1<<20 && int64(dictLen)*4 <= maxDictBytes {
+			if dictLen > 0 && dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
 				curGen := w.nextDictGen(dictLen)
 				gen := w.dictGen
 				active := w.dictActive[:0]
@@ -4250,7 +4250,11 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 			}
 		}
 
-		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, shift, workerBufBytes, maxMem, filtered, matched)
+		perWorkerPreAggBudget := int64(-1)
+		if maxMem > 0 {
+			perWorkerPreAggBudget = maxMem / int64(8*workers)
+		}
+		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, shift, workerBufBytes, perWorkerPreAggBudget, filtered, matched)
 	})
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {

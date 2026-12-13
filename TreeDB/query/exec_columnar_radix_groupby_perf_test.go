@@ -228,6 +228,26 @@ func TestColumnarRadixGroupBy_DictPreAggMultiPartAndEdgeCases(t *testing.T) {
 			ordered: true,
 		},
 		{
+			name: "dict_str_multi_agg_many_workers_tight_budget_fallback",
+			plan: QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "URL", Expr: Field("URL")}},
+					Aggs: []AggSpec{
+						{Op: AggCountStar, Name: "cnt"},
+						{Op: AggSum, Expr: Field("ResolutionWidth"), Name: "sum_rw"},
+						{Op: AggAvg, Expr: Field("Score"), Name: "avg_sc"},
+					},
+				},
+				OrderBy: []OrderBySpec{
+					{Expr: Field("cnt"), Desc: true},
+					{Expr: Field("URL"), NullsLast: true},
+				},
+				Limit: 10,
+			},
+			opts:    QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 8, MaxMemoryBytes: 64 * 1024},
+			ordered: true,
+		},
+		{
 			name: "int64_str_dense_count_star",
 			plan: QueryPlan{
 				GroupBy: &GroupBySpec{
