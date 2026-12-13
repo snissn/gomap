@@ -38755,27 +38755,47 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 		shard := &b.db.mutableShards[i]
 		shard.mu.Lock()
 		reserveMemtableEntries(b.db, shard.mem, count)
+		applyFallback := func() error {
+			for idx, op := range b.entries {
+				if idx >= len(shardIdxs) || shardIdxs[idx] != i {
+					continue
+				}
+				if op.Type == batch.OpDelete {
+					if err := memtableBatchDelete(shard.mem, false, op.Key, op.Revision); err != nil {
+						return err
+					}
+				} else {
+					memtableBatchSet(shard.mem, false, false, storeInlinePtrValues, op)
+				}
+			}
+			return nil
+		}
 		if allowStableViewValueBorrow {
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
 			if !ok {
-				return true, failMemtableApply(shard, fmt.Errorf("cachingdb: memtable %T lost selected sorted batch support", shard.mem))
-			}
-			if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, true, storeInlinePtrValues, nil); borrowed {
+				if err := applyFallback(); err != nil {
+					return true, failMemtableApply(shard, err)
+				}
+			} else if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, true, storeInlinePtrValues, nil); borrowed {
 				*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
 			}
 		} else if !allowBatchArenaBorrow {
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueCopier)
 			if !ok {
-				return true, failMemtableApply(shard, fmt.Errorf("cachingdb: memtable %T lost selected sorted batch value-copier support", shard.mem))
+				if err := applyFallback(); err != nil {
+					return true, failMemtableApply(shard, err)
+				}
+			} else {
+				applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, i, count, first, b.appendOnlyDirectValueCopierForShard(shard), storeInlinePtrValues, nil)
+				b.valueCopyShard = nil
 			}
-			applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, i, count, first, b.appendOnlyDirectValueCopierForShard(shard), storeInlinePtrValues, nil)
-			b.valueCopyShard = nil
 		} else {
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
 			if !ok {
-				return true, failMemtableApply(shard, fmt.Errorf("cachingdb: memtable %T lost selected sorted batch support", shard.mem))
-			}
-			if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
+				if err := applyFallback(); err != nil {
+					return true, failMemtableApply(shard, err)
+				}
+			} else if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
 				*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
 			}
 		}
