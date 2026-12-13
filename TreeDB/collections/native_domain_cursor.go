@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -104,4 +105,34 @@ func (c *nativeDomainCursor) close() error {
 	}
 	*c = nativeDomainCursor{}
 	return err
+}
+
+// countRangePhysical counts live entries in [start, end) directly from the
+// physical base B-tree using O(1) interior leaf-page bulk counting when no
+// in-memory overlay layer (pending, captured, or typed) overlaps [start, end).
+// Returns ok=false when an overlay overlaps [start, end) or the physical root
+// requires key-by-key merging (e.g. a PRIMARY directory).
+func (r *nativeDomainRead) countRangePhysical(
+	ctx context.Context,
+	start, end []byte,
+	limit, maxScan int64,
+	keyScratch, leafScratch []byte,
+	readLeaf func(page.LeafLogPtr, []byte) ([]byte, error),
+) (int64, bool, error) {
+	if r == nil || r.domain == nil {
+		return 0, false, nil
+	}
+	if start != nil && end != nil && bytes.Compare(start, end) >= 0 {
+		return 0, true, nil
+	}
+	if r.domain.typed != nil {
+		return 0, false, nil
+	}
+	if _, hasMem := r.domain.seekMemoryGE(start, end); hasMem {
+		return 0, false, nil
+	}
+	if !r.hasBase {
+		return 0, true, nil
+	}
+	return r.base.CountRangeWithFixedScratch(ctx, start, end, limit, maxScan, keyScratch, leafScratch, readLeaf)
 }
