@@ -745,6 +745,9 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		// #7455 read-only 2-phase late-materialized Top-N row fetch over typed-column
 		// part images without typed-column publication ownership.
 		filepath.Clean(filepath.Join(collectionsDir, "typed_column_row_fetch.go")): {},
+		// #7537 read-only zone-map min/max scanning and part ordering over typed-column
+		// part images without typed-column publication ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "column_projected_scan.go")): {},
 	}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(collectionsDir, func(path string, d fs.DirEntry, walkErr error) error {
