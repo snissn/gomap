@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -350,6 +351,156 @@ func TestMongoGatewayParallelUnsortedScan_ConcurrentWritesAndCancel(t *testing.T
 	for err := range errCh {
 		t.Fatalf("concurrent read/write error: %v", err)
 	}
+}
+
+func TestMongoGatewayParallelUnsortedScan_DeferredSpeculativePartitionError(t *testing.T) {
+	decTarget, err := bson.ParseDecimal128("1E+6000")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(1E+6000): %v", err)
+	}
+	decDiff, err := bson.ParseDecimal128("10E+5999")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(10E+5999): %v", err)
+	}
+	arrLen := mongoQueryMaxDecimal128Normalizations/2 + 1
+	targetArr := make(bson.A, arrLen)
+	diffArr := make(bson.A, arrLen)
+	for i := 0; i < arrLen; i++ {
+		targetArr[i] = decTarget
+		diffArr[i] = decDiff
+	}
+
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	opts.ValueLog.PointerThreshold = 1
+	backend, closeBackend, err := treedb.OpenBackend(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	t.Cleanup(func() { _ = closeBackend() })
+
+	server := NewServer()
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	}
+	server.MaxFindScanDocuments = 10000
+	server.Collections = collections.NewCollectionManager(backend)
+
+	const totalDocs = 3000
+	reqID := int32(10)
+	insertBatch := func(docs bson.A) {
+		resp := serveCommand(t, server, reqID, bson.D{
+			{Key: "insert", Value: "dec_items"},
+			{Key: "documents", Value: docs},
+			{Key: "$db", Value: "app"},
+		})
+		reqID++
+		if okVal, ok := bson.Raw(resp).Lookup("ok").DoubleOK(); !ok || okVal != 1.0 {
+			t.Fatalf("insert failed: %s", resp)
+		}
+		if we := bson.Raw(resp).Lookup("writeErrors"); !we.IsZero() {
+			t.Fatalf("insert writeErrors: %s", resp)
+		}
+		if n, ok := bson.Raw(resp).Lookup("n").Int32OK(); !ok || int(n) != len(docs) {
+			t.Fatalf("insert n=%d (ok=%v) want %d; resp=%s", n, ok, len(docs), resp)
+		}
+	}
+	for start := 0; start < totalDocs; {
+		batchSize := 250
+		if start < 20 || start >= totalDocs-20 {
+			batchSize = 5
+		}
+		end := min(start+batchSize, totalDocs)
+		if start < 20 && end > 20 {
+			end = 20
+		}
+		if start < totalDocs-10 && end > totalDocs-10 {
+			end = totalDocs - 10
+		}
+		docs := make(bson.A, 0, end-start)
+		for j := start; j < end; j++ {
+			var arr any = bson.A{int32(j)}
+			if j < 20 {
+				arr = targetArr
+			} else if j >= totalDocs-10 {
+				arr = diffArr
+			}
+			docs = append(docs, bson.D{
+				{Key: "_id", Value: int32(j)},
+				{Key: "arr", Value: arr},
+			})
+		}
+		insertBatch(docs)
+		start = end
+	}
+
+	filter := bson.D{{Key: "arr", Value: targetArr}}
+
+	t.Run("limit_satisfied_before_later_partition_error", func(t *testing.T) {
+		server.MaxFindScanDocuments = 10000
+		cmd := bson.D{
+			{Key: "find", Value: "dec_items"},
+			{Key: "filter", Value: filter},
+			{Key: "limit", Value: int32(5)},
+			{Key: "batchSize", Value: int32(5)},
+			{Key: "$db", Value: "app"},
+		}
+		seqDocs, seqErr := runFindWithMode(t, server, cmd, true)
+		if seqErr != nil {
+			t.Fatalf("sequential find unexpected err: %v", seqErr)
+		}
+		if len(seqDocs) != 5 {
+			t.Fatalf("sequential find len=%d want 5", len(seqDocs))
+		}
+		for iter := 0; iter < 5; iter++ {
+			parDocs, parErr := runFindWithMode(t, server, cmd, false)
+			if parErr != nil {
+				t.Fatalf("iter %d parallel find unexpected err: %v", iter, parErr)
+			}
+			if len(parDocs) != len(seqDocs) || len(parDocs) != 5 {
+				t.Fatalf("iter %d len=%d want 5", iter, len(parDocs))
+			}
+			for i := range seqDocs {
+				if !bytes.Equal(parDocs[i], seqDocs[i]) {
+					t.Fatalf("iter %d doc[%d] mismatch", iter, i)
+				}
+			}
+		}
+	})
+
+	t.Run("error_surfaced_when_reached", func(t *testing.T) {
+		server.MaxFindScanDocuments = 10000
+		cmd := bson.D{
+			{Key: "find", Value: "dec_items"},
+			{Key: "filter", Value: filter},
+			{Key: "limit", Value: int32(50)},
+			{Key: "batchSize", Value: int32(50)},
+			{Key: "$db", Value: "app"},
+		}
+		_, seqErr := runFindWithMode(t, server, cmd, true)
+		if seqErr == nil {
+			t.Fatalf("expected sequential find to fail on Decimal128 normalization budget")
+		}
+		_, parErr := runFindWithMode(t, server, cmd, false)
+		if parErr == nil {
+			t.Fatalf("expected parallel find to fail on Decimal128 normalization budget")
+		}
+	})
+
+	t.Run("scan_cap_precedes_later_partition_error", func(t *testing.T) {
+		server.MaxFindScanDocuments = 1500
+		cmd := bson.D{
+			{Key: "find", Value: "dec_items"},
+			{Key: "filter", Value: filter},
+			{Key: "limit", Value: int32(50)},
+			{Key: "batchSize", Value: int32(50)},
+			{Key: "$db", Value: "app"},
+		}
+		_, seqErr := runFindWithMode(t, server, cmd, true)
+		_, parErr := runFindWithMode(t, server, cmd, false)
+		if seqErr == nil || parErr == nil {
+			t.Fatalf("expected both seqErr and parErr, got seqErr=%v parErr=%v", seqErr, parErr)
+		}
+	})
 }
 
 func newLargeTier2ScanBenchServer(tb testing.TB, totalDocs int) *Server {

@@ -931,6 +931,8 @@ type parallelFindMatch struct {
 type parallelFindPartitionResult struct {
 	matches         []parallelFindMatch
 	examined        int
+	err             error
+	errExaminedIdx  int // 1-based live document index within its partition where err occurred
 	stoppedByLimit  bool
 	stoppedByMaxDoc bool
 }
@@ -1116,11 +1118,13 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 		}
 
 		var (
-			localMatches    []parallelFindMatch
-			localArena      []byte
-			localExamined   int
-			stoppedByLimit  bool
-			stoppedByMaxDoc bool
+			localMatches        []parallelFindMatch
+			localArena          []byte
+			localExamined       int
+			localErr            error
+			localErrExaminedIdx int
+			stoppedByLimit      bool
+			stoppedByMaxDoc     bool
 		)
 		localCap := targetMatches
 		if targetMatches > 0 {
@@ -1160,7 +1164,9 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 			if !hasBoolBranches {
 				match, okEval, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, evalPredicates)
 				if err != nil {
-					return err
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
 				}
 				if okEval && !match {
 					continue
@@ -1170,11 +1176,15 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 			if !okEval || hasBoolBranches {
 				doc, err = decoder.decodeBorrowed(record.Document)
 				if err != nil {
-					return err
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
 				}
 				match, err = documentMatchesPlan(doc, plan)
 				if err != nil {
-					return err
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
 				}
 			}
 			if !match {
@@ -1183,7 +1193,9 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 			if okEval && !hasBoolBranches {
 				doc, err = decoder.decodeBorrowed(record.Document)
 				if err != nil {
-					return err
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
 				}
 			}
 			if format == collections.DocumentFormatBSON {
@@ -1235,6 +1247,8 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 		results[partitionID] = parallelFindPartitionResult{
 			matches:         localMatches,
 			examined:        localExamined,
+			err:             localErr,
+			errExaminedIdx:  localErrExaminedIdx,
 			stoppedByLimit:  stoppedByLimit,
 			stoppedByMaxDoc: stoppedByMaxDoc,
 		}
@@ -1258,6 +1272,10 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 			prefixMatches += validMatches
 			if targetMatches > 0 && prefixMatches >= targetMatches {
 				prefixRemaining.Store(0)
+				shouldStopAll = true
+				break
+			}
+			if r.err != nil {
 				shouldStopAll = true
 				break
 			}
@@ -1309,6 +1327,12 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 			if plan.limit > 0 && len(docs) >= int(plan.limit) {
 				return docs, nil
 			}
+		}
+		if r.err != nil {
+			if totalExamined+r.errExaminedIdx > maxDocuments {
+				return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
+			}
+			return nil, r.err
 		}
 		if totalExamined+r.examined > maxDocuments || r.stoppedByMaxDoc {
 			return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
