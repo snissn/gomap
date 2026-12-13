@@ -879,25 +879,27 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}(plan)
-	beforeDurableWait := t.beforeDurableWait
+	afterCommit := t.beforeDurableWait
 	t.beforeDurableWait = nil
-	if beforeDurableWait != nil {
-		origBeforeDurableWait := beforeDurableWait
+	var beforeDurableWait func()
+	if afterCommit != nil && t.db != nil && t.db.NativeCommandWALGroupCommitActive() {
 		beforeDurableWait = func() {
 			t.releaseStageBuffersBeforeDurableWait()
-			origBeforeDurableWait()
+			afterCommit()
 		}
-	}
-	var validateWriteEffects func(uint64, *txnhistory.History) (bool, error)
-	if hasCapacityBarrierEffects(effects) {
-		if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
-			return err
-		}
-		validateWriteEffects = t.validatePreCollapsedWriteEffects
 	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
 	if len(t.bindings) == 1 && !t.rawStaged && t.bindings[0].prebuiltEffects != nil && len(effects) == len(t.bindings[0].effects) {
 		prebuiltEffects = t.bindings[0].prebuiltEffects
+	}
+	var validateWriteEffects func(uint64, *txnhistory.History) (bool, error)
+	// PrebuiltEffects is only constructed off-lock when !hasCapacityBarrierEffects(effects);
+	// skip the O(N*indexes) linear scan inside coord.nativeBulkInsertMu.
+	if prebuiltEffects == nil && hasCapacityBarrierEffects(effects) {
+		if err := admit(2 * uint64(unsafe.Sizeof(uintptr(0)))); err != nil {
+			return err
+		}
+		validateWriteEffects = t.validatePreCollapsedWriteEffects
 	}
 	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, PrebuiltEffects: prebuiltEffects, Dependencies: t.dependencies, ValidateWriteEffects: validateWriteEffects, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
 	native := &t.preparedPub
@@ -1015,6 +1017,9 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		} else {
 			coord.liveDocCount.endMutationNoop()
 		}
+	}
+	if afterCommit != nil {
+		afterCommit()
 	}
 	if journal != nil && journal.requested {
 		journal.completion = result.Journal
