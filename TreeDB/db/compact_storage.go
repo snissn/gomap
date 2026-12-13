@@ -1250,6 +1250,18 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 			stats.ValueLogGC.BytesPending = 0
 		}
 	}
+	// Releasing indexVacuumLeafGuard (or its ValueLogSet pin) above unpins any
+	// zombie leaf-generation segments that leaf-generation-gc transitioned to
+	// State == deleted while the guard was held. Prune their manifest records
+	// and credit LeafGenerationGC stats before the final audit and usage check.
+	if db.indexOuterLeavesInValueLog {
+		prunedGens, prunedFiles, err := db.pruneDeletedLeafGenerations(!maintenanceLocked)
+		if err != nil {
+			return stats, err
+		}
+		stats.LeafGenerationGC.GenerationsDeleted += prunedGens
+		stats.LeafGenerationGC.FilesDeleted += prunedFiles
+	}
 
 	if opts.DisableZeroByteValueLogCleanup {
 		stats.Phases = append(stats.Phases, CompactStoragePhaseStats{

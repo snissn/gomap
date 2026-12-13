@@ -1049,7 +1049,13 @@ GC performs this same durable fallback convergence when pass 1 leaves unpinned
 dead generations in `retiring` solely because of an older recoverable root,
 refreshes conservative outer-leaf durable slot pins when deleted records remain
 unpruned, and awaits bounded in-flight unpinned zombie unlinks via
-`RemoveUnpinnedZombies` before a final settle/prune pass. Dry-run
+`RemoveUnpinnedZombies` (after publishing the refreshed `ValueLogSet`) before
+pruning deleted manifest records. Likewise, after `CompactStorage` releases its
+internal `indexVacuumLeafGuard` (or its `ValueLogSet` pin), it awaits unpinned
+zombie unlinks and prunes any already-`deleted` leaf-generation manifest records
+whose segment files were unpinned by that guard release, crediting
+`LeafGenerationGC.GenerationsDeleted` and `LeafGenerationGC.FilesDeleted` before
+the final audit. Dry-run
 `LeafGenerationGC`, read-only handles, unauthenticated native-semantic backend
 `LeafGenerationGC` calls, and held snapshot pins (`leafGenerationPins`) are
 excluded and never mutate durable slots or drop pinned generations.

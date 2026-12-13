@@ -339,3 +339,101 @@ func TestDemoteSealedLeafLogCurrentWritableSkipsStillAttachedSegments(t *testing
 		t.Fatalf("expected still-attached fileID2=%d to remain currentWritable", fileID2)
 	}
 }
+
+func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.T) {
+	origProbe := leafGenerationPackPromotionTargetProbe
+	leafGenerationPackPromotionTargetProbe = func(*leafGenerationPackPromotionAuthority) error {
+		return fmt.Errorf("%w: injected unsupported leaf pack target", rootpublication.ErrNamespacePersistenceUnsupported)
+	}
+	t.Cleanup(func() {
+		leafGenerationPackPromotionTargetProbe = origProbe
+	})
+
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+		KeepRecent:                 1,
+		DisableBackgroundPrune:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 0, d.valueLogIdentityPins)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	d.SetLeafPageLog(leafLog)
+	t.Cleanup(func() { _ = leafLog.Close() })
+
+	writeBatch := func(start, end int, fill byte) {
+		b := d.NewBatch()
+		val := bytes.Repeat([]byte{fill}, 220)
+		for i := start; i < end; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k/%06d", i)), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		_ = b.Close()
+	}
+
+	// Create a partially-dead sealed generation (gen 1, so pack runs and hits
+	// unsupported) and a fully-dead sealed generation (gen 2) whose alternate
+	// durable fallback root is already converged past gen 2 before CompactStorage.
+	writeBatch(0, 600, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 1: %v", err)
+	}
+	writeBatch(1000, 1400, 'b')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf 2: %v", err)
+	}
+	writeBatch(0, 450, 'c')
+	writeBatch(1000, 1400, 'd')
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+	if err := d.refreshDurableRootFallback(); err != nil {
+		t.Fatalf("refreshDurableRootFallback: %v", err)
+	}
+
+	stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode:                            CompactStorageFull,
+		LeafPackMinExpectedReclaimBytes: 1,
+		LeafPackMinReclaimPerCopyPPM:    1,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full): %v", err)
+	}
+
+	sawUnsupportedPack := false
+	for _, phase := range stats.Phases {
+		if strings.HasPrefix(phase.Name, "leaf-generation-pack-") && phase.Status == CompactStoragePhaseStatusUnsupported {
+			sawUnsupportedPack = true
+		}
+	}
+	if !sawUnsupportedPack {
+		t.Fatalf("expected unsupported leaf-generation-pack phase, phases=%+v", stats.Phases)
+	}
+	if stats.LeafGenerationGC.GenerationsDeleted == 0 || stats.LeafGenerationGC.FilesDeleted == 0 || stats.LeafGenerationGC.BytesDeleted == 0 {
+		t.Fatalf("expected post-guard prune to credit dead leaf generation deletion, gc=%+v phases=%+v", stats.LeafGenerationGC, stats.Phases)
+	}
+	d.mu.RLock()
+	hasDeleted := manifestHasDeletedLeafGenerationRecord(d.leafGenerationManifest)
+	d.mu.RUnlock()
+	if hasDeleted {
+		t.Fatalf("expected no unpruned deleted leaf-generation records after CompactStorage, gc=%+v", stats.LeafGenerationGC)
+	}
+	if prunedGens, prunedFiles, err := d.PruneDeletedLeafGenerations(); err != nil || prunedGens != 0 || prunedFiles != 0 {
+		t.Fatalf("expected PruneDeletedLeafGenerations to be no-op after CompactStorage, got gens=%d files=%d err=%v", prunedGens, prunedFiles, err)
+	}
+	for _, key := range []string{"k/000000", "k/000599", "k/001000", "k/001399"} {
+		got, err := d.Get([]byte(key))
+		if err != nil || len(got) != 220 {
+			t.Fatalf("Get(%s) after CompactStorage = (%d bytes, %v), want 220 bytes", key, len(got), err)
+		}
+	}
+}

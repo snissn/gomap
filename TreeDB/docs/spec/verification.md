@@ -784,7 +784,9 @@ snapshot errors while preserving pager/untrackable eligibility. Existing
 `TestDurableRootPublicationRejectsUnregisteredCanonicalValueLogPath`,
 `TestDurableRootRecoveryRetainsAndReplacesBothSlotDependencyClosures`,
 `TestLeafGenerationGC_DryRunRetainsOlderRecoverableRootGeneration`,
-`TestLeafGenerationGC_RetiresPinnedGenerationUntilSnapshotCloses`, and
+`TestLeafGenerationGC_RetiresPinnedGenerationUntilSnapshotCloses`,
+`TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease`,
+`TestBackgroundStorageCompaction_SmallReclaimToBand0WithResidualDebtDoesNotBackoff`, and
 `TestValueLogGC_IncrementalParityWithFullScan` retain ownership of registration,
 recovery-slot, pin, and GC safety checks. The tests establish correctness and
 path selection; same-harness native sync-load and ordinary guardrails remain
