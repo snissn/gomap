@@ -485,19 +485,21 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				break
 			}
 			ref := tasks[taskIdx].typedRef.Ref
-			raw, err := rc.read(ref, rawScratch)
-			if err != nil {
-				setErr(err)
-				return
-			}
-			rawScratch = raw
-
 			partCacheable := cacheable && ref.Checksum != 0 && ref.Length > 0
-			allStringHits := len(stringCols) > 0 && partCacheable
-			cachedRows := 0
-			if len(stringCols) > 0 {
+			headerKey, hasHeaderKey := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref)
+
+			var (
+				rowCount      int
+				metaSummary   typedColumnAdapterMetadataPartSummary
+				haveRowCount  bool
+				haveIntMeta   bool
+				allStringHits bool
+				cachedRows    int
+			)
+			lookupStringMinMax := func() {
 				missedCols = missedCols[:0]
 				if partCacheable {
+					allStringHits = true
 					baseKey := columnMetaStringMinMaxCacheKey{
 						rootDir:    view.ColumnAssetRootDir,
 						namespace:  ref.Namespace,
@@ -529,91 +531,148 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				}
 			}
 
-			var rowCount int
-			var metaSummary typedColumnAdapterMetadataPartSummary
-			if needIntStats {
-				metaSummary, err = typedColumnAdapterParseMetadataSummary(raw, true, nil)
+			// When the segment is already verified in the persistent mmap pool,
+			// consult cross-query metadata caches before reading or re-parsing
+			// raw part bytes.
+			verifiedInPool, verifyErr := rc.isVerifiedInPersistentPool(ref)
+			if verifyErr != nil {
+				setErr(verifyErr)
+				return
+			}
+			if verifiedInPool {
+				if len(stringCols) > 0 {
+					lookupStringMinMax()
+					if allStringHits {
+						rowCount = cachedRows
+						haveRowCount = true
+					}
+				}
+				if hasHeaderKey {
+					if cached, ok := globalColumnPartHeaderCache.get(headerKey); ok {
+						if needIntStats {
+							if cached.statsParsed {
+								metaSummary = typedColumnAdapterMetadataPartSummary{
+									Rows:        cached.imageHeader.Rows,
+									HasIntStats: cached.hasIntStats,
+									IntStats:    cached.intMeta,
+								}
+								rowCount = cached.imageHeader.Rows
+								haveIntMeta = true
+								haveRowCount = true
+							}
+						} else if !haveRowCount {
+							rowCount = cached.imageHeader.Rows
+							haveRowCount = true
+						}
+					}
+				}
+			}
+
+			needRaw := (needIntStats && !haveIntMeta) ||
+				(len(stringCols) > 0 && !allStringHits) ||
+				!haveRowCount
+
+			if needRaw {
+				raw, err := rc.read(ref, rawScratch)
 				if err != nil {
 					setErr(err)
 					return
 				}
-				rowCount = metaSummary.Rows
-			}
+				rawScratch = raw
 
-			if len(stringCols) > 0 {
-				if allStringHits {
-					if !needIntStats {
-						rowCount = cachedRows
-					}
-				} else {
-					image, err := typedcolumn.ParseColumnPartImage(raw)
+				if len(stringCols) > 0 && !verifiedInPool {
+					lookupStringMinMax()
+				}
+
+				if needIntStats && !haveIntMeta {
+					metaSummary, _, err = lookupOrParseColumnPartMetadataSummaryCached(view.ColumnAssetRootDir, ref, raw, true)
 					if err != nil {
 						setErr(err)
 						return
 					}
-					if !needIntStats {
-						rowCount = image.Rows
-					}
-					if rowCount > 0 {
-						clear(missedIdx)
-						for mi, colName := range missedCols {
-							missedIdx[colName] = mi
-						}
-						subOut := missedVals[:len(missedCols)]
-						if err := extractColumnPartStringDictMinMax(image, raw, missedIdx, subOut, &ws); err != nil {
-							setErr(fmt.Errorf("%w: string dictionary metadata decode: %v", ErrColumnQueryPlanUnsupported, err))
-							return
-						}
-						for mi, colName := range missedCols {
-							si := stringColsIdx[colName]
-							partStrVals[si] = subOut[mi]
-							if partCacheable {
-								globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
-									rootDir:    view.ColumnAssetRootDir,
-									namespace:  ref.Namespace,
-									fileID:     ref.FileID,
-									offset:     ref.Offset,
-									length:     ref.Length,
-									checksum:   ref.Checksum,
-									partID:     ref.PartID,
-									generation: ref.Generation,
-									column:     colName,
-								}, columnMetaStringMinMaxCacheVal{
-									rows:     rowCount,
-									found:    subOut[mi].found,
-									hasValue: subOut[mi].hasValue,
-									minStr:   subOut[mi].minStr,
-									maxStr:   subOut[mi].maxStr,
-								})
-							}
+					rowCount = metaSummary.Rows
+					haveIntMeta = true
+					haveRowCount = true
+				}
+
+				if len(stringCols) > 0 {
+					if allStringHits {
+						if !haveRowCount {
+							rowCount = cachedRows
+							haveRowCount = true
 						}
 					} else {
-						for _, colName := range missedCols {
-							si := stringColsIdx[colName]
-							partStrVals[si] = columnMetaStringMinMax{}
-							if partCacheable {
-								globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
-									rootDir:    view.ColumnAssetRootDir,
-									namespace:  ref.Namespace,
-									fileID:     ref.FileID,
-									offset:     ref.Offset,
-									length:     ref.Length,
-									checksum:   ref.Checksum,
-									partID:     ref.PartID,
-									generation: ref.Generation,
-									column:     colName,
-								}, columnMetaStringMinMaxCacheVal{rows: 0})
+						image, _, err := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
+						if err != nil {
+							setErr(err)
+							return
+						}
+						if !haveRowCount {
+							rowCount = image.Rows
+							haveRowCount = true
+						}
+						if rowCount > 0 {
+							clear(missedIdx)
+							for mi, colName := range missedCols {
+								missedIdx[colName] = mi
+							}
+							subOut := missedVals[:len(missedCols)]
+							if err := extractColumnPartStringDictMinMax(image, raw, missedIdx, subOut, &ws); err != nil {
+								setErr(fmt.Errorf("%w: string dictionary metadata decode: %v", ErrColumnQueryPlanUnsupported, err))
+								return
+							}
+							for mi, colName := range missedCols {
+								si := stringColsIdx[colName]
+								partStrVals[si] = subOut[mi]
+								if partCacheable {
+									globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
+										rootDir:    view.ColumnAssetRootDir,
+										namespace:  ref.Namespace,
+										fileID:     ref.FileID,
+										offset:     ref.Offset,
+										length:     ref.Length,
+										checksum:   ref.Checksum,
+										partID:     ref.PartID,
+										generation: ref.Generation,
+										column:     colName,
+									}, columnMetaStringMinMaxCacheVal{
+										rows:     rowCount,
+										found:    subOut[mi].found,
+										hasValue: subOut[mi].hasValue,
+										minStr:   subOut[mi].minStr,
+										maxStr:   subOut[mi].maxStr,
+									})
+								}
+							}
+						} else {
+							for _, colName := range missedCols {
+								si := stringColsIdx[colName]
+								partStrVals[si] = columnMetaStringMinMax{}
+								if partCacheable {
+									globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
+										rootDir:    view.ColumnAssetRootDir,
+										namespace:  ref.Namespace,
+										fileID:     ref.FileID,
+										offset:     ref.Offset,
+										length:     ref.Length,
+										checksum:   ref.Checksum,
+										partID:     ref.PartID,
+										generation: ref.Generation,
+										column:     colName,
+									}, columnMetaStringMinMaxCacheVal{rows: 0})
+								}
 							}
 						}
 					}
+				} else if !haveRowCount {
+					image, _, err := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					rowCount = image.Rows
+					haveRowCount = true
 				}
-			} else if !needIntStats {
-				image, err := typedcolumn.ParseColumnPartImage(raw)
-				if err != nil {
-					setErr(err)
-					return
-				}
-				rowCount = image.Rows
 			}
 
 			localRows += int64(rowCount)
