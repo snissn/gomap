@@ -2993,8 +2993,8 @@ func (db *DB) AppendRawKVSingleCommandWAL(op commitlog.RawKVOperation, sync bool
 	if db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{op})
 	if err != nil {
@@ -3099,8 +3099,8 @@ func (db *DB) appendRawKVPointCommandWALTrustedWithRevision(op commitlog.RawKVOp
 	if db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	return db.appendRawKVPointCommandWALV2Direct(op, key, value, revision, rawKVCommandWALAppendMode(sync))
 }
@@ -3130,8 +3130,8 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 	if db.closing.Load() || db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	sync := mode.sync()
 	capturedDurable := mode == RawKVCommandWALAppendCapturedDurable
@@ -3582,8 +3582,8 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	if db.closing.Load() || db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()
 	}
-	if db.commandWALFlushPoisoned.Load() {
-		return 0, fmt.Errorf("%w: command wal post-append failure; reopen required", ErrRecoveryRequired)
+	if err := db.commandWALPoisonedError(); err != nil {
+		return 0, err
 	}
 	planningStart := time.Time{}
 	if requestTiming != nil {
@@ -3788,6 +3788,8 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			journal := db.commandJournal
 			if db.closing.Load() {
 				flushErr = ErrClosed
+			} else if poisonErr := db.commandWALPoisonedError(); poisonErr != nil {
+				flushErr = poisonErr
 			} else if journal != nil {
 				flushErr = journal.FlushObserved(false)
 				if flushErr == nil && db.testFailCommandWALFlush.Load() {

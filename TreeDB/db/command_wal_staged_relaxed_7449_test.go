@@ -175,6 +175,31 @@ func TestCommandWALStagedRelaxed7449_ReadOnlyRejected(t *testing.T) {
 	}
 }
 
+func TestCommandWALStagedRelaxed7449_PublicationPoisonedRejected(t *testing.T) {
+	for _, lanes := range []int{1, 4} {
+		t.Run(fmt.Sprintf("lanes=%d", lanes), func(t *testing.T) {
+			d := stagedWAL7449OpenDB(t, t.TempDir(), lanes, ProfileCommandWALRelaxed)
+			defer func() { _ = d.Close() }()
+
+			d.publicationPoisoned.Store(true)
+
+			intent, err := d.NewCommandWALIntent(
+				commitlog.CommandKindRawKVBatch,
+				commitlog.CommandScopeRawKV,
+				commitlog.PayloadFormatRawKVBatchV1,
+				stagedWAL7449Payload(t, "k-pub-poison", "v-pub-poison"),
+			)
+			if err != nil {
+				t.Fatalf("NewCommandWALIntent: %v", err)
+			}
+			_, err = d.AppendStagedCommandWALIntent(intent, false)
+			if !errors.Is(err, ErrRecoveryRequired) {
+				t.Fatalf("AppendStagedCommandWALIntent with publicationPoisoned err = %v, want ErrRecoveryRequired", err)
+			}
+		})
+	}
+}
+
 func TestCommandWALStagedRelaxed7449_DurableSyncEscalation(t *testing.T) {
 	t.Run("durable_profile_escalates_relaxed_arg", func(t *testing.T) {
 		for _, lanes := range []int{1, 4} {
