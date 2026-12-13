@@ -32,6 +32,13 @@ type ParallelRowScanOptions struct {
 	// MinPartitions is the minimum number of key-range partitions required
 	// before spawning parallel workers. Values <= 1 default to 2.
 	MinPartitions int
+	// ProbeFirstPartition applies to ScanBorrowedDocumentsParallelPartitions
+	// when multiple partitions are scheduled. It runs partition 0 inline on
+	// the caller goroutine before spawning parallel workers for partitions
+	// 1..N-1. When partition 0 returns ErrStopParallelPartitionScan, no worker
+	// goroutines are spawned and no speculative reads are issued on later
+	// partitions.
+	ProbeFirstPartition bool
 	// StartID is the inclusive lower bound on document IDs (empty means unbounded).
 	StartID []byte
 	// EndID is the exclusive upper bound on document IDs (empty means unbounded).
@@ -247,7 +254,7 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 		if len(opts.StartID) > 0 && len(opts.EndID) > 0 && bytes.Compare(opts.StartID, opts.EndID) >= 0 {
 			return nil
 		}
-		return c.nativeScanBorrowedDocumentsParallelPartitions(ctx, workers, minPartitions, opts.StartID, opts.EndID, partitionFn)
+		return c.nativeScanBorrowedDocumentsParallelPartitions(ctx, workers, minPartitions, opts.ProbeFirstPartition, opts.StartID, opts.EndID, partitionFn)
 	}
 	if c.db == nil {
 		return errCollectionDBNil
@@ -273,7 +280,7 @@ func (c *Collection) ScanBorrowedDocumentsParallelPartitions(
 		return errCollectionNotFound
 	}
 
-	return c.scanBorrowedDocumentsParallelPartitionsWithSnapshot(ctx, snap, catalog, workers, minPartitions, opts.StartID, opts.EndID, partitionFn)
+	return c.scanBorrowedDocumentsParallelPartitionsWithSnapshot(ctx, snap, catalog, workers, minPartitions, opts.ProbeFirstPartition, opts.StartID, opts.EndID, partitionFn)
 }
 
 func (c *Collection) scanBorrowedDocumentsParallelPartitionsWithSnapshot(
@@ -282,6 +289,7 @@ func (c *Collection) scanBorrowedDocumentsParallelPartitionsWithSnapshot(
 	catalog *collectionCatalog,
 	workers int,
 	minPartitions int,
+	probeFirstPartition bool,
 	startID []byte,
 	endID []byte,
 	partitionFn func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error,
@@ -304,7 +312,7 @@ func (c *Collection) scanBorrowedDocumentsParallelPartitionsWithSnapshot(
 			return nil
 		}
 		if len(ranges) >= minPartitions {
-			return runParallelPrimaryPartitions(ctx, snap, catalog, primaryRootName, ranges, workers, partitionFn)
+			return runParallelPrimaryPartitions(ctx, snap, catalog, primaryRootName, ranges, workers, probeFirstPartition, partitionFn)
 		}
 	}
 
@@ -338,13 +346,10 @@ func runParallelPrimaryPartitions(
 	primaryRootName string,
 	ranges []tree.KeyRange,
 	workers int,
+	probeFirstPartition bool,
 	partitionFn func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	numPartitions := len(ranges)
-	n := workers
-	if numPartitions < n {
-		n = numPartitions
-	}
 	scanCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -374,6 +379,123 @@ func runParallelPrimaryPartitions(
 		cancel()
 	}
 
+	runPartition := func(idx int, idBufPtr *[]byte) bool {
+		kr := ranges[idx]
+		curIt, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, kr.Start, kr.End, false)
+		if err != nil {
+			recordErr(err)
+			return false
+		}
+		defer func() {
+			if curIt != nil {
+				_ = curIt.Close()
+			}
+		}()
+
+		needAdvance := false
+		rowsSinceCtxCheck := 0
+		done := curIt == nil
+
+		next := func() (BorrowedDocumentRecord, bool, error) {
+			if done {
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			if stopped.Load() {
+				done = true
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			if cancelled.Load() {
+				done = true
+				return BorrowedDocumentRecord{}, false, scanCtx.Err()
+			}
+			rowsSinceCtxCheck++
+			if rowsSinceCtxCheck >= 256 {
+				rowsSinceCtxCheck = 0
+				if stopped.Load() {
+					done = true
+					return BorrowedDocumentRecord{}, false, nil
+				}
+				if err := scanCtx.Err(); err != nil {
+					done = true
+					if stopped.Load() && ctx.Err() == nil {
+						return BorrowedDocumentRecord{}, false, nil
+					}
+					cancelled.Store(true)
+					return BorrowedDocumentRecord{}, false, err
+				}
+			}
+			if needAdvance {
+				curIt.Next()
+				needAdvance = false
+			}
+			for curIt.Valid() {
+				if curIt.IsDeleted() {
+					curIt.Next()
+					continue
+				}
+				idBuf := append((*idBufPtr)[:0], curIt.UnsafeKey()...)
+				*idBufPtr = idBuf
+				doc := curIt.UnsafeValue()
+				if doc == nil {
+					if err := curIt.Error(); err != nil {
+						done = true
+						return BorrowedDocumentRecord{}, false, err
+					}
+				}
+				needAdvance = true
+				return BorrowedDocumentRecord{ID: idBuf, Document: doc}, true, nil
+			}
+			done = true
+			if err := curIt.Error(); err != nil {
+				return BorrowedDocumentRecord{}, false, err
+			}
+			return BorrowedDocumentRecord{}, false, nil
+		}
+
+		partErr := partitionFn(idx, numPartitions, next)
+		var closeErr error
+		if curIt != nil {
+			it := curIt
+			curIt = nil
+			closeErr = it.Close()
+		}
+		if partErr != nil {
+			recordErr(partErr)
+			if closeErr != nil && !errors.Is(partErr, ErrStopParallelPartitionScan) {
+				recordErr(closeErr)
+			}
+			return false
+		}
+		if closeErr != nil {
+			recordErr(closeErr)
+			return false
+		}
+		return true
+	}
+
+	remaining := numPartitions
+	if probeFirstPartition && numPartitions > 1 {
+		idBufPtr := acquireParallelScanIDBuf()
+		ok := runPartition(0, idBufPtr)
+		releaseParallelScanIDBuf(idBufPtr)
+		if !ok || stopped.Load() || cancelled.Load() {
+			if firstErr != nil {
+				return firstErr
+			}
+			if stopped.Load() {
+				return nil
+			}
+			return ctx.Err()
+		}
+		nextRangeIdx.Store(1)
+		remaining = numPartitions - 1
+	}
+
+	n := workers
+	if remaining < n {
+		n = remaining
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(n)
 	for workerID := 0; workerID < n; workerID++ {
@@ -396,87 +518,7 @@ func runParallelPrimaryPartitions(
 				if idx >= numPartitions {
 					return
 				}
-				kr := ranges[idx]
-				curIt, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, kr.Start, kr.End, false)
-				if err != nil {
-					recordErr(err)
-					return
-				}
-
-				needAdvance := false
-				rowsSinceCtxCheck := 0
-				done := curIt == nil
-
-				next := func() (BorrowedDocumentRecord, bool, error) {
-					if done {
-						return BorrowedDocumentRecord{}, false, nil
-					}
-					if stopped.Load() {
-						done = true
-						return BorrowedDocumentRecord{}, false, nil
-					}
-					if cancelled.Load() {
-						done = true
-						return BorrowedDocumentRecord{}, false, scanCtx.Err()
-					}
-					rowsSinceCtxCheck++
-					if rowsSinceCtxCheck >= 256 {
-						rowsSinceCtxCheck = 0
-						if stopped.Load() {
-							done = true
-							return BorrowedDocumentRecord{}, false, nil
-						}
-						if err := scanCtx.Err(); err != nil {
-							done = true
-							if stopped.Load() && ctx.Err() == nil {
-								return BorrowedDocumentRecord{}, false, nil
-							}
-							cancelled.Store(true)
-							return BorrowedDocumentRecord{}, false, err
-						}
-					}
-					if needAdvance {
-						curIt.Next()
-						needAdvance = false
-					}
-					for curIt.Valid() {
-						if curIt.IsDeleted() {
-							curIt.Next()
-							continue
-						}
-						idBuf := append((*idBufPtr)[:0], curIt.UnsafeKey()...)
-						*idBufPtr = idBuf
-						doc := curIt.UnsafeValue()
-						if doc == nil {
-							if err := curIt.Error(); err != nil {
-								done = true
-								return BorrowedDocumentRecord{}, false, err
-							}
-						}
-						needAdvance = true
-						return BorrowedDocumentRecord{ID: idBuf, Document: doc}, true, nil
-					}
-					done = true
-					if err := curIt.Error(); err != nil {
-						return BorrowedDocumentRecord{}, false, err
-					}
-					return BorrowedDocumentRecord{}, false, nil
-				}
-
-				partErr := partitionFn(idx, numPartitions, next)
-				var closeErr error
-				if curIt != nil {
-					closeErr = curIt.Close()
-				}
-				if partErr != nil {
-					recordErr(partErr)
-					if closeErr != nil && !errors.Is(partErr, ErrStopParallelPartitionScan) {
-						recordErr(closeErr)
-					}
-					return
-				}
-				if closeErr != nil {
-					recordErr(closeErr)
+				if !runPartition(idx, idBufPtr) {
 					return
 				}
 			}
@@ -1283,6 +1325,7 @@ func (c *Collection) nativeScanBorrowedDocumentsParallelPartitions(
 	ctx context.Context,
 	workers int,
 	minPartitions int,
+	probeFirstPartition bool,
 	startID, endID []byte,
 	partitionFn func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) (resultErr error) {
@@ -1294,7 +1337,7 @@ func (c *Collection) nativeScanBorrowedDocumentsParallelPartitions(
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
-	return read.scanBorrowedDocumentsPartitionsRange(ctx, workers, minPartitions, startID, endID, partitionFn)
+	return read.scanBorrowedDocumentsPartitionsRange(ctx, workers, minPartitions, probeFirstPartition, startID, endID, partitionFn)
 }
 
 func nativeParRunPartitions(
@@ -1304,32 +1347,16 @@ func nativeParRunPartitions(
 	baseRoot uint64,
 	ranges []tree.KeyRange,
 	workers int,
+	probeFirstPartition bool,
 	partitionFn func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) error {
 	numPartitions := len(ranges)
-	n := workers
-	if numPartitions < n {
-		n = numPartitions
-	}
 	allocator := capture.NativeAllocator()
 	const initialValueScratchCap = 512
 	initialValueScratchCharge := memtable.COWAllocationCharge(initialValueScratchCap)
 	projWorkspaceCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(tree.OwnedPointerProjectionWorkspace{})))
 	projStorageCharge := memtable.COWAllocationCharge(tree.OwnedPointerProjectionAllocationSize())
 	initialCharge := projWorkspaceCharge + projStorageCharge + initialValueScratchCharge
-
-	leases := make([]*memtable.COWExternalLease, 0, n)
-	for i := 0; i < n; i++ {
-		lease, err := allocator.AdmitNativeBytes(initialCharge)
-		if err != nil {
-			if len(leases) == 0 {
-				return err
-			}
-			break
-		}
-		leases = append(leases, lease)
-	}
-	n = len(leases)
 
 	readLeaf := nativeParReadLeafFunc(capture, snap)
 	physicalValInto, hasValInto := capture.(nativePhysicalValueIntoReader)
@@ -1364,189 +1391,263 @@ func nativeParRunPartitions(
 		cancel()
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for workerID := 0; workerID < n; workerID++ {
-		go func(lease *memtable.COWExternalLease) {
-			defer wg.Done()
-			var projection tree.OwnedPointerProjectionWorkspace
-			var projAdmitted bool
-			charge := initialCharge
-			valueScratchCharge := initialValueScratchCharge
-			valueScratch := make([]byte, 0, initialValueScratchCap)
+	runWorker := func(lease *memtable.COWExternalLease, singlePartitionIdx int, keepLease bool) (leaseKept bool) {
+		var projection tree.OwnedPointerProjectionWorkspace
+		var projAdmitted bool
+		charge := initialCharge
+		valueScratchCharge := initialValueScratchCharge
+		valueScratch := make([]byte, 0, initialValueScratchCap)
+		completedNormally := false
 
-			defer func() {
-				projection = tree.OwnedPointerProjectionWorkspace{}
-				valueScratch = nil
-				lease.Close()
-			}()
+		defer func() {
+			projection = tree.OwnedPointerProjectionWorkspace{}
+			valueScratch = nil
+			if keepLease && completedNormally {
+				if charge != initialCharge {
+					_ = lease.Resize(initialCharge)
+				}
+				leaseKept = true
+				return
+			}
+			lease.Close()
+		}()
 
-			base, err := snap.NativeReaderAtRoot(baseRoot)
+		base, err := snap.NativeReaderAtRoot(baseRoot)
+		if err != nil {
+			recordErr(err)
+			return
+		}
+
+		admit := func(delta uint64) error {
+			if delta > ^uint64(0)-charge {
+				return memtable.ErrCOWCapacity
+			}
+			if err := lease.Resize(charge + delta); err != nil {
+				return err
+			}
+			charge += delta
+			return nil
+		}
+		admitProj := func(rawBytes uint64) error {
+			chargeBytes := memtable.COWAllocationCharge(rawBytes)
+			if !projAdmitted && chargeBytes <= projStorageCharge {
+				projAdmitted = true
+				return nil
+			}
+			return admit(chargeBytes)
+		}
+
+		for {
+			if cancelled.Load() || stopped.Load() {
+				return
+			}
+			if err := scanCtx.Err(); err != nil {
+				if !stopped.Load() {
+					recordErr(err)
+				}
+				return
+			}
+			var idx int
+			if singlePartitionIdx >= 0 {
+				idx = singlePartitionIdx
+			} else {
+				idx = int(nextRangeIdx.Add(1) - 1)
+				if idx >= numPartitions {
+					return
+				}
+			}
+			kr := ranges[idx]
+			curIt, err := base.OwnedPointerProjectionIteratorWithWorkspace(kr.Start, kr.End, readLeaf, &projection, admitProj)
 			if err != nil {
 				recordErr(err)
 				return
 			}
 
-			admit := func(delta uint64) error {
-				if delta > ^uint64(0)-charge {
-					return memtable.ErrCOWCapacity
-				}
-				if err := lease.Resize(charge + delta); err != nil {
-					return err
-				}
-				charge += delta
-				return nil
-			}
-			admitProj := func(rawBytes uint64) error {
-				chargeBytes := memtable.COWAllocationCharge(rawBytes)
-				if !projAdmitted && chargeBytes <= projStorageCharge {
-					projAdmitted = true
-					return nil
-				}
-				return admit(chargeBytes)
-			}
+			needAdvance := false
+			rowsSinceCtxCheck := 0
+			done := false
 
-			for {
-				if cancelled.Load() || stopped.Load() {
-					return
+			next := func() (BorrowedDocumentRecord, bool, error) {
+				if done {
+					return BorrowedDocumentRecord{}, false, nil
 				}
-				if err := scanCtx.Err(); err != nil {
-					if !stopped.Load() {
-						recordErr(err)
-					}
-					return
+				if stopped.Load() {
+					done = true
+					return BorrowedDocumentRecord{}, false, nil
 				}
-				idx := int(nextRangeIdx.Add(1) - 1)
-				if idx >= numPartitions {
-					return
+				if cancelled.Load() {
+					done = true
+					return BorrowedDocumentRecord{}, false, scanCtx.Err()
 				}
-				kr := ranges[idx]
-				curIt, err := base.OwnedPointerProjectionIteratorWithWorkspace(kr.Start, kr.End, readLeaf, &projection, admitProj)
-				if err != nil {
-					recordErr(err)
-					return
-				}
-
-				needAdvance := false
-				rowsSinceCtxCheck := 0
-				done := false
-
-				next := func() (BorrowedDocumentRecord, bool, error) {
-					if done {
-						return BorrowedDocumentRecord{}, false, nil
-					}
+				rowsSinceCtxCheck++
+				if rowsSinceCtxCheck >= 256 {
+					rowsSinceCtxCheck = 0
 					if stopped.Load() {
 						done = true
 						return BorrowedDocumentRecord{}, false, nil
 					}
-					if cancelled.Load() {
+					if err := scanCtx.Err(); err != nil {
 						done = true
-						return BorrowedDocumentRecord{}, false, scanCtx.Err()
-					}
-					rowsSinceCtxCheck++
-					if rowsSinceCtxCheck >= 256 {
-						rowsSinceCtxCheck = 0
-						if stopped.Load() {
-							done = true
+						if stopped.Load() && ctx.Err() == nil {
 							return BorrowedDocumentRecord{}, false, nil
 						}
-						if err := scanCtx.Err(); err != nil {
-							done = true
-							if stopped.Load() && ctx.Err() == nil {
-								return BorrowedDocumentRecord{}, false, nil
-							}
-							cancelled.Store(true)
-							return BorrowedDocumentRecord{}, false, err
-						}
-					}
-					if needAdvance {
-						curIt.Next()
-						needAdvance = false
-					}
-					for curIt.Valid() {
-						value, ptr, flags, _ := iterator.UnsafeEntryWithRevision(curIt)
-						if err := curIt.Error(); err != nil {
-							done = true
-							return BorrowedDocumentRecord{}, false, err
-						}
-						if flags&node.FlagTombstone != 0 {
-							rowsSinceCtxCheck++
-							if rowsSinceCtxCheck >= 256 {
-								rowsSinceCtxCheck = 0
-								if stopped.Load() {
-									done = true
-									return BorrowedDocumentRecord{}, false, nil
-								}
-								if cancelled.Load() {
-									done = true
-									return BorrowedDocumentRecord{}, false, scanCtx.Err()
-								}
-								if err := scanCtx.Err(); err != nil {
-									done = true
-									if stopped.Load() && ctx.Err() == nil {
-										return BorrowedDocumentRecord{}, false, nil
-									}
-									cancelled.Store(true)
-									return BorrowedDocumentRecord{}, false, err
-								}
-							}
-							curIt.Next()
-							continue
-						}
-						recID := curIt.UnsafeKey()
-						var doc []byte
-						if flags&node.FlagPointer != 0 {
-							if hasValInto {
-								val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
-								if err != nil {
-									done = true
-									return BorrowedDocumentRecord{}, false, err
-								}
-								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
-									if err := admit(newCharge - valueScratchCharge); err != nil {
-										done = true
-										return BorrowedDocumentRecord{}, false, err
-									}
-									valueScratchCharge = newCharge
-								}
-								valueScratch = val
-								doc = val
-							} else {
-								val, err := physicalVal.NativeValueAtPointer(ptr, nil)
-								if err != nil {
-									done = true
-									return BorrowedDocumentRecord{}, false, err
-								}
-								doc = val
-							}
-						} else {
-							doc = value
-						}
-						needAdvance = true
-						return BorrowedDocumentRecord{ID: recID, Document: doc}, true, nil
-					}
-					done = true
-					if err := curIt.Error(); err != nil {
+						cancelled.Store(true)
 						return BorrowedDocumentRecord{}, false, err
 					}
-					return BorrowedDocumentRecord{}, false, nil
 				}
-
-				partErr := partitionFn(idx, numPartitions, next)
-				closeErr := curIt.Close()
-				projection.Reset()
-				if partErr != nil {
-					recordErr(partErr)
-					if closeErr != nil && !errors.Is(partErr, ErrStopParallelPartitionScan) {
-						recordErr(closeErr)
+				if needAdvance {
+					curIt.Next()
+					needAdvance = false
+				}
+				for curIt.Valid() {
+					value, ptr, flags, _ := iterator.UnsafeEntryWithRevision(curIt)
+					if err := curIt.Error(); err != nil {
+						done = true
+						return BorrowedDocumentRecord{}, false, err
 					}
-					return
+					if flags&node.FlagTombstone != 0 {
+						rowsSinceCtxCheck++
+						if rowsSinceCtxCheck >= 256 {
+							rowsSinceCtxCheck = 0
+							if stopped.Load() {
+								done = true
+								return BorrowedDocumentRecord{}, false, nil
+							}
+							if cancelled.Load() {
+								done = true
+								return BorrowedDocumentRecord{}, false, scanCtx.Err()
+							}
+							if err := scanCtx.Err(); err != nil {
+								done = true
+								if stopped.Load() && ctx.Err() == nil {
+									return BorrowedDocumentRecord{}, false, nil
+								}
+								cancelled.Store(true)
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						curIt.Next()
+						continue
+					}
+					recID := curIt.UnsafeKey()
+					var doc []byte
+					if flags&node.FlagPointer != 0 {
+						if hasValInto {
+							val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+							if err != nil {
+								done = true
+								return BorrowedDocumentRecord{}, false, err
+							}
+							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+								if err := admit(newCharge - valueScratchCharge); err != nil {
+									done = true
+									return BorrowedDocumentRecord{}, false, err
+								}
+								valueScratchCharge = newCharge
+							}
+							valueScratch = val
+							doc = val
+						} else {
+							val, err := physicalVal.NativeValueAtPointer(ptr, nil)
+							if err != nil {
+								done = true
+								return BorrowedDocumentRecord{}, false, err
+							}
+							doc = val
+						}
+					} else {
+						doc = value
+					}
+					needAdvance = true
+					return BorrowedDocumentRecord{ID: recID, Document: doc}, true, nil
 				}
-				if closeErr != nil {
-					recordErr(closeErr)
-					return
+				done = true
+				if err := curIt.Error(); err != nil {
+					return BorrowedDocumentRecord{}, false, err
 				}
+				return BorrowedDocumentRecord{}, false, nil
 			}
+
+			partErr := partitionFn(idx, numPartitions, next)
+			closeErr := curIt.Close()
+			projection.Reset()
+			if partErr != nil {
+				recordErr(partErr)
+				if closeErr != nil && !errors.Is(partErr, ErrStopParallelPartitionScan) {
+					recordErr(closeErr)
+				}
+				return
+			}
+			if closeErr != nil {
+				recordErr(closeErr)
+				return
+			}
+			if singlePartitionIdx >= 0 {
+				completedNormally = true
+				return
+			}
+		}
+	}
+
+	remaining := numPartitions
+	var retainedLease *memtable.COWExternalLease
+	if probeFirstPartition && numPartitions > 1 {
+		lease0, err := allocator.AdmitNativeBytes(initialCharge)
+		if err != nil {
+			return err
+		}
+		kept := runWorker(lease0, 0, true)
+		if firstErr != nil {
+			if kept {
+				lease0.Close()
+			}
+			return firstErr
+		}
+		if stopped.Load() {
+			if kept {
+				lease0.Close()
+			}
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			if kept {
+				lease0.Close()
+			}
+			return err
+		}
+		if kept {
+			retainedLease = lease0
+		}
+		nextRangeIdx.Store(1)
+		remaining = numPartitions - 1
+	}
+
+	n := workers
+	if remaining < n {
+		n = remaining
+	}
+	leases := make([]*memtable.COWExternalLease, 0, n)
+	if retainedLease != nil {
+		leases = append(leases, retainedLease)
+	}
+	for len(leases) < n {
+		lease, err := allocator.AdmitNativeBytes(initialCharge)
+		if err != nil {
+			if len(leases) == 0 {
+				return err
+			}
+			break
+		}
+		leases = append(leases, lease)
+	}
+	n = len(leases)
+
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for workerID := 0; workerID < n; workerID++ {
+		go func(lease *memtable.COWExternalLease) {
+			defer wg.Done()
+			runWorker(lease, -1, false)
 		}(leases[workerID])
 	}
 
@@ -1561,6 +1662,7 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPartitionsRange(
 	ctx context.Context,
 	workers int,
 	minPartitions int,
+	probeFirstPartition bool,
 	startID, endID []byte,
 	partitionFn func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) (resultErr error) {
@@ -1602,15 +1704,16 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPartitionsRange(
 				capture := r.capture
 				baseRoot := r.domain.domain.baseRoot
 				r.mu.Unlock()
-				runErr := nativeParRunPartitions(ctx, capture, snap, baseRoot, ranges, workers, partitionFn)
-				r.mu.Lock()
-				r.visits--
-				closeRequested := r.closing && r.visits == 0
-				r.mu.Unlock()
-				if closeRequested {
-					runErr = errors.Join(runErr, r.Close())
-				}
-				return runErr
+				defer func() {
+					r.mu.Lock()
+					r.visits--
+					closeRequested := r.closing && r.visits == 0
+					r.mu.Unlock()
+					if closeRequested {
+						resultErr = errors.Join(resultErr, r.Close())
+					}
+				}()
+				return nativeParRunPartitions(ctx, capture, snap, baseRoot, ranges, workers, probeFirstPartition, partitionFn)
 			}
 		}
 	}
