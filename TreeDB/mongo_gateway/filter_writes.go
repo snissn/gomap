@@ -1078,15 +1078,12 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	if s.filterWriteSelectedHook != nil {
 		s.filterWriteSelectedHook()
 	}
-	var materializer *collections.StoredDocumentJSONMaterializer
-	if format != collections.DocumentFormatBSON {
-		materializer, err = storedDocumentMaterializerForCollection(col)
-		if err != nil {
-			return 0, 0, false, err
-		}
-		if materializer != nil {
-			defer func() { _ = materializer.Close() }()
-		}
+	materializer, err := storedDocumentMaterializerForCollection(col)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if materializer != nil {
+		defer func() { _ = materializer.Close() }()
 	}
 
 	var fastPlan rawBSONSetIncPlan

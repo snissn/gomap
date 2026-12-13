@@ -292,6 +292,54 @@ func TestMongoFilterUpdateManyFastBSONIncDriftRecheck(t *testing.T) {
 	}
 }
 
+func TestMongoFilterUpdateManyBSONFallbackOperators(t *testing.T) {
+	server := newUpdateManyPerfTestServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "docs"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "grp", Value: "a"}, {Key: "nested", Value: bson.D{{Key: "x", Value: int32(1)}}}, {Key: "drop", Value: "yes"}, {Key: "tags", Value: bson.A{"t1"}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "grp", Value: "a"}, {Key: "nested", Value: bson.D{{Key: "x", Value: int32(2)}}}, {Key: "drop", Value: "yes"}, {Key: "tags", Value: bson.A{"t2"}}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// Dotted $set, $unset, and $push are ineligible for the raw top-level
+	// fast plan and must fall back cleanly on DocumentFormatBSON collections.
+	resp := serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "docs"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "grp", Value: "a"}}},
+			{Key: "u", Value: bson.D{
+				{Key: "$set", Value: bson.D{{Key: "nested.x", Value: int32(9)}}},
+				{Key: "$unset", Value: bson.D{{Key: "drop", Value: ""}}},
+				{Key: "$push", Value: bson.D{{Key: "tags", Value: "t3"}}},
+			}},
+			{Key: "multi", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp)
+	assertInt32(t, resp, "n", 2)
+	assertInt32(t, resp, "nModified", 2)
+
+	findResp := serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "docs"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}},
+		{Key: "$db", Value: "app"},
+	})
+	d1 := cursorFirstBatch(t, findResp)[0]
+	if got := d1.Lookup("nested", "x").Int32(); got != 9 {
+		t.Fatalf("d1 nested.x=%d want 9", got)
+	}
+	if !d1.Lookup("drop").IsZero() {
+		t.Fatalf("d1 drop was not unset: %s", d1)
+	}
+	if vals, err := d1.Lookup("tags").Array().Values(); err != nil || len(vals) != 2 {
+		t.Fatalf("d1 tags=%s err=%v want 2 elements", d1.Lookup("tags"), err)
+	}
+}
+
 func TestMongoFilterUpdateManyFastBSONSecondaryUniqueIndexFallback(t *testing.T) {
 	server := newUpdateManyPerfTestServer(t)
 
