@@ -853,12 +853,7 @@ func (p *CommandJournalPool) NextLSN() uint64 {
 	if p == nil || p.owner == nil {
 		return 0
 	}
-	p.owner.mu.Lock()
-	defer p.owner.mu.Unlock()
-	if p.owner.lock == nil || p.owner.exhausted {
-		return 0
-	}
-	return p.owner.nextLSN
+	return p.owner.nextLSNValue(true)
 }
 
 // AppendedLSN returns the highest LSN reserved/appended across all lanes in
@@ -868,15 +863,7 @@ func (p *CommandJournalPool) AppendedLSN() uint64 {
 	if p == nil || p.owner == nil {
 		return 0
 	}
-	p.owner.mu.Lock()
-	defer p.owner.mu.Unlock()
-	if p.owner.exhausted {
-		return ^uint64(0)
-	}
-	if p.owner.nextLSN == 0 {
-		return 0
-	}
-	return p.owner.nextLSN - 1
+	return p.owner.appendedLSNValue()
 }
 
 // DurableFrontier returns the highest contiguous LSN such that every LSN <=

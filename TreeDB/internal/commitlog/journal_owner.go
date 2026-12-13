@@ -27,6 +27,64 @@ type JournalOwner struct {
 	mu        sync.Mutex
 	nextLSN   uint64
 	exhausted bool
+
+	// Cache-line-isolated lock-free single-LSN reservation cursor.
+	// Invariant: fastNext == 0 (slow path under o.mu) or 1 <= fastNext < MaxUint64
+	// (owner is open, unexhausted, and fastNext is the authoritative next LSN).
+	_        cpu.CacheLinePad
+	fastNext atomic.Uint64
+	_        cpu.CacheLinePad
+}
+
+func (o *JournalOwner) freezeFastNextLocked() {
+	if v := o.fastNext.Swap(0); v != 0 {
+		o.nextLSN = v
+	}
+}
+
+func (o *JournalOwner) publishFastNextLocked() {
+	if o.lock != nil && !o.exhausted && o.nextLSN != 0 && o.nextLSN < ^uint64(0) {
+		o.fastNext.Store(o.nextLSN)
+	} else {
+		o.fastNext.Store(0)
+	}
+}
+
+func (o *JournalOwner) nextLSNValue(requireOpen bool) uint64 {
+	if o == nil {
+		return 0
+	}
+	if v := o.fastNext.Load(); v != 0 {
+		return v
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
+	defer o.publishFastNextLocked()
+	if requireOpen && (o.lock == nil || o.exhausted) {
+		return 0
+	}
+	return o.nextLSN
+}
+
+func (o *JournalOwner) appendedLSNValue() uint64 {
+	if o == nil {
+		return 0
+	}
+	if v := o.fastNext.Load(); v != 0 {
+		return v - 1
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
+	defer o.publishFastNextLocked()
+	if o.exhausted {
+		return ^uint64(0)
+	}
+	if o.nextLSN == 0 {
+		return 0
+	}
+	return o.nextLSN - 1
 }
 
 func AcquireJournalOwner(dir string) (*JournalOwner, error) {
@@ -61,7 +119,9 @@ func AcquireJournalOwnerWithOptions(dir string, opts JournalOwnerOptions) (*Jour
 		_ = lock.Close()
 		return nil, errors.New("commitlog: journal owner lsn space exhausted")
 	}
-	return &JournalOwner{lock: lock, nextLSN: opts.InitialLSN + 1}, nil
+	owner := &JournalOwner{lock: lock, nextLSN: opts.InitialLSN + 1}
+	owner.publishFastNextLocked()
+	return owner, nil
 }
 
 // reserveLSN reserves one LSN from this owner. Only CommandJournal should call
@@ -69,8 +129,22 @@ func AcquireJournalOwnerWithOptions(dir string, opts JournalOwnerOptions) (*Jour
 // MaxUint64 is legal exactly once; rollbackReservedLSN reopens that final LSN
 // for one retry if the append fails after the reservation.
 func (o *JournalOwner) reserveLSN() (uint64, error) {
+	if o == nil {
+		return 0, errors.New("commitlog: journal owner is closed")
+	}
+	for {
+		cur := o.fastNext.Load()
+		if cur == 0 || cur >= ^uint64(0)-1 {
+			break
+		}
+		if o.fastNext.CompareAndSwap(cur, cur+1) {
+			return cur, nil
+		}
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
+	defer o.publishFastNextLocked()
 	first, _, err := o.reserveLSNRangeLocked(1)
 	return first, err
 }
@@ -84,6 +158,8 @@ func (o *JournalOwner) rollbackReservedLSN(lsn uint64) error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
+	defer o.publishFastNextLocked()
 	return o.rollbackReservedLSNSerialized(lsn)
 }
 
@@ -127,6 +203,8 @@ func (o *JournalOwner) reserveLSNRange(count uint64) (first uint64, last uint64,
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
+	defer o.publishFastNextLocked()
 	return o.reserveLSNRangeLocked(count)
 }
 
@@ -162,6 +240,7 @@ func (o *JournalOwner) Close() error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
 	if o.lock == nil {
 		return nil
 	}
@@ -545,6 +624,8 @@ func (o *JournalOwner) seedInitialLSN(initialLSN uint64) error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.freezeFastNextLocked()
+	defer o.publishFastNextLocked()
 	if o.lock == nil {
 		return errors.New("commitlog: journal owner is closed")
 	}
@@ -673,10 +754,7 @@ func (j *CommandJournal) reserveLSNLocked() (uint64, error) {
 	if err := j.stableRotationFailStopErrorLocked(); err != nil {
 		return 0, err
 	}
-	j.owner.mu.Lock()
-	defer j.owner.mu.Unlock()
-	first, _, err := j.owner.reserveLSNRangeLocked(1)
-	return first, err
+	return j.owner.reserveLSN()
 }
 
 func (j *CommandJournal) maybeRotateForFrameLocked(frameSize int, syncCurrent bool) error {
@@ -1697,9 +1775,7 @@ func (j *CommandJournal) NextLSN() uint64 {
 	if j == nil || j.owner == nil {
 		return 0
 	}
-	j.owner.mu.Lock()
-	defer j.owner.mu.Unlock()
-	return j.owner.nextLSN
+	return j.owner.nextLSNValue(false)
 }
 
 // AppendedLSN reports the assigned prefix without subtracting from NextLSN,
@@ -1709,12 +1785,7 @@ func (j *CommandJournal) AppendedLSN() uint64 {
 	if j == nil || j.owner == nil {
 		return 0
 	}
-	j.owner.mu.Lock()
-	defer j.owner.mu.Unlock()
-	if j.owner.exhausted {
-		return ^uint64(0)
-	}
-	return j.owner.nextLSN - 1
+	return j.owner.appendedLSNValue()
 }
 
 // CommandAppendOptions configures internal append fast paths on CommandJournal.

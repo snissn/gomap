@@ -3121,11 +3121,14 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 			durableLaneHint: mode.durableLaneHint(),
 		}, mode.sync())
 	}
-	tracked, admissionErr := db.beginSemanticBackendOperation(nil, false)
-	if admissionErr != nil {
-		return 0, admissionErr
+	// Both callers hold teardownMu.RLock() and commandWALRawPublishMu.Lock(),
+	// which strictly excludes ActivatePrivateCOWSemanticOwner (requires
+	// teardownMu.TryLock() and commandWALRawPublishMu.TryLock()), so checking
+	// nativeSemanticActive directly avoids two commandWALRawBarrierMu locks per
+	// point write.
+	if db.nativeSemanticActive.Load() {
+		return 0, ErrNativeSemanticUnsupported
 	}
-	defer db.endSemanticBackendOperation(tracked)
 
 	if db.closing.Load() || db.commandJournal == nil {
 		return 0, db.commandWALJournalUnavailableError()

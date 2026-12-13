@@ -53,6 +53,7 @@ func (db *DB) RegisterCommandWALRawPublishBarrier(hook func() error) func() {
 	id := db.commandWALRawBarrierNextID
 	barrier := &commandWALRawBarrier{id: id, hook: hook, active: true}
 	db.commandWALRawBarriers = append(db.commandWALRawBarriers, barrier)
+	db.commandWALRawBarrierCount.Store(int32(len(db.commandWALRawBarriers)))
 	db.commandWALRawBarrierMu.Unlock()
 	db.closeHooksMu.Unlock()
 
@@ -68,6 +69,7 @@ func (db *DB) RegisterCommandWALRawPublishBarrier(hook func() error) func() {
 					last := len(db.commandWALRawBarriers) - 1
 					db.commandWALRawBarriers[last] = nil
 					db.commandWALRawBarriers = db.commandWALRawBarriers[:last]
+					db.commandWALRawBarrierCount.Store(int32(len(db.commandWALRawBarriers)))
 					break
 				}
 			}
@@ -83,6 +85,9 @@ func (db *DB) RegisterCommandWALRawPublishBarrier(hook func() error) func() {
 }
 
 func (db *DB) snapshotCommandWALRawPublishBarriers() []*commandWALRawBarrier {
+	if db.commandWALRawBarrierCount.Load() == 0 {
+		return nil
+	}
 	db.commandWALRawBarrierMu.Lock()
 	barriers := make([]*commandWALRawBarrier, 0, len(db.commandWALRawBarriers))
 	for _, barrier := range db.commandWALRawBarriers {
@@ -270,6 +275,33 @@ func (db *DB) LockCommandWALPublishWithBarriers() (func(), error) {
 }
 
 func (db *DB) acquireCommandWALPublishWithBarriersForOwner(owner *transactionowner.Owner) error {
+	if db != nil && db.commandWAL && db.commandWALRawBarrierCount.Load() == 0 && (!db.nativeSemanticActive.Load() || (owner != nil && owner == db.privateCOWOwner)) {
+		db.teardownMu.RLock()
+		if db.closing.Load() {
+			db.teardownMu.RUnlock()
+			return ErrClosed
+		}
+		db.commandWALRawAdmissionMu.Lock()
+		db.commandWALRawPublishMu.Lock()
+		if db.nativeSemanticActive.Load() && (owner == nil || owner != db.privateCOWOwner) {
+			db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+			return ErrNativeSemanticUnsupported
+		}
+		if db.closing.Load() {
+			db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+			return ErrClosed
+		}
+		if db.commandWALRawBarrierCount.Load() == 0 {
+			if err := db.commandWALPoisonedError(); err != nil {
+				db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+				return err
+			}
+			return nil
+		}
+		// Rare race: a barrier was registered while acquiring locks; release and
+		// fall through to the full barrier-drain loop.
+		db.unlockCommandWALRawPublishWithAdmissionAndTeardown()
+	}
 	return db.acquireCommandWALPublishWithBarriersAfterAppend(owner, 0)
 }
 

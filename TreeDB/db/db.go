@@ -36,6 +36,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/template"
 	"github.com/snissn/gomap/TreeDB/tree"
 	"github.com/snissn/gomap/TreeDB/zipper"
+	"golang.org/x/sys/cpu"
 )
 
 const (
@@ -852,6 +853,13 @@ type DB struct {
 	commandWALRawBarrierMu     sync.Mutex
 	commandWALRawBarrierNextID uint64
 	commandWALRawBarriers      []*commandWALRawBarrier
+
+	// Cache-line-isolated count of registered raw-publish barriers so the
+	// uncontended point-write fast path skips commandWALRawBarrierMu when 0.
+	_                         cpu.CacheLinePad
+	commandWALRawBarrierCount atomic.Int32
+	_                         cpu.CacheLinePad
+
 	closing                    atomic.Bool
 	collectionRelocationMu     sync.Mutex
 	collectionRelocationID     uint64

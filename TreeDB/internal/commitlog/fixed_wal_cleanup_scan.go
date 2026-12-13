@@ -149,7 +149,7 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		}
 
 		if n > 0 {
-			validateOne := func(i int, localExpected *[fixedWALWitnessSize]byte) {
+			validateOne := func(i int) {
 				c := chunk.cands[i]
 				probe := mapped[c.pos : c.pos+fixedWALWitnessSize]
 				footerOffset := c.end - fixedWALWitnessSize
@@ -159,10 +159,7 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 					return
 				}
 				footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
-				copy(localExpected[:], probe)
-				copy(localExpected[:], fixedWALEndMagic[:])
-				binary.LittleEndian.PutUint32(localExpected[92:96], crc.Checksum(localExpected[:92]))
-				if !bytes.Equal(footer, localExpected[:]) {
+				if !validFixedWALFooterForHeader(probe, footer) {
 					chunk.results[i] = fixedWALMappedExtentResult{footerMismatch: true}
 					return
 				}
@@ -179,7 +176,6 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						var localExpected [fixedWALWitnessSize]byte
 						for {
 							lo := int(cursor.Add(subChunk) - subChunk)
 							if lo >= n {
@@ -187,16 +183,15 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 							}
 							hi := min(lo+subChunk, n)
 							for i := lo; i < hi; i++ {
-								validateOne(i, &localExpected)
+								validateOne(i)
 							}
 						}
 					}()
 				}
 				wg.Wait()
 			} else {
-				var localExpected [fixedWALWitnessSize]byte
 				for i := 0; i < n; i++ {
-					validateOne(i, &localExpected)
+					validateOne(i)
 				}
 			}
 
