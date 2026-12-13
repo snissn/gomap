@@ -201,12 +201,10 @@ func (b *COWBudget) updateFastHeadroomLocked() {
 	b.fastHeadroom.Store(b.unallocatedHeadroomLocked())
 }
 
-func (b *COWBudget) statsSnapshotLocked() COWStats {
-	out := b.stats
+func (b *COWBudget) fastUsageLocked() (inUse, sumPeak uint64, leases int) {
 	if b.fastExt == nil || b.fastExt.carved == 0 {
-		return out
+		return 0, 0, 0
 	}
-	var sumPeak uint64
 	for i := range b.fastExt.shards {
 		s := &b.fastExt.shards[i]
 		if s.carved == 0 {
@@ -214,23 +212,35 @@ func (b *COWBudget) statsSnapshotLocked() COWStats {
 		}
 		st := s.state.Load()
 		avail := st & cowFastAvailMask
-		leases := int((st >> cowFastLeasesShift) & cowFastLeasesMask)
-		inUse := s.carved - avail
-		out.TotalBytes += inUse
-		out.ReservedBytes += inUse
-		out.ExternalBytes += inUse
-		out.ExternalLeases += leases
+		leases += int((st >> cowFastLeasesShift) & cowFastLeasesMask)
+		inUse += s.carved - avail
 		minAvail := s.minAvail.Load()
 		if minAvail > avail {
 			minAvail = avail
 		}
 		sumPeak += s.carved - minAvail
 	}
+	return inUse, sumPeak, leases
+}
+
+func (b *COWBudget) statsSnapshotLocked() COWStats {
+	out := b.stats
+	if b.fastExt == nil || b.fastExt.carved == 0 {
+		return out
+	}
+	inUse, sumPeak, leases := b.fastUsageLocked()
+	out.TotalBytes += inUse
+	out.ReservedBytes += inUse
+	out.ExternalBytes += inUse
+	out.ExternalLeases += leases
 	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > out.PeakBytes {
 		out.PeakBytes = peakTotal
 	}
 	if out.TotalBytes > out.PeakBytes {
 		out.PeakBytes = out.TotalBytes
+	}
+	if out.PeakBytes > b.stats.PeakBytes {
+		b.stats.PeakBytes = out.PeakBytes
 	}
 	return out
 }
@@ -303,7 +313,11 @@ func (b *COWBudget) tryCarveFastShardLocked(idx uint8, charge uint64) bool {
 	b.fastExt.carved += chunk
 	s.minAvail.Store(avail)
 	s.state.Store((uint64(1) << cowFastLeasesShift) | avail)
-	if total := b.stats.TotalBytes + charge; total > b.stats.PeakBytes {
+	inUse, sumPeak, _ := b.fastUsageLocked()
+	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
+		b.stats.PeakBytes = peakTotal
+	}
+	if total := b.stats.TotalBytes + inUse; total > b.stats.PeakBytes {
 		b.stats.PeakBytes = total
 	}
 	b.updateFastHeadroomLocked()
@@ -315,6 +329,8 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 		return false
 	}
 	reclaimed := false
+	var totalInUse, sumPeak uint64
+	var totalLeases int
 	for i := range b.fastExt.shards {
 		s := &b.fastExt.shards[i]
 		if s.carved == 0 {
@@ -334,22 +350,13 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 		}
 		avail := finalState & cowFastAvailMask
 		activeLeases := int((finalState >> cowFastLeasesShift) & cowFastLeasesMask)
-		inUse := s.carved - avail
+		totalInUse += s.carved - avail
 		minAvail := s.minAvail.Load()
 		if minAvail > avail {
 			minAvail = avail
 		}
-		peakInUse := s.carved - minAvail
-		if peakTotal := b.stats.TotalBytes + peakInUse; peakTotal > b.stats.PeakBytes {
-			b.stats.PeakBytes = peakTotal
-		}
-		b.stats.TotalBytes += inUse
-		b.stats.ReservedBytes += inUse
-		b.stats.ExternalBytes += inUse
-		b.stats.ExternalLeases += activeLeases
-		if b.stats.TotalBytes > b.stats.PeakBytes {
-			b.stats.PeakBytes = b.stats.TotalBytes
-		}
+		sumPeak += s.carved - minAvail
+		totalLeases += activeLeases
 		s.orphans += activeLeases
 		b.fastExt.carved -= s.carved
 		s.carved = 0
@@ -358,6 +365,16 @@ func (b *COWBudget) drainFastShardsLocked() bool {
 		if avail > 0 {
 			reclaimed = true
 		}
+	}
+	if peakTotal := b.stats.TotalBytes + sumPeak; peakTotal > b.stats.PeakBytes {
+		b.stats.PeakBytes = peakTotal
+	}
+	b.stats.TotalBytes += totalInUse
+	b.stats.ReservedBytes += totalInUse
+	b.stats.ExternalBytes += totalInUse
+	b.stats.ExternalLeases += totalLeases
+	if b.stats.TotalBytes > b.stats.PeakBytes {
+		b.stats.PeakBytes = b.stats.TotalBytes
 	}
 	b.updateFastHeadroomLocked()
 	return reclaimed
@@ -782,8 +799,13 @@ func (b *COWBudget) addLocked(n uint64) bool {
 		if ok {
 			if total, ok2 := cowAdd(used, n); ok2 && total <= b.limits.MaxTotalBytes {
 				b.stats.TotalBytes += n
-				if b.stats.TotalBytes > b.stats.PeakBytes {
-					b.stats.PeakBytes = b.stats.TotalBytes
+				combined := b.stats.TotalBytes
+				if b.fastExt != nil && b.fastExt.carved != 0 {
+					inUse, _, _ := b.fastUsageLocked()
+					combined += inUse
+				}
+				if combined > b.stats.PeakBytes {
+					b.stats.PeakBytes = combined
 				}
 				b.updateFastHeadroomLocked()
 				return true

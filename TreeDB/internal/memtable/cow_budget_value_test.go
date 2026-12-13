@@ -329,6 +329,67 @@ func TestCOWBudgetFastExternalConcurrentLifecycleAndBoundary(t *testing.T) {
 	}
 }
 
+func TestCOWBudgetFastAndOrdinaryPeakBytesMonotonic(t *testing.T) {
+	for _, sampleDuringOverlap := range []bool{false, true} {
+		name := "no_overlap_sample"
+		if sampleDuringOverlap {
+			name = "sample_during_overlap"
+		}
+		t.Run(name, func(t *testing.T) {
+			b, err := NewCOWBudget(DefaultCOWLimits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				b.Close()
+				if got := b.Stats(); got.TotalBytes != 0 || got.ExternalLeases != 0 || got.ControlBytes != 0 {
+					t.Fatalf("leaked budget stats: %+v", got)
+				}
+			}()
+
+			base := b.Stats()
+			fastLease, err := b.AcquireExternalValue(256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Ordinary lease (> cowFastExtMaxLease) overlapping the held 256B fast lease.
+			const ordinaryBytes = 1 << 20
+			ordinaryLease, err := b.AcquireExternal(ordinaryBytes)
+			if err != nil {
+				fastLease.Close()
+				t.Fatal(err)
+			}
+			wantMinPeak := base.TotalBytes + 256 + ordinaryBytes + COWAllocationCharge(24)
+			var overlapPeak uint64
+			if sampleDuringOverlap {
+				s := b.Stats()
+				overlapPeak = s.PeakBytes
+				if overlapPeak < wantMinPeak {
+					t.Fatalf("overlap PeakBytes=%d < wantMinPeak=%d", overlapPeak, wantMinPeak)
+				}
+			}
+			ordinaryLease.Close()
+			afterOrdinaryClose := b.Stats()
+			if afterOrdinaryClose.PeakBytes < wantMinPeak {
+				t.Fatalf("after ordinary Close PeakBytes=%d < wantMinPeak=%d", afterOrdinaryClose.PeakBytes, wantMinPeak)
+			}
+			if sampleDuringOverlap && afterOrdinaryClose.PeakBytes < overlapPeak {
+				t.Fatalf("PeakBytes decreased across Stats() calls: overlap=%d after=%d", overlapPeak, afterOrdinaryClose.PeakBytes)
+			}
+
+			// Trigger fast-shard drain via over-limit refusal and confirm PeakBytes never decreases.
+			if _, err := b.AcquireExternal(b.Limits().MaxInFlightBytes); !errors.Is(err, ErrCOWCapacity) {
+				t.Fatalf("over-limit refusal err=%v, want ErrCOWCapacity", err)
+			}
+			afterDrain := b.Stats()
+			if afterDrain.PeakBytes < afterOrdinaryClose.PeakBytes {
+				t.Fatalf("PeakBytes decreased after drain: before=%d after=%d", afterOrdinaryClose.PeakBytes, afterDrain.PeakBytes)
+			}
+			fastLease.Close()
+		})
+	}
+}
+
 func BenchmarkCOWBudgetExternalLease32Readers(b *testing.B) {
 	budget, err := NewCOWBudget(DefaultCOWLimits())
 	if err != nil {
