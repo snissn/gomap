@@ -119,11 +119,28 @@ func newCOWPressureRolloverFixture(t *testing.T, mode string, wal bool, dirtySha
 	if err := seed.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Populate one L0 delta entry on each dirty shard so a 64-key/shard pressure
+	// batch exceeds small-batch L0/L1 (<=63) and bypasses bulk-run append
+	// (requires empty L0/L1), exercising full B-tree path-copy rollover pressure.
+	for i := 0; i < dirtyShards; i++ {
+		one := db.NewBatchWithSize(1)
+		if err := one.Set(seedKeys[i], f.oldValue); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.write(one, wal, nil); err != nil {
+			t.Fatal("seed-l0", err)
+		}
+		if err := one.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.old, err = db.acquireCOWSnapshotWithError()
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := db.NewBatchWithSize(64)
+	const perShardKeys = 64
+	const totalKeys = perShardKeys * 4
+	b := db.NewBatchWithSize(totalKeys)
 	f.batch = b
 	f.groups = make([][]memtable.COWMutation, 4)
 	add := func(key []byte) {
@@ -139,14 +156,14 @@ func newCOWPressureRolloverFixture(t *testing.T, mode string, wal bool, dirtySha
 			add(key)
 		}
 	}
-	for candidate := uint64(1000000); candidate < 1100000 && len(f.keys) < 64; candidate++ {
+	for candidate := uint64(1000000); candidate < 1200000 && len(f.keys) < totalKeys; candidate++ {
 		key := make([]byte, 8)
 		binary.BigEndian.PutUint64(key, candidate)
-		if len(f.groups[db.shardIndex(key)]) < 16 {
+		if len(f.groups[db.shardIndex(key)]) < perShardKeys {
 			add(key)
 		}
 	}
-	if len(f.keys) != 64 {
+	if len(f.keys) != totalKeys {
 		t.Fatal("target shard distribution")
 	}
 	if wal {

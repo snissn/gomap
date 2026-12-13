@@ -548,16 +548,24 @@ func (w *COWWriter) bulkCount() int {
 }
 
 func (w *COWWriter) l1AllowsMerge(nextL1Count int) bool {
+	return w.l1AllowsMergeWithExtra(nextL1Count, 1)
+}
+
+func (w *COWWriter) l1AllowsMergeWithExtra(nextL1Count, batchLen int) bool {
 	if nextL1Count > cowDeltaL1MaxEntries {
 		return false
 	}
 	limits := w.generation.budget.limits
 	budgetCap := min(limits.MaxInFlightBytes, limits.MaxGenerationBytes) / 4
-	// Account for up to cowDeltaL0MaxEntries + 1 more keys arriving before L1
-	// is next flushed to the B-tree, so the eventual Path-3 flush cannot spike
-	// past budgetCap.
-	flushOps := w.bulkCount() + nextL1Count + cowDeltaL0MaxEntries + 1
-	logicalAfter := w.private.Len() + w.deltaAdded + 1 + cowDeltaL0MaxEntries
+	// Account for up to cowDeltaL0BatchMaxEntries plus the largest forcing write
+	// arriving before L1 is next flushed to the B-tree, so the eventual Path-3
+	// flush cannot spike past budgetCap.
+	forcingOps := 1
+	if w.private.Len() >= cowDeltaBatchMinTreeEntries {
+		forcingOps = cowDeltaBatchMaxEntries
+	}
+	flushOps := w.bulkCount() + nextL1Count + cowDeltaL0BatchMaxEntries + forcingOps
+	logicalAfter := w.private.Len() + w.deltaAdded + batchLen + cowDeltaL0BatchMaxEntries
 	h := cowMaximumHeight(logicalAfter)
 	if ph := w.private.Height(); ph > h {
 		h = ph
@@ -603,6 +611,94 @@ func (w *COWWriter) canMergeToL1(entries []COWMutation, opts COWPrepareOptions) 
 		return 0, cowL1MergePlan{}, false
 	}
 	return idx, plan, true
+}
+
+func (w *COWWriter) canUseBatchDelta(entries []COWMutation, opts COWPrepareOptions) (mergedL0Len int, l1Plan cowL1MergePlan, useL0 bool, useL1 bool) {
+	if w.ordered != nil || opts.ResourceSlots != 0 ||
+		len(entries) < 2 || len(entries) > cowDeltaBatchMaxEntries ||
+		w.private.Len() < cowDeltaBatchMinTreeEntries ||
+		!cowEntriesStrictlySortedNonDelete(entries) {
+		return 0, cowL1MergePlan{}, false, false
+	}
+	if mergedLen := cowDeltaL0MergedLen(w.delta, entries); mergedLen <= cowDeltaL0BatchMaxEntries {
+		return mergedLen, cowL1MergePlan{}, true, false
+	}
+	plan := cowDeltaL1PlanMergeBatch(w.l1, w.delta, entries)
+	if !w.l1AllowsMergeWithExtra(plan.outCount, len(entries)) {
+		return 0, cowL1MergePlan{}, false, false
+	}
+	return 0, plan, false, true
+}
+
+func (w *COWWriter) estimateBatchDelta(entries []COWMutation, opts COWPrepareOptions, nodeCharge uint64, reusePrepared bool) (COWCharge, error) {
+	var c COWCharge
+	if opts.ResourceSlots < 0 || opts.ResourceSlots > w.generation.budget.limits.MaxResources {
+		return c, ErrCOWCapacity
+	}
+	maxInt := int(^uint(0) >> 1)
+	logicalLen := w.private.Len() + w.deltaAdded
+	if len(entries) > maxInt-logicalLen {
+		return c, ErrCOWCapacity
+	}
+	logicalAfter := logicalLen + len(entries)
+	c.Height = cowMaximumHeight(logicalAfter)
+	if h := w.private.Height(); h > c.Height {
+		c.Height = h
+	}
+	add := func(dst *uint64, n uint64) bool { v, ok := cowAdd(*dst, n); *dst = v; return ok }
+	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
+	for _, e := range entries {
+		if e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
+			return c, fmt.Errorf("COW entry has pointer and tombstone flags")
+		}
+		valueSize, ok := cowValueSize(len(e.Value))
+		if !ok {
+			return c, ErrCOWCapacity
+		}
+		kLen := uint64(len(e.Key))
+		if !add(&totalKeyBytes, kLen) || !add(&perKeyAdmitted, cowAllocation(kLen)) {
+			return c, ErrCOWCapacity
+		}
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			vLen := uint64(valueSize)
+			if !add(&totalValBytes, vLen) || !add(&perValAdmitted, cowAllocation(vLen)) {
+				return c, ErrCOWCapacity
+			}
+		}
+	}
+	keyPayload := perKeyAdmitted
+	valPayload := perValAdmitted
+	if bytesToStringZeroCopy {
+		if totalValBytes > 0 {
+			if vc := cowAllocation(totalValBytes); vc < valPayload {
+				valPayload = vc
+			}
+		}
+		if totalKeyBytes > 0 {
+			if kc := cowAllocation(totalKeyBytes); kc < keyPayload {
+				keyPayload = kc
+			}
+		}
+	}
+	payload, ok := cowAdd(keyPayload, valPayload)
+	if !ok {
+		return c, ErrCOWCapacity
+	}
+	c.Nodes = nodeCharge
+	c.Payload = payload
+	c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
+	if !reusePrepared {
+		c.Temporary = cowAllocation(uint64(unsafe.Sizeof(COWPrepared{})))
+	}
+	c.Resources = opts.ResourceBytes
+	c.Extra = opts.ExtraBytes
+	var total uint64
+	for _, n := range [...]uint64{c.Nodes, c.Payload, c.Wrappers, c.Temporary, c.Resources, c.Extra} {
+		if !add(&total, n) {
+			return c, ErrCOWCapacity
+		}
+	}
+	return c, nil
 }
 
 func (w *COWWriter) canUseBulkRun(entries []COWMutation, opts COWPrepareOptions) (cowBulkAppendPlan, bool) {
@@ -1154,6 +1250,13 @@ func (w *COWWriter) Estimate(entries []COWMutation, opts COWPrepareOptions) (COW
 		c, _, _, _, _, _, err := w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, plan, false)
 		return c, err
 	}
+	if batchL0Len, batchL1Plan, batchUseL0, batchUseL1 := w.canUseBatchDelta(entries, opts); batchUseL0 || batchUseL1 {
+		nodeCharge := batchL1Plan.nodeCharge
+		if batchUseL0 {
+			nodeCharge = cowDeltaCharge(batchL0Len)
+		}
+		return w.estimateBatchDelta(entries, opts, nodeCharge, false)
+	}
 	if bulkPlan, ok := w.canUseBulkRun(entries, opts); ok {
 		return w.estimateBulkRun(entries, opts, bulkPlan, false)
 	}
@@ -1276,6 +1379,9 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	var bulkPlan cowBulkAppendPlan
 	deltaIdx, inL0, useL0 := w.canUseL0(entries, opts)
 	mergeToL1 := false
+	batchUseL0 := false
+	batchUseL1 := false
+	batchL0Len := 0
 	useBulk := false
 	skippedNonEmptyProbes := false
 	if useL0 {
@@ -1283,6 +1389,13 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	} else if idx, plan, ok := w.canMergeToL1(entries, opts); ok {
 		deltaIdx, mergePlan, mergeToL1 = idx, plan, true
 		c, singleOwnedKey, singlePrevVal, singlePrevRaw, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, mergePlan, dst != nil)
+	} else if bl0Len, bl1Plan, bL0, bL1 := w.canUseBatchDelta(entries, opts); bL0 || bL1 {
+		batchL0Len, mergePlan, batchUseL0, batchUseL1 = bl0Len, bl1Plan, bL0, bL1
+		nodeCharge := mergePlan.nodeCharge
+		if batchUseL0 {
+			nodeCharge = cowDeltaCharge(batchL0Len)
+		}
+		c, err = w.estimateBatchDelta(entries, opts, nodeCharge, dst != nil)
 	} else if bp, ok := w.canUseBulkRun(entries, opts); ok {
 		bulkPlan, useBulk = bp, true
 		c, err = w.estimateBulkRun(entries, opts, bulkPlan, dst != nil)
@@ -1450,6 +1563,55 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		}
 		logicalDelta.replaceWithRaw(len(e.Key), value, false, true, singlePrevVal, singlePrevRaw, singleKeyExists)
 		p.logicalBytes, p.logicalOverflow = logicalDelta.bytes, logicalDelta.overflow
+		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
+	} else if batchUseL0 || batchUseL1 {
+		var nextDelta []cowDeltaEntry
+		var nextL1 *cowDeltaL1
+		var added int
+		knownBrandNew := opts.KnownBrandNewKeys && !w.hasTombstones
+		if batchUseL0 {
+			nextL1 = w.l1
+			nextDelta, added, logicalDelta, actualNodes = cowDeltaL0BuildMergeBatch(
+				w.private, w.privateMaxKey, w.hasPrivateMax, w.l1, w.bulk, w.delta, entries, batchL0Len, c.Payload, knownBrandNew,
+			)
+		} else {
+			nextL1, added, logicalDelta, actualNodes = cowDeltaL1BuildMergeBatch(
+				w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, w.l1, w.delta, entries, c.Payload, knownBrandNew, mergePlan,
+			)
+		}
+		nextDeltaAdded := w.deltaAdded + added
+		if dst != nil {
+			*dst = COWPrepared{
+				writer:          w,
+				private:         w.private,
+				delta:           nextDelta,
+				l1:              nextL1,
+				bulk:            w.bulk,
+				privateMaxKey:   w.privateMaxKey,
+				hasPrivateMax:   w.hasPrivateMax,
+				deltaAdded:      nextDeltaAdded,
+				charge:          c,
+				maxEntries:      w.private.Len() + nextDeltaAdded,
+				logicalBytes:    logicalDelta.bytes,
+				logicalOverflow: logicalDelta.overflow,
+			}
+			p = dst
+		} else {
+			p = &COWPrepared{
+				writer:          w,
+				private:         w.private,
+				delta:           nextDelta,
+				l1:              nextL1,
+				bulk:            w.bulk,
+				privateMaxKey:   w.privateMaxKey,
+				hasPrivateMax:   w.hasPrivateMax,
+				deltaAdded:      nextDeltaAdded,
+				charge:          c,
+				maxEntries:      w.private.Len() + nextDeltaAdded,
+				logicalBytes:    logicalDelta.bytes,
+				logicalOverflow: logicalDelta.overflow,
+			}
+		}
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if useBulk {
 		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, opts.PrebuiltBulk)
