@@ -618,14 +618,14 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			}
 		}
 	}
-	shape, err := f.InspectCOWRecord(ptr, w.limits)
+	shape, recordInput, fromMmap, err := f.InspectCOWRecordInto(ptr, w.limits, w.cachedLeafReadScratch())
 	if err != nil {
 		return nil, err
 	}
-	return b.readInspectedNativeValueWithWorkspace(cache, w, provider, f, ptr, shape, dst, useDst, admitOutput)
+	return b.readInspectedNativeValueWithWorkspace(cache, w, provider, f, ptr, shape, recordInput, fromMmap, dst, useDst, admitOutput)
 }
 
-func (b *cowBackendBasis) readInspectedNativeValueWithWorkspace(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
+func (b *cowBackendBasis) readInspectedNativeValueWithWorkspace(cache *cowCache, w *cowReadWorkspace, provider cowDictionaryReadProvider, f *valuelog.File, ptr page.ValuePtr, shape valuelog.COWRecordShape, recordInput []byte, fromMmap bool, dst []byte, useDst bool, admitOutput func(uint64) error) ([]byte, error) {
 	var definition *cowCacheDictionaryRead
 	if shape.Compressed && shape.DictID != 0 {
 		if provider == nil {
@@ -634,9 +634,9 @@ func (b *cowBackendBasis) readInspectedNativeValueWithWorkspace(cache *cowCache,
 		definition = &cowCacheDictionaryRead{provider: provider, cache: cache}
 	}
 	if useDst && admitOutput == nil {
-		return w.appendInspectedAndCache(f, ptr, shape, dst[:0], definition)
+		return w.appendInspectedAndCache(f, ptr, shape, recordInput, fromMmap, dst[:0], definition)
 	}
-	value, err := w.readInspectedAndCache(f, ptr, shape, definition)
+	value, err := w.readInspectedAndCache(f, ptr, shape, recordInput, fromMmap, definition)
 	if err != nil {
 		return nil, err
 	}

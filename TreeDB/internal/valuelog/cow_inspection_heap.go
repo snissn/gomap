@@ -8,5 +8,5 @@ package valuelog
 // the lifetime of their serialized read workspace. It excludes caller-owned
 // file names, record scratch, output and decoder storage.
 func COWInspectionMetadataAllocationSizes() [3]uint64 {
-	return [3]uint64{HeaderSize, cowMaxPrefix, uint64(compactLeafPagePayloadHeaderSize)}
+	return [3]uint64{HeaderSize + cowMaxPrefix, uint64(compactLeafPagePayloadHeaderSize), 0}
 }
