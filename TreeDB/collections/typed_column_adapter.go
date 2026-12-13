@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -1789,110 +1790,13 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		phaseStart = time.Now()
 	}
 	if opts.DictionaryModes != nil {
-		dictModes := make(map[string]typedcolumn.DictionaryDecodeMode, len(opts.DictionaryModes)+1)
-		dictModes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
-		for i := range columns {
-			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
-				continue
-			}
-			mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
-			if mode.Forward || mode.Reverse || mode.ValuesByCode {
-				dictModes[columns[i].Definition.Name] = typedcolumn.DictionaryDecodeMode{
-					Forward:      mode.Forward,
-					Reverse:      mode.Reverse,
-					ValuesByCode: mode.ValuesByCode,
-				}
-			}
-		}
-		decoded, err := image.DictionariesForModes(dictModes)
+		forward, err := typedColumnAdapterDecodePartDictionariesForModes(opts, image, part, columns, prepareDiagnostics)
 		if err != nil {
-			if prepareDiagnostics != nil {
-				prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-			}
 			return nil, err
 		}
-		if err := validateTypedColumnAdapterMetadata(decoded.Forward, columns); err != nil {
-			if prepareDiagnostics != nil {
-				prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-			}
-			return nil, err
-		}
-		for i := range columns {
-			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
-				continue
-			}
-			partColumn := part.Columns[columns[i].Definition.Name]
-			columns[i].Definition.Cardinality = partColumn.Definition.Cardinality
-			mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
-			if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
-				continue
-			}
-			name := columns[i].Definition.Name
-			if mode.ValuesByCode {
-				valuesByCode := decoded.ValuesByCode[name]
-				if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
-					if prepareDiagnostics != nil {
-						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-					}
-					return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
-				}
-				if err := validateTypedColumnAdapterStringDictionaryValuesByCode(columns[i], partColumn.Definition.Cardinality, valuesByCode); err != nil {
-					if prepareDiagnostics != nil {
-						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-					}
-					return nil, err
-				}
-				columns[i].DictionaryValuesByCode = valuesByCode
-				if mode.Forward {
-					columns[i].Dictionary = decoded.Forward[name]
-				}
-				if mode.Reverse {
-					columns[i].ReverseDictionary = decoded.Reverse[name]
-				}
-				continue
-			}
-			if mode.Forward {
-				dict := decoded.Forward[name]
-				if len(dict) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
-					if prepareDiagnostics != nil {
-						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-					}
-					return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
-				}
-				if err := validateTypedColumnAdapterStringDictionary(columns[i], partColumn.Definition.Cardinality, dict); err != nil {
-					if prepareDiagnostics != nil {
-						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-					}
-					return nil, err
-				}
-				columns[i].Dictionary = dict
-				if mode.Reverse {
-					columns[i].ReverseDictionary = decoded.Reverse[name]
-				}
-				continue
-			}
-			if mode.Reverse {
-				rev := decoded.Reverse[name]
-				if len(rev) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
-					if prepareDiagnostics != nil {
-						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-					}
-					return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
-				}
-				if err := validateTypedColumnAdapterStringReverseDictionary(columns[i], partColumn.Definition.Cardinality, rev); err != nil {
-					if prepareDiagnostics != nil {
-						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-					}
-					return nil, err
-				}
-				columns[i].ReverseDictionary = rev
-			}
-		}
-		if prepareDiagnostics != nil {
-			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
-		}
-		return &typedColumnAdapterPart{Options: opts, Columns: columns, Part: part, Dictionary: decoded.Forward}, nil
+		return &typedColumnAdapterPart{Options: opts, Columns: columns, Part: part, Dictionary: forward}, nil
 	}
+	typedColumnAdapterDictSectionDecodeCalls.Add(1)
 	dictionaries, err := image.Dictionaries()
 	if err != nil {
 		if prepareDiagnostics != nil {
@@ -1943,6 +1847,137 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
 	}
 	return &typedColumnAdapterPart{Options: opts, Columns: columns, Part: part, Dictionary: dictionaries}, nil
+}
+
+// typedColumnAdapterDictSectionDecodeCalls counts dictionary section decodes
+// performed during part decoding (used by deterministic tests to verify zero
+// dictionary decodes on pure-numeric scans and zone-pruned parts).
+var typedColumnAdapterDictSectionDecodeCalls atomic.Int64
+
+func typedColumnAdapterDecodePartDictionariesForModes(
+	opts typedColumnAdapterOptions,
+	image typedcolumn.ColumnPartImage,
+	part *typedcolumn.ColumnPart,
+	columns []typedColumnAdapterColumn,
+	prepareDiagnostics *columnTypedColumnPhysicalQueryPrepareDiagnostics,
+) (map[string]map[string]int64, error) {
+	var phaseStart time.Time
+	if prepareDiagnostics != nil {
+		phaseStart = time.Now()
+	}
+	if len(opts.DictionaryModes) == 0 {
+		return nil, nil
+	}
+	var dictModes map[string]typedcolumn.DictionaryDecodeMode
+	for i := range columns {
+		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+			continue
+		}
+		mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
+		if mode.Forward || mode.Reverse || mode.ValuesByCode {
+			if dictModes == nil {
+				dictModes = make(map[string]typedcolumn.DictionaryDecodeMode, len(opts.DictionaryModes)+1)
+				dictModes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
+			}
+			dictModes[columns[i].Definition.Name] = typedcolumn.DictionaryDecodeMode{
+				Forward:      mode.Forward,
+				Reverse:      mode.Reverse,
+				ValuesByCode: mode.ValuesByCode,
+			}
+		}
+	}
+	if len(dictModes) == 0 {
+		return nil, nil
+	}
+	typedColumnAdapterDictSectionDecodeCalls.Add(1)
+	decoded, err := image.DictionariesForModes(dictModes)
+	if err != nil {
+		if prepareDiagnostics != nil {
+			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+		}
+		return nil, err
+	}
+	if err := validateTypedColumnAdapterMetadata(decoded.Forward, columns); err != nil {
+		if prepareDiagnostics != nil {
+			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+		}
+		return nil, err
+	}
+	for i := range columns {
+		if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+			continue
+		}
+		partColumn := part.Columns[columns[i].Definition.Name]
+		columns[i].Definition.Cardinality = partColumn.Definition.Cardinality
+		mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+			continue
+		}
+		name := columns[i].Definition.Name
+		if mode.ValuesByCode {
+			valuesByCode := decoded.ValuesByCode[name]
+			if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+			}
+			if err := validateTypedColumnAdapterStringDictionaryValuesByCode(columns[i], partColumn.Definition.Cardinality, valuesByCode); err != nil {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, err
+			}
+			columns[i].DictionaryValuesByCode = valuesByCode
+			if mode.Forward {
+				columns[i].Dictionary = decoded.Forward[name]
+			}
+			if mode.Reverse {
+				columns[i].ReverseDictionary = decoded.Reverse[name]
+			}
+			continue
+		}
+		if mode.Forward {
+			dict := decoded.Forward[name]
+			if len(dict) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+			}
+			if err := validateTypedColumnAdapterStringDictionary(columns[i], partColumn.Definition.Cardinality, dict); err != nil {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, err
+			}
+			columns[i].Dictionary = dict
+			if mode.Reverse {
+				columns[i].ReverseDictionary = decoded.Reverse[name]
+			}
+			continue
+		}
+		if mode.Reverse {
+			rev := decoded.Reverse[name]
+			if len(rev) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+			}
+			if err := validateTypedColumnAdapterStringReverseDictionary(columns[i], partColumn.Definition.Cardinality, rev); err != nil {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, err
+			}
+			columns[i].ReverseDictionary = rev
+		}
+	}
+	if prepareDiagnostics != nil {
+		prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+	}
+	return decoded.Forward, nil
 }
 
 func applyTypedColumnAdapterStoredDefinitions(columns []typedColumnAdapterColumn, part *typedcolumn.ColumnPart) {
@@ -10458,6 +10493,81 @@ func typedColumnAdapterParseProjectedPartWithLocators(
 		}
 	}
 	return part, part.Part.Descriptor.RowCount, len(part.Part.Descriptor.Granules), nil
+}
+
+// typedColumnAdapterProjectedPart holds a parsed typed_column_part header and
+// its underlying ColumnPartImage so callers can run metadata-only zone pruning
+// before deciding whether to decode any dictionary section payloads.
+type typedColumnAdapterProjectedPart struct {
+	part         *typedColumnAdapterPart
+	image        typedcolumn.ColumnPartImage
+	rowCount     int
+	granuleCount int
+}
+
+// typedColumnAdapterParseProjectedPartMetadata parses a raw typed_column_part
+// header, column descriptors, and zone-map statistics without decoding any
+// dictionary payloads.
+func typedColumnAdapterParseProjectedPartMetadata(
+	adapterOpts typedColumnAdapterOptions,
+	raw []byte,
+	includeRowLocators bool,
+) (typedColumnAdapterProjectedPart, error) {
+	image, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return typedColumnAdapterProjectedPart{}, err
+	}
+	cp, err := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+		IncludeRowLocators:       includeRowLocators,
+		ValidateRowLocators:      false,
+		IncludeAggregateMetadata: false,
+	})
+	if err != nil {
+		return typedColumnAdapterProjectedPart{}, err
+	}
+	columns, err := typedColumnAdapterColumnsForFieldsWithOptions(adapterOpts.Fields, adapterOpts)
+	if err != nil {
+		return typedColumnAdapterProjectedPart{}, err
+	}
+	if err := validateTypedColumnAdapterImageSchema(cp, columns, adapterOpts.SchemaVersion); err != nil {
+		return typedColumnAdapterProjectedPart{}, err
+	}
+	applyTypedColumnAdapterStoredDefinitions(columns, cp)
+	part := &typedColumnAdapterPart{
+		Options: adapterOpts,
+		Columns: columns,
+		Part:    cp,
+	}
+	return typedColumnAdapterProjectedPart{
+		part:         part,
+		image:        image,
+		rowCount:     cp.Descriptor.RowCount,
+		granuleCount: len(cp.Descriptor.Granules),
+	}, nil
+}
+
+// typedColumnAdapterDecodeProjectedPartDictionaries decodes only the requested
+// DictionaryModes for a surviving projected part. When adapterOpts.DictionaryModes
+// is nil or empty, it performs zero dictionary section decodes.
+func typedColumnAdapterDecodeProjectedPartDictionaries(
+	parsed *typedColumnAdapterProjectedPart,
+	adapterOpts typedColumnAdapterOptions,
+) error {
+	if parsed == nil || parsed.part == nil || len(adapterOpts.DictionaryModes) == 0 {
+		return nil
+	}
+	forward, err := typedColumnAdapterDecodePartDictionariesForModes(
+		adapterOpts,
+		parsed.image,
+		parsed.part.Part,
+		parsed.part.Columns,
+		nil,
+	)
+	if err != nil {
+		return err
+	}
+	parsed.part.Dictionary = forward
+	return nil
 }
 
 // typedColumnAdapterDecodeProjectedBatch decodes only the requested columns of

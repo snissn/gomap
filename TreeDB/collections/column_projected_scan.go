@@ -305,21 +305,34 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		}
 	}
 
-	dictModes := make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+	var dictModes map[string]typedColumnAdapterDictionaryMode
 	for i, f := range resolvedFields {
 		if projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+			if dictModes == nil {
+				dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+			}
 			dictModes[resolvedNames[i]] = typedColumnAdapterDictionaryMode{ValuesByCode: true}
 		}
 	}
+	hasStringZonePred := false
+	hasNonStringZonePred := false
 	for _, zp := range opts.ZonePredicates {
-		if f, ok := fieldByName[zp.Column]; ok && projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
-			name := f.Name
-			if name == "" {
-				name = f.Path
+		if zp.IsString {
+			if f, ok := fieldByName[zp.Column]; ok && projectedColumnKindForValueType(f.ValueType) == ProjectedColumnString {
+				if dictModes == nil {
+					dictModes = make(map[string]typedColumnAdapterDictionaryMode, len(resolvedNames)+len(opts.ZonePredicates))
+				}
+				name := f.Name
+				if name == "" {
+					name = f.Path
+				}
+				m := dictModes[name]
+				m.Forward = true
+				dictModes[name] = m
+				hasStringZonePred = true
 			}
-			m := dictModes[name]
-			m.Forward = true
-			dictModes[name] = m
+		} else {
+			hasNonStringZonePred = true
 		}
 	}
 	adapterOpts := typedColumnAdapterOptions{
@@ -369,17 +382,32 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				rawScratch = raw
 
-				part, rowCount, granuleCount, err := typedColumnAdapterParseProjectedPartWithLocators(adapterOpts, raw, opts.IncludeDocIDs && hasSortKey)
+				parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, raw, opts.IncludeDocIDs && hasSortKey)
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return
 				}
+				part, rowCount, granuleCount := parsed.part, parsed.rowCount, parsed.granuleCount
 
-				if (len(opts.ZonePredicates) > 0 || opts.TopKBound != nil) &&
+				// Evaluate header/ColumnStats zone predicates and dynamic Top-K bounds
+				// BEFORE decoding any dictionary section payload.
+				if (hasNonStringZonePred || opts.TopKBound != nil) &&
 					!typedColumnAdapterPartMatchesZone(part, opts.ZonePredicates, opts.TopKBound) {
 					partsPruned.Add(1)
 					granulesPruned.Add(int64(granuleCount))
 					continue
+				}
+
+				if len(dictModes) > 0 {
+					if err := typedColumnAdapterDecodeProjectedPartDictionaries(&parsed, adapterOpts); err != nil {
+						setErr(fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
+						return
+					}
+					if hasStringZonePred && !typedColumnAdapterPartMatchesZone(part, opts.ZonePredicates, opts.TopKBound) {
+						partsPruned.Add(1)
+						granulesPruned.Add(int64(granuleCount))
+						continue
+					}
 				}
 
 				batch.Rows = rowCount
