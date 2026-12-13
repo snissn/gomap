@@ -620,12 +620,6 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 				return outcome, err
 			}
 		}
-		// Await any bounded in-flight deletion workers that already admitted
-		// unpinned zombie segments so pruneDeletedLeafGenerationRecords sees
-		// the completed unlink on disk.
-		if err := db.valueLogManager.RemoveUnpinnedZombies(); err != nil {
-			return outcome, err
-		}
 		db.evictLeafPageReadCacheFileIDs(decision.zombieFileIDs)
 	}
 
@@ -639,6 +633,14 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 	}
 	if decision.intermediateChanged || len(decision.zombieFileIDs) > 0 {
 		if err := db.publishLeafGenerationState(len(decision.zombieFileIDs) > 0); err != nil {
+			return outcome, err
+		}
+	}
+	if len(decision.zombieFileIDs) > 0 && db.valueLogManager != nil {
+		// Await any bounded in-flight deletion workers and unlink newly-unpinned
+		// zombie segments released by publishLeafGenerationState above so
+		// pruneDeletedLeafGenerationRecords observes the completed unlink on disk.
+		if err := db.valueLogManager.RemoveUnpinnedZombies(); err != nil {
 			return outcome, err
 		}
 	}
@@ -668,14 +670,41 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 // auxiliary record-length index files. It performs no index reachability scan
 // and never marks live or sealed generations deleted.
 func (db *DB) PruneDeletedLeafGenerations() (generationsDeleted int, filesDeleted int, err error) {
+	return db.pruneDeletedLeafGenerations(true)
+}
+
+func (db *DB) pruneDeletedLeafGenerations(lockMaintenance bool) (generationsDeleted int, filesDeleted int, err error) {
 	if db == nil || db.readOnly || !db.indexOuterLeavesInValueLog {
 		return 0, 0, nil
 	}
-	db.maintenanceMu.Lock()
-	defer db.maintenanceMu.Unlock()
+	if lockMaintenance {
+		db.maintenanceMu.Lock()
+		defer db.maintenanceMu.Unlock()
+	}
 	if err := db.CheckStorageMaintenanceReady(); err != nil {
 		return 0, 0, err
 	}
+	db.teardownMu.RLock()
+	if db.closing.Load() {
+		db.teardownMu.RUnlock()
+		return 0, 0, nil
+	}
+	db.mu.RLock()
+	hasDeleted := manifestHasDeletedLeafGenerationRecord(db.leafGenerationManifest)
+	valueLogManager := db.valueLogManager
+	db.mu.RUnlock()
+	if !hasDeleted {
+		db.teardownMu.RUnlock()
+		return 0, 0, nil
+	}
+	if valueLogManager != nil {
+		if err := valueLogManager.RemoveUnpinnedZombies(); err != nil {
+			db.teardownMu.RUnlock()
+			return 0, 0, err
+		}
+	}
+	db.teardownMu.RUnlock()
+
 	db.writeMu.Lock()
 	defer db.writeMu.Unlock()
 	db.durablePublishMu.Lock()
@@ -684,7 +713,7 @@ func (db *DB) PruneDeletedLeafGenerations() (generationsDeleted int, filesDelete
 		return 0, 0, nil
 	}
 	db.mu.RLock()
-	hasDeleted := manifestHasDeletedLeafGenerationRecord(db.leafGenerationManifest)
+	hasDeleted = manifestHasDeletedLeafGenerationRecord(db.leafGenerationManifest)
 	var manifest *leafGenerationManifest
 	if hasDeleted {
 		manifest = db.leafGenerationManifest.clone()

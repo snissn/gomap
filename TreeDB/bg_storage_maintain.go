@@ -959,6 +959,19 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					runtime.GOOS != "windows" &&
 					!afterIndexVacuumUnsupported
 				afterCoreDebtRemains := afterCoreReclaimable > 0 || afterIndexVacuumActionable
+				afterCoreStats := CompactStorageStats{
+					Before:        coreStats.After,
+					Phases:        coreStats.Phases,
+					RemainingDebt: coreStats.RemainingDebt,
+				}
+				// If compaction reclaimed bytes and drove core storage back into Band 0
+				// (e.g., reclaiming < 2 MiB on a small DB while a few KiB of unsupported
+				// leaf-pack debt remain below Band 1), treat it as progress so the next
+				// autonomous pass can observe Band 0 and arm the clean latch instead of
+				// entering exponential backoff.
+				afterCoreConverged := (coreDidWork || reclaimedBytes > 0) &&
+					coreStorageBytes(afterCoreStats) > 0 &&
+					assessBgStorageDebt(afterCoreStats, treedbdb.CollectionMaintenancePlan{}).band == bgStorageBandConverged
 				vacuumSucceeded := assessment.indexVacuumActionable &&
 					!afterIndexVacuumActionable &&
 					compactStoragePhaseSucceeded(coreStats.Phases, "index-vacuum")
@@ -976,7 +989,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 					afterIndexVacuumUnsupported &&
 					reclaimedBytes < minProgress &&
 					!coreDidWork
-				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || vacuumSucceeded || reclaimedBytes >= minProgress)
+				coreMadeProgress = !unsupportedVacuumOnly && (!afterCoreDebtRemains || afterCoreConverged || vacuumSucceeded || reclaimedBytes >= minProgress)
 			}
 		}
 

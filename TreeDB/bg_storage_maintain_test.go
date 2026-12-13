@@ -1161,3 +1161,103 @@ func TestBackgroundStorageCompactionWaitIdleFencesInFlightMaintenanceAndRespects
 		t.Fatalf("expected exactly 1 maintenance hook run while bulk ingest held, got %d", got)
 	}
 }
+
+func TestBackgroundStorageCompaction_SmallReclaimToBand0WithResidualDebtDoesNotBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	w := &db.bgStorageMaintain
+	now := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	compacted := false
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		if !compacted {
+			return CompactStorageStats{
+				Before: []CompactStorageUsage{
+					{Name: "index", Bytes: 524288},
+					{Name: "leaf_vlog", Bytes: 271347},
+				},
+				RemainingDebt: CompactStorageDebt{
+					LeafGCGenerations:   1,
+					LeafGCBytes:         263038,
+					LeafPackGenerations: 1,
+					LeafPackBytes:       2785,
+				},
+			}, nil
+		}
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{
+				{Name: "index", Bytes: 524288},
+				{Name: "leaf_vlog", Bytes: 8309},
+			},
+			RemainingDebt: CompactStorageDebt{
+				LeafPackGenerations: 1,
+				LeafPackBytes:       2785,
+			},
+		}, nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		compacted = true
+		return CompactStorageStats{
+			Before: []CompactStorageUsage{
+				{Name: "index", Bytes: 524288},
+				{Name: "leaf_vlog", Bytes: 271347},
+			},
+			After: []CompactStorageUsage{
+				{Name: "index", Bytes: 524288},
+				{Name: "leaf_vlog", Bytes: 8309},
+			},
+			LeafGenerationGC: treedbdb.LeafGenerationGCStats{
+				GenerationsEligible: 1,
+				GenerationsDeleted:  1,
+				FilesDeleted:        1,
+				BytesEligible:       263038,
+				BytesDeleted:        263038,
+			},
+			Phases: []treedbdb.CompactStoragePhaseStats{
+				{Name: "leaf-generation-pack-1", Status: CompactStoragePhaseStatusUnsupported, Skipped: true},
+			},
+			RemainingDebt: CompactStorageDebt{
+				LeafPackGenerations: 1,
+				LeafPackBytes:       2785,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Pass 1 reclaims 263 KiB (< 2 MiB defaultBgCompactMinProgressBytes) and
+	// converges core storage to Band 0 despite 2.7 KiB of unsupported leaf-pack
+	// debt. It must NOT engage backoff.
+	didWork, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !didWork {
+		t.Fatalf("pass 1: didWork=%v err=%v want true, nil", didWork, err)
+	}
+	if w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("pass 1 unexpectedly armed backoff: streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Pass 2 immediately observes Band 0 and arms the clean latch.
+	didWork, err = w.runOnceMode(context.Background(), db, true)
+	if err != nil || didWork {
+		t.Fatalf("pass 2: didWork=%v err=%v want false, nil", didWork, err)
+	}
+	if got := bgStorageBand(w.lastBand.Load()); got != bgStorageBandConverged {
+		t.Fatalf("pass 2 band=%d want %d (Band 0)", got, bgStorageBandConverged)
+	}
+	w.stateMu.Lock()
+	latched := w.hasCleanLatch
+	w.stateMu.Unlock()
+	if !latched {
+		t.Fatalf("expected clean latch armed after converging to Band 0")
+	}
+}
