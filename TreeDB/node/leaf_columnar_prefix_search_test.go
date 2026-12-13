@@ -231,3 +231,167 @@ func BenchmarkSearchLeaf_ColumnarPrefixV2(b *testing.B) {
 		LeafColumnar:          true,
 	})
 }
+
+func makeWideVarLenBenchKeys(count int) [][]byte {
+	keys := make([][]byte, count)
+	sharedA := bytes.Repeat([]byte("tenant/acme-corp/service/orders/shard-0042/"), 4)   // 172 B
+	sharedB := bytes.Repeat([]byte("tenant/beta-labs/service/ledger/partition-09/"), 6) // 270 B
+	for i := 0; i < count; i++ {
+		var base []byte
+		switch i % 4 {
+		case 0:
+			base = append([]byte(nil), sharedA...)
+			base = append(base, byte('0'+(i/100)%10), byte('0'+(i/10)%10), byte('0'+i%10))
+		case 1:
+			// Strict extension of case 0's key family with longer suffix (>256 B).
+			base = append([]byte(nil), sharedA...)
+			base = append(base, byte('0'+(i/100)%10), byte('0'+(i/10)%10), byte('0'+i%10))
+			base = append(base, bytes.Repeat([]byte("/sub"), 25)...)
+		case 2:
+			base = append([]byte(nil), sharedB...)
+			base = append(base, byte('0'+(i/100)%10), byte('0'+(i/10)%10), byte('0'+i%10))
+		default:
+			// Wide >512 B key to prove zero-alloc beyond any fixed stack buffer.
+			base = append([]byte(nil), sharedB...)
+			base = append(base, bytes.Repeat([]byte("wide-segment/"), 22)...)
+			base = append(base, byte('0'+(i/100)%10), byte('0'+(i/10)%10), byte('0'+i%10))
+		}
+		keys[i] = base
+	}
+	// Ensure strictly sorted unique order.
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if bytes.Compare(keys[j], keys[i]) < 0 {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	return keys
+}
+
+func TestLeafPrefixSearchWideKeysZeroAlloc(t *testing.T) {
+	keys := makeWideVarLenBenchKeys(40)
+	// Also test an exact strict prefix pair and wide >512B keys in the same restart block.
+	for _, tc := range []struct {
+		name string
+		opts BuilderOptions
+	}{
+		{name: "prefix_v2", opts: BuilderOptions{LeafPrefixCompression: true}},
+		{name: "columnar_prefix_v2", opts: BuilderOptions{LeafPrefixCompression: true, LeafColumnar: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Use a 16 KiB page buffer so all 40 wide keys (including >512 B) fit
+			// across multiple restart intervals (> smallSearchThreshold).
+			data := make([]byte, 16*1024)
+			b := NewBuilderWithOptions(data, page.PageTypeLeaf, tc.opts)
+			b.SetPageID(1)
+			inserted := 0
+			for i, k := range keys {
+				if err := b.AddLeafEntry(k, []byte{byte(i)}, FlagInline, page.ValuePtr{}); err != nil {
+					if err == ErrNodeFull {
+						break
+					}
+					t.Fatalf("AddLeafEntry(%d): %v", i, err)
+				}
+				inserted++
+			}
+			if inserted <= leafPrefixRestartInterval+4 {
+				t.Fatalf("expected >%d inserted wide keys, got %d", leafPrefixRestartInterval+4, inserted)
+			}
+			n := b.Finish()
+
+			// Build exhaustive query set: exact matches, strict prefixes, strict
+			// extensions, lexicographical neighbors, before-first, and after-last.
+			queries := make([][]byte, 0, inserted*3+4)
+			queries = append(queries, []byte{}, []byte{0x00}, bytes.Repeat([]byte{0xFF}, 600))
+			for i := 0; i < inserted; i++ {
+				k := keys[i]
+				queries = append(queries, k)
+				if len(k) > 1 {
+					queries = append(queries, k[:len(k)-1])
+				}
+				ext := append(append([]byte(nil), k...), 0x00)
+				queries = append(queries, ext)
+				mut := append([]byte(nil), k...)
+				mut[len(mut)-1] ^= 0x01
+				queries = append(queries, mut)
+			}
+
+			for _, q := range queries {
+				wantIdx, wantFound, err := searchLeafReferenceLinear(n, q)
+				if err != nil {
+					t.Fatalf("reference search: %v", err)
+				}
+				gotIdx, gotFound, err := n.SearchLeaf(q)
+				if err != nil {
+					t.Fatalf("SearchLeaf(len=%d): %v", len(q), err)
+				}
+				if gotIdx != wantIdx || gotFound != wantFound {
+					t.Fatalf("mismatch len(q)=%d got=(%d,%v) want=(%d,%v)", len(q), gotIdx, gotFound, wantIdx, wantFound)
+				}
+			}
+
+			// SearchLeaf must never touch n.keyScratch or invalidate cached key views.
+			n.leafValid = true
+			for _, q := range queries {
+				if _, _, err := n.SearchLeaf(q); err != nil {
+					t.Fatalf("SearchLeaf: %v", err)
+				}
+				if !n.leafValid {
+					t.Fatalf("SearchLeaf invalidated leafValid on key len=%d", len(q))
+				}
+			}
+
+			// Verify 0 allocs/op on a fresh Node (nil keyScratch) for wide keys (>128 B and >512 B).
+			fresh := NewNodeView(data)
+			qIdx := 0
+			allocs := testing.AllocsPerRun(200, func() {
+				q := queries[qIdx%len(queries)]
+				qIdx++
+				if _, _, err := fresh.SearchLeaf(q); err != nil {
+					panic(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("SearchLeaf allocated %v times/op on wide keys, want 0", allocs)
+			}
+		})
+	}
+}
+
+func BenchmarkSearchLeaf_ColumnarPrefixV2_WideKeys(b *testing.B) {
+	keys := makeWideVarLenBenchKeys(40)
+	data := make([]byte, 16*1024)
+	builder := NewBuilderWithOptions(data, page.PageTypeLeaf, BuilderOptions{
+		LeafPrefixCompression: true,
+		LeafColumnar:          true,
+	})
+	builder.SetPageID(1)
+	inserted := 0
+	for i, k := range keys {
+		if err := builder.AddLeafEntry(k, []byte{byte(i)}, FlagInline, page.ValuePtr{}); err != nil {
+			if err == ErrNodeFull {
+				break
+			}
+			b.Fatalf("AddLeafEntry(%d): %v", i, err)
+		}
+		inserted++
+	}
+	n := builder.Finish()
+	queries := make([][]byte, 1024)
+	for i := range queries {
+		k := append([]byte(nil), keys[i%inserted]...)
+		if i&1 == 1 {
+			k[len(k)-1] ^= 0x01
+		}
+		queries[i] = k
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := n.SearchLeaf(queries[i&(len(queries)-1)]); err != nil {
+			b.Fatalf("SearchLeaf: %v", err)
+		}
+	}
+}

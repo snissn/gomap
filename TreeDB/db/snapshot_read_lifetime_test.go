@@ -511,3 +511,128 @@ func TestSnapshotDetachedBodyAndZeroValueSafeUnderRace(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestAcquireSnapshotIntoLifecycleAndRace(t *testing.T) {
+	d, err := Open(Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	key := []byte("inline-snap-key")
+	val := []byte("inline-snap-val")
+	if err := d.SetSync(key, val); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	// nil dst falls back to AcquireSnapshot.
+	if fallback := d.AcquireSnapshotInto(nil); fallback == nil {
+		t.Fatal("AcquireSnapshotInto(nil) returned nil")
+	} else if err := fallback.Close(); err != nil {
+		t.Fatalf("fallback.Close: %v", err)
+	}
+
+	// Inline acquire -> read -> CloseAndResetInline reuses storage cleanly at 0 allocs.
+	var inline Snapshot
+	var buf [64]byte
+	// Warm pools.
+	s := d.AcquireSnapshotInto(&inline)
+	if s != &inline {
+		t.Fatalf("AcquireSnapshotInto returned %p, want %p", s, &inline)
+	}
+	got, err := s.GetAppend(key, buf[:0])
+	if err != nil || string(got) != string(val) {
+		t.Fatalf("GetAppend=(%q, %v), want (%q, nil)", got, err, val)
+	}
+	reusable, err := s.CloseAndResetInline()
+	if err != nil || !reusable {
+		t.Fatalf("CloseAndResetInline=(%v, %v), want (true, nil)", reusable, err)
+	}
+	if inline.snapshotBody != nil || inline.closed.Load() || inline.finalized.Load() {
+		t.Fatal("CloseAndResetInline did not reset inline Snapshot to zero value")
+	}
+	if _, err := inline.GetAppend(key, buf[:0]); !errors.Is(err, ErrClosed) {
+		t.Fatalf("zeroed inline GetAppend err=%v, want ErrClosed", err)
+	}
+
+	allocs := testing.AllocsPerRun(200, func() {
+		snap := d.AcquireSnapshotInto(&inline)
+		if snap != &inline {
+			panic("unexpected snapshot pointer")
+		}
+		out, getErr := snap.GetAppend(key, buf[:0])
+		if getErr != nil || len(out) != len(val) {
+			panic("unexpected GetAppend result")
+		}
+		ok, closeErr := snap.CloseAndResetInline()
+		if closeErr != nil || !ok {
+			panic("expected reusable clean close")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("AcquireSnapshotInto+GetAppend+CloseAndResetInline allocs=%v, want 0", allocs)
+	}
+
+	// Active bound iterator prevents CloseAndResetInline from marking storage reusable.
+	var iterInline Snapshot
+	s = d.AcquireSnapshotInto(&iterInline)
+	if s != &iterInline {
+		t.Fatal("AcquireSnapshotInto(iter) failed")
+	}
+	it, err := s.Iterator(nil, nil)
+	if err != nil {
+		t.Fatalf("Iterator: %v", err)
+	}
+	reusable, err = s.CloseAndResetInline()
+	if err != nil || reusable {
+		t.Fatalf("CloseAndResetInline with live iterator=(%v, %v), want (false, nil)", reusable, err)
+	}
+	if err := it.Close(); err != nil {
+		t.Fatalf("it.Close: %v", err)
+	}
+	if iterInline.snapshotBody != nil {
+		t.Fatal("expected snapshotBody detached after bound iterator closed")
+	}
+
+	// Concurrent parallel inline acquire/read/close under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var local Snapshot
+			var scratch [64]byte
+			for i := 0; i < 100; i++ {
+				snap := d.AcquireSnapshotInto(&local)
+				if snap != &local {
+					t.Errorf("goroutine %d iter %d: AcquireSnapshotInto failed", id, i)
+					return
+				}
+				out, getErr := snap.GetAppend(key, scratch[:0])
+				if getErr != nil || string(out) != string(val) {
+					t.Errorf("goroutine %d iter %d: GetAppend=(%q, %v)", id, i, out, getErr)
+					_, _ = snap.CloseAndResetInline()
+					return
+				}
+				ok, closeErr := snap.CloseAndResetInline()
+				if closeErr != nil || !ok {
+					t.Errorf("goroutine %d iter %d: CloseAndResetInline=(%v, %v)", id, i, ok, closeErr)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Closed DB returns nil and leaves dst zeroed.
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close db: %v", err)
+	}
+	var closedInline Snapshot
+	if snap := d.AcquireSnapshotInto(&closedInline); snap != nil {
+		t.Fatalf("AcquireSnapshotInto on closed DB = %v, want nil", snap)
+	}
+	if closedInline.snapshotBody != nil {
+		t.Fatal("AcquireSnapshotInto on closed DB left non-nil snapshotBody")
+	}
+}

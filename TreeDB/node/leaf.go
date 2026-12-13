@@ -60,29 +60,6 @@ func compareLeafKey(a, b []byte) int {
 	return bytes.Compare(a, b)
 }
 
-func compareSmallBigEndian(a, b []byte) (int, bool) {
-	if len(a) != len(b) || len(a) > 8 {
-		return 0, false
-	}
-	if len(a) == 0 {
-		return 0, true
-	}
-
-	var av uint64
-	var bv uint64
-	for i := 0; i < len(a); i++ {
-		av = (av << 8) | uint64(a[i])
-		bv = (bv << 8) | uint64(b[i])
-	}
-	if av < bv {
-		return -1, true
-	}
-	if av > bv {
-		return 1, true
-	}
-	return 0, true
-}
-
 func composePrefixVirtualKeyU64(prev uint64, prefixLen int, suffix []byte) (uint64, bool) {
 	if prefixLen < 0 || prefixLen > 8 || len(suffix) != 8-prefixLen {
 		return 0, false
@@ -1603,48 +1580,6 @@ func (n *Node) searchLeafColumnarV2(key []byte) (uint16, bool, error) {
 	return uint16(i), false, nil
 }
 
-func compareLeafPrefixVirtualKey(prevKey []byte, prefixLen int, suffix []byte, target []byte) int {
-	// Compare prevKey[:prefixLen] + suffix against target without allocating.
-	n := prefixLen
-	if len(target) < n {
-		n = len(target)
-	}
-	if n > 0 {
-		if cmp, ok := compareSmallBigEndian(prevKey[:n], target[:n]); ok {
-			if cmp != 0 {
-				return cmp
-			}
-		} else if cmp := bytes.Compare(prevKey[:n], target[:n]); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(target) < prefixLen {
-		// target is a strict prefix of the virtual key.
-		return 1
-	}
-	t := target[prefixLen:]
-	n = len(suffix)
-	if len(t) < n {
-		n = len(t)
-	}
-	if n > 0 {
-		if cmp, ok := compareSmallBigEndian(suffix[:n], t[:n]); ok {
-			if cmp != 0 {
-				return cmp
-			}
-		} else if cmp := bytes.Compare(suffix[:n], t[:n]); cmp != 0 {
-			return cmp
-		}
-	}
-	if len(t) < len(suffix) {
-		return 1
-	}
-	if len(t) > len(suffix) {
-		return -1
-	}
-	return 0
-}
-
 func (n *Node) leafRestartKeyViewAtIndex(index uint16) ([]byte, error) {
 	off, err := n.getOffset(index)
 	if err != nil {
@@ -1723,8 +1658,17 @@ func (n *Node) searchLeafPrefixBlock(blockStart, blockEnd uint16, target []byte)
 		}
 	}
 
-	var stackScratch [128]byte
-	prevKey := restartKey
+	if blockStart+1 >= blockEnd {
+		return blockEnd, false, nil
+	}
+
+	// Invariant: restartKey < target, so at the start of every iteration
+	// prevKey < target, prevKey[:matchedLen] == target[:matchedLen], and
+	// whenever matchedLen < prevKeyLen we have matchedLen < len(target) and
+	// prevKey[matchedLen] < target[matchedLen]. This allows exact lexicographic
+	// comparison without reconstructing or copying keys of any length.
+	prevKeyLen := len(restartKey)
+	matchedLen := sharedPrefixLen(restartKey, target)
 	for idx := blockStart + 1; idx < blockEnd; idx++ {
 		off, err := n.getOffset(idx)
 		if err != nil {
@@ -1739,7 +1683,7 @@ func (n *Node) searchLeafPrefixBlock(blockStart, blockEnd uint16, target []byte)
 		if err != nil {
 			return 0, false, err
 		}
-		if layout.prefixLen > len(prevKey) {
+		if layout.prefixLen > prevKeyLen {
 			return 0, false, ErrCorruptedNode
 		}
 		keyStart := ptr + layout.keyOff
@@ -1749,35 +1693,34 @@ func (n *Node) searchLeafPrefixBlock(blockStart, blockEnd uint16, target []byte)
 		}
 		suffix := n.data[keyStart:keyEnd]
 
-		cmp = compareLeafPrefixVirtualKey(prevKey, layout.prefixLen, suffix, target)
-		if cmp >= 0 {
-			return idx, cmp == 0, nil
-		}
-
-		if layout.prefixLen == 0 {
-			prevKey = suffix
+		if layout.prefixLen > matchedLen {
+			// prevKey < target and matchedLen < prefixLen <= prevKeyLen implies
+			// curKey[:matchedLen] == target[:matchedLen] and
+			// curKey[matchedLen] == prevKey[matchedLen] < target[matchedLen].
+			prevKeyLen = layout.prefixLen + len(suffix)
 			continue
 		}
 
-		keyLen := layout.prefixLen + layout.suffixLen
-		var cur []byte
-		if keyLen <= len(stackScratch) {
-			cur = stackScratch[:keyLen]
-		} else {
-			n.leafValid = false
-			cur = n.ensureKeyScratch(keyLen)
-			if len(cur) != keyLen {
-				return 0, false, ErrCorruptedNode
+		// prefixLen <= matchedLen: curKey[:prefixLen] == target[:prefixLen].
+		tTail := target[layout.prefixLen:]
+		lcp := sharedPrefixLen(suffix, tTail)
+		if lcp == len(suffix) {
+			if lcp == len(tTail) {
+				return idx, true, nil
 			}
+			matchedLen = layout.prefixLen + lcp
+			prevKeyLen = layout.prefixLen + len(suffix)
+			continue
 		}
-		// If prevKey and cur share backing storage, the existing prefix bytes are
-		// already in place and we only need to overwrite the suffix below.
-		sameBacking := len(prevKey) > 0 && len(cur) > 0 && &prevKey[0] == &cur[0]
-		if !sameBacking && layout.prefixLen > 0 {
-			copy(cur, prevKey[:layout.prefixLen])
+		if lcp == len(tTail) {
+			return idx, false, nil
 		}
-		copy(cur[layout.prefixLen:], suffix)
-		prevKey = cur
+		if suffix[lcp] < tTail[lcp] {
+			matchedLen = layout.prefixLen + lcp
+			prevKeyLen = layout.prefixLen + len(suffix)
+			continue
+		}
+		return idx, false, nil
 	}
 
 	return blockEnd, false, nil
@@ -1968,8 +1911,17 @@ func (n *Node) searchLeafColumnarPrefixV2BlockWithMeta(data []byte, count uint16
 }
 
 func (n *Node) searchLeafColumnarPrefixV2BlockGeneric(data []byte, count uint16, keysBlobBase int, prefixStart int, blockStart, blockEnd uint16, restartKeyDirOff int, restartKey []byte, restartEnd int, target []byte) (uint16, bool, error) {
-	var stackScratch [128]byte
-	prevKey := restartKey
+	if blockStart+1 >= blockEnd {
+		return blockEnd, false, nil
+	}
+
+	// Invariant: restartKey < target, so at the start of every iteration
+	// prevKey < target, prevKey[:matchedLen] == target[:matchedLen], and
+	// whenever matchedLen < prevKeyLen we have matchedLen < len(target) and
+	// prevKey[matchedLen] < target[matchedLen]. This avoids key reconstruction,
+	// stack buffers, and heap allocations for keys of any length.
+	prevKeyLen := len(restartKey)
+	matchedLen := sharedPrefixLen(restartKey, target)
 	curStart := restartEnd
 	nextKeyDirOff := restartKeyDirOff + 4
 	prefixOff := prefixStart + int(blockStart+1)*2
@@ -1993,41 +1945,37 @@ func (n *Node) searchLeafColumnarPrefixV2BlockGeneric(data []byte, count uint16,
 		suffix := data[curStart:curEnd]
 		curStart = curEnd
 
-		if prefixLen > len(prevKey) {
+		if prefixLen > prevKeyLen {
 			return 0, false, ErrCorruptedNode
 		}
-
-		cmp := compareLeafPrefixVirtualKey(prevKey, prefixLen, suffix, target)
-		if cmp >= 0 {
-			return idx, cmp == 0, nil
-		}
-
-		if prefixLen == 0 {
-			prevKey = suffix
+		if prefixLen > matchedLen {
+			// prevKey < target and matchedLen < prefixLen <= prevKeyLen implies
+			// curKey[:matchedLen] == target[:matchedLen] and
+			// curKey[matchedLen] == prevKey[matchedLen] < target[matchedLen].
+			prevKeyLen = prefixLen + len(suffix)
 			continue
 		}
 
-		keyLen := prefixLen + len(suffix)
-		var cur []byte
-		if keyLen <= len(stackScratch) {
-			cur = stackScratch[:keyLen]
-		} else {
-			// Long-key search shares reconstruction backing with cached key
-			// views. Intermediate keys invalidate that cached row identity.
-			n.leafValid = false
-			cur = n.ensureKeyScratch(keyLen)
-			if len(cur) != keyLen {
-				return 0, false, ErrCorruptedNode
+		// prefixLen <= matchedLen: curKey[:prefixLen] == target[:prefixLen].
+		tTail := target[prefixLen:]
+		lcp := sharedPrefixLen(suffix, tTail)
+		if lcp == len(suffix) {
+			if lcp == len(tTail) {
+				return idx, true, nil
 			}
+			matchedLen = prefixLen + lcp
+			prevKeyLen = prefixLen + len(suffix)
+			continue
 		}
-		// If prevKey and cur share backing storage, the existing prefix bytes are
-		// already in place and we only need to overwrite the suffix below.
-		sameBacking := len(prevKey) > 0 && len(cur) > 0 && &prevKey[0] == &cur[0]
-		if !sameBacking && prefixLen > 0 {
-			copy(cur, prevKey[:prefixLen])
+		if lcp == len(tTail) {
+			return idx, false, nil
 		}
-		copy(cur[prefixLen:], suffix)
-		prevKey = cur
+		if suffix[lcp] < tTail[lcp] {
+			matchedLen = prefixLen + lcp
+			prevKeyLen = prefixLen + len(suffix)
+			continue
+		}
+		return idx, false, nil
 	}
 
 	return blockEnd, false, nil
