@@ -678,6 +678,75 @@ func TestCOWJoinSemanticCleanupFrontierContextCancellation(t *testing.T) {
 	}
 }
 
+func TestCOWAcceptedPressureCheckpointJoinsPendingSemanticCleanupBeforeFlushMu(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*DB) error
+	}{
+		{
+			name: "ordinary",
+			run: func(db *DB) error {
+				_, err := db.joinCOWAcceptedOrdinaryPressureCheckpoint(rootpublication.AcceptedOrdinaryRefusal{})
+				return err
+			},
+		},
+		{
+			name: "pair",
+			run: func(db *DB) error {
+				_, _, err := db.joinRawTxnPressureCheckpoint(rootpublication.AcceptedOrdinaryPairRefusal{})
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, c := cowCutFixture(t)
+			db.ownedCloseGuard = db.backend.(*backenddb.DB).OwnedCallbackCloseGuard()
+			c.flushWake = make(chan struct{}, 1)
+			started, release := make(chan struct{}), make(chan struct{})
+			blocked := newTestSemanticState(func() error { close(started); <-release; return nil })
+			c.semanticMu.Lock()
+			c.enqueueSemanticLocked(blocked.Release())
+			c.semanticMu.Unlock()
+
+			workerDone := make(chan struct{})
+			go func() { db.drainSemanticCleanup(); close(workerDone) }()
+			<-started
+
+			done := make(chan error, 1)
+			go func() { done <- tc.run(db) }()
+
+			select {
+			case err := <-done:
+				t.Fatalf("pressure checkpoint bypassed pending semantic cleanup: %v", err)
+			case <-time.After(25 * time.Millisecond):
+			}
+			// flushMu must still be uncontested while joining semantic cleanup.
+			if !db.flushMu.TryLock() {
+				t.Fatal("pressure checkpoint acquired flushMu before draining pending semantic cleanup")
+			}
+			db.flushMu.Unlock()
+
+			// Mark closing before releasing cleanup so the checkpoint exits cleanly
+			// right after the pre-flushMu semantic cleanup join completes.
+			db.closing.Store(true)
+			close(release)
+			<-workerDone
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, errDBClosing) {
+					t.Fatalf("pressure checkpoint err=%v want %v", err, errDBClosing)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("pressure checkpoint did not resume after semantic cleanup drained")
+			}
+			if blocked.calls != 1 {
+				t.Fatalf("blocked cleanup calls=%d want 1", blocked.calls)
+			}
+		})
+	}
+}
+
 func BenchmarkCOWWakeSemanticCleanupCoalesced(b *testing.B) {
 	b.Run("serial", func(b *testing.B) {
 		c := &cowCache{flushWake: make(chan struct{}, 1)}

@@ -132,9 +132,28 @@ func (db *DB) reserveCOWAcceptedOrdinaryAfterPressure(c *cowCache, denied rootpu
 	}
 }
 
+func (db *DB) joinPendingSemanticCleanupBeforeCheckpoint(ctx context.Context) error {
+	if db.cow == nil || db.cow.flushWake == nil || !db.cow.hasPendingSemanticCleanup() {
+		return nil
+	}
+	if err := db.ownedCloseGuard.CheckClose(); err != nil {
+		return nil
+	}
+	if err := db.joinSemanticCleanupFrontierContext(ctx); err != nil {
+		if err == errDBClosing || err == memtable.ErrCOWClosed {
+			return errDBClosing
+		}
+		return err
+	}
+	return nil
+}
+
 func (db *DB) joinCOWAcceptedOrdinaryPressureCheckpoint(denied rootpublication.AcceptedOrdinaryRefusal) (rootpublication.AcceptedTicket, error) {
 	if db.closing.Load() {
 		return rootpublication.AcceptedTicket{}, errDBClosing
+	}
+	if err := db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background()); err != nil {
+		return rootpublication.AcceptedTicket{}, err
 	}
 	start := time.Now()
 	checkpoint := false
@@ -169,6 +188,9 @@ func (db *DB) joinRawTxnPressureCheckpoint(denied rootpublication.AcceptedOrdina
 		return rootpublication.AcceptedTicket{}, rootpublication.AcceptedTicket{}, errDBClosing
 	}
 	if err := durabilitycut.EmitBasic(durabilitycut.BeforeCOWAcceptedPairPressureWait, durabilitycut.ResourceAuxiliary, db.dir); err != nil {
+		return rootpublication.AcceptedTicket{}, rootpublication.AcceptedTicket{}, err
+	}
+	if err := db.joinPendingSemanticCleanupBeforeCheckpoint(context.Background()); err != nil {
 		return rootpublication.AcceptedTicket{}, rootpublication.AcceptedTicket{}, err
 	}
 	start := time.Now()
@@ -295,15 +317,9 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 	// cleanup before acquiring flushMu so unretained cuts retired by prior
 	// writes (e.g. InsertBatch right before Checkpoint) refund their
 	// maintenance budget before PrepareAcceptedSnapshot admission.
-	if (mode == cowCheckpointMaterialization || mode == cowCheckpointDeferCommandWALCleanup) &&
-		db.cow != nil && db.cow.flushWake != nil && db.cow.hasPendingSemanticCleanup() {
-		if err := db.ownedCloseGuard.CheckClose(); err == nil {
-			if err := db.joinSemanticCleanupFrontierContext(ctx); err != nil {
-				if err == errDBClosing || err == memtable.ErrCOWClosed {
-					return errDBClosing
-				}
-				return err
-			}
+	if mode == cowCheckpointMaterialization || mode == cowCheckpointDeferCommandWALCleanup {
+		if err := db.joinPendingSemanticCleanupBeforeCheckpoint(ctx); err != nil {
+			return err
 		}
 	}
 	waitedForFlushMu := false
