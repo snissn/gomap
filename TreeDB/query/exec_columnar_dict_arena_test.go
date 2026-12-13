@@ -1,10 +1,13 @@
 package query
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -58,6 +61,49 @@ func TestBytesOpenSet_UTF8AndHighCardinality(t *testing.T) {
 	}
 	if gotTotal != len(want) {
 		t.Fatalf("total distinct=%d want %d", gotTotal, len(want))
+	}
+}
+
+func TestBytesOpenSet_BudgetPreCheckAndNoDuplicateGrow(t *testing.T) {
+	// 1. Oversized value must be rejected BEFORE allocating/copying into arena.
+	s := newBytesOpenSet(64)
+	var distinctMem atomic.Int64
+	shardMem := s.approxBytes()
+	distinctMem.Store(shardMem)
+	maxMem := shardMem + 1024
+
+	bigVal := bytes.Repeat([]byte("x"), 64*1024)
+	inserted, err := s.insertWithHashBudget(bigVal, xxh3.Hash(bigVal), maxMem, &distinctMem, &shardMem)
+	if !errors.Is(err, ErrMemoryLimitExceeded) || inserted {
+		t.Fatalf("oversized insert: inserted=%v err=%v want ErrMemoryLimitExceeded", inserted, err)
+	}
+	if s.len() != 0 || len(s.arena) != 0 || cap(s.arena) != 0 {
+		t.Fatalf("oversized insert mutated set: len=%d arenaLen=%d arenaCap=%d", s.len(), len(s.arena), cap(s.arena))
+	}
+
+	// 2. Reaching load threshold (44/64) and inserting a duplicate must NOT grow table or memory.
+	s2 := newBytesOpenSet(64)
+	var mem2 atomic.Int64
+	sm2 := s2.approxBytes()
+	mem2.Store(sm2)
+	var keys [][]byte
+	for i := 0; i < 44; i++ {
+		k := []byte(fmt.Sprintf("k-%03d", i))
+		keys = append(keys, k)
+		ins, err := s2.insertWithHashBudget(k, xxh3.Hash(k), 1<<20, &mem2, &sm2)
+		if err != nil || !ins {
+			t.Fatalf("insert %d: ins=%v err=%v", i, ins, err)
+		}
+	}
+	beforeTags := len(s2.tags)
+	beforeBytes := s2.approxBytes()
+	// Exact budget = current usage; repeating an existing key must succeed without growing.
+	ins, err := s2.insertWithHashBudget(keys[0], xxh3.Hash(keys[0]), mem2.Load(), &mem2, &sm2)
+	if err != nil || ins {
+		t.Fatalf("duplicate at threshold: ins=%v err=%v want (false, nil)", ins, err)
+	}
+	if len(s2.tags) != beforeTags || s2.approxBytes() != beforeBytes {
+		t.Fatalf("duplicate grew table: tags %d->%d bytes %d->%d", beforeTags, len(s2.tags), beforeBytes, s2.approxBytes())
 	}
 }
 

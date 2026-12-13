@@ -2154,9 +2154,45 @@ func (s *bytesOpenSet) grow() {
 }
 
 func (s *bytesOpenSet) insertWithHash(b []byte, h uint64) bool {
+	inserted, _ := s.insertWithHashBudget(b, h, 0, nil, nil)
+	return inserted
+}
+
+// projectedBytesAfterInsert estimates the minimum approxBytes() after inserting
+// one new entry of byte length addLen, used to reject oversized allocations
+// before copying into s.arena or growing the hash table.
+func (s *bytesOpenSet) projectedBytesAfterInsert(addLen int) int64 {
+	tagsLen := int64(len(s.tags))
 	if len(s.hashes) >= s.limit {
-		s.grow()
+		tagsLen *= 2
 	}
+	hashesCap := int64(cap(s.hashes))
+	if len(s.hashes)+1 > cap(s.hashes) {
+		hashesCap = max(hashesCap*2, int64(len(s.hashes)+1))
+	}
+	offsCap := int64(cap(s.offs))
+	if len(s.offs)+1 > cap(s.offs) {
+		offsCap = max(offsCap*2, int64(len(s.offs)+1))
+	}
+	lensCap := int64(cap(s.lens))
+	if len(s.lens)+1 > cap(s.lens) {
+		lensCap = max(lensCap*2, int64(len(s.lens)+1))
+	}
+	arenaCap := int64(cap(s.arena))
+	needArena := int64(len(s.arena)) + int64(addLen)
+	if needArena > arenaCap {
+		arenaCap = max(arenaCap*2, needArena)
+	}
+	return tagsLen*5 + hashesCap*8 + offsCap*8 + lensCap*4 + arenaCap
+}
+
+func (s *bytesOpenSet) insertWithHashBudget(
+	b []byte,
+	h uint64,
+	maxMem int64,
+	distinctMem *atomic.Int64,
+	shardMem *int64,
+) (bool, error) {
 	tag := uint8(h>>50) | 1
 	tags := s.tags
 	slotIdx := s.slotIdx
@@ -2170,27 +2206,64 @@ func (s *bytesOpenSet) insertWithHash(b []byte, h uint64) bool {
 	for {
 		tg := tags[pos]
 		if tg == 0 {
-			idx := len(hashes)
-			tags[pos] = tag
-			slotIdx[pos] = int32(idx)
-			s.hashes = append(hashes, h)
-			off := uint64(len(arena))
-			s.arena = append(arena, b...)
-			s.offs = append(offs, off)
-			s.lens = append(lens, blen)
-			return true
+			break
 		}
 		if tg == tag {
 			idx := int(slotIdx[pos])
 			if hashes[idx] == h && lens[idx] == blen {
 				off := offs[idx]
 				if bytes.Equal(arena[off:off+uint64(blen)], b) {
-					return false
+					// Duplicate: never grow or allocate on existing keys.
+					return false, nil
 				}
 			}
 		}
 		pos = (pos + 1) & mask
 	}
+
+	// Pre-check memory budget BEFORE growing the table or copying b into arena.
+	if maxMem > 0 && distinctMem != nil && shardMem != nil {
+		prevBytes := *shardMem
+		projBytes := s.projectedBytesAfterInsert(len(b))
+		if projBytes > prevBytes {
+			if distinctMem.Load()+(projBytes-prevBytes) > maxMem {
+				return false, ErrMemoryLimitExceeded
+			}
+		}
+	}
+
+	if len(s.hashes) >= s.limit {
+		s.grow()
+		tags = s.tags
+		slotIdx = s.slotIdx
+		mask = uint64(len(tags) - 1)
+		pos = h & mask
+		for tags[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+
+	idx := len(s.hashes)
+	tags[pos] = tag
+	slotIdx[pos] = int32(idx)
+	s.hashes = append(s.hashes, h)
+	off := uint64(len(s.arena))
+	s.arena = append(s.arena, b...)
+	s.offs = append(s.offs, off)
+	s.lens = append(s.lens, blen)
+
+	if distinctMem != nil && shardMem != nil {
+		curBytes := s.approxBytes()
+		if curBytes > *shardMem {
+			delta := curBytes - *shardMem
+			if distinctMem.Add(delta) > maxMem && maxMem > 0 {
+				distinctMem.Add(-delta)
+				return false, ErrMemoryLimitExceeded
+			}
+			*shardMem = curBytes
+		}
+	}
+	return true, nil
 }
 
 type hashedBytesItem struct {
@@ -2288,23 +2361,12 @@ func (cp *CompiledPlan) tryExecColumnarGlobalStringCountDistinct(
 			shards[s] = set
 			shardMem[s] = initBytes
 		}
-		prevBytes := shardMem[s]
 		for _, item := range buf {
-			if set.insertWithHash(item.b, item.h) {
-				curBytes := set.approxBytes()
-				if curBytes > prevBytes {
-					delta := curBytes - prevBytes
-					if distinctMem.Add(delta) > maxMem && maxMem > 0 {
-						distinctMem.Add(-delta)
-						shardMem[s] = prevBytes
-						shardMu[s].Unlock()
-						return ErrMemoryLimitExceeded
-					}
-					prevBytes = curBytes
-				}
+			if _, err := set.insertWithHashBudget(item.b, item.h, maxMem, &distinctMem, &shardMem[s]); err != nil {
+				shardMu[s].Unlock()
+				return err
 			}
 		}
-		shardMem[s] = prevBytes
 		shardMu[s].Unlock()
 		return nil
 	}
