@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +13,21 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 )
+
+// isPrivateCommandWALReserveSync reports whether e is a private fixed-WAL
+// reserve initialization sync (.wal-ahead-* or .wal-initialize-*). Such syncs
+// perform real preallocation I/O in the background or on open/rotation, but do
+// not certify any command-WAL epoch.
+func isPrivateCommandWALReserveSync(e durabilitycut.Event) (bool, error) {
+	name := filepath.Base(e.Path)
+	if !strings.HasPrefix(name, ".wal-ahead-") && !strings.HasPrefix(name, ".wal-initialize-") {
+		return false, nil
+	}
+	if e.LSN != 0 {
+		return true, fmt.Errorf("private command-WAL reserve sync %q carried nonzero LSN %d", e.Path, e.LSN)
+	}
+	return true, nil
+}
 
 // Ordinary public COW writes must install complete successor cuts while the
 // predecessor's physical WAL barrier is blocked. Their ACK still needs a
@@ -49,7 +66,14 @@ func TestPublicCOWCapturedPrefixAppendInstallAndExactACK(t *testing.T) {
 				if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.AfterDependencyAppend && e.LSN == 1 {
 					barrierAppended.Store(true)
 				}
-				if barrierAppended.Load() && e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync && (!rotate || e.LSN != 0) {
+				if barrierAppended.Load() && e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+					privateReserve, err := isPrivateCommandWALReserveSync(e)
+					if err != nil {
+						return err
+					}
+					if privateReserve || (rotate && e.LSN == 0) {
+						return nil
+					}
 					i := int(syncs.Add(1)) - 1
 					if i < 2 {
 						close(entered[i])
@@ -167,6 +191,13 @@ func TestPublicCOWCapturedPrefixFailureWakesSuccessorAndPoisons(t *testing.T) {
 	restore := durabilitycut.Install(func(e durabilitycut.Event) error {
 		var err error
 		if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+			privateReserve, checkErr := isPrivateCommandWALReserveSync(e)
+			if checkErr != nil {
+				return checkErr
+			}
+			if privateReserve {
+				return nil
+			}
 			syncOnce.Do(func() { close(entered); <-release; err = failure })
 		}
 		return err
@@ -247,6 +278,13 @@ func TestPublicDurableDefaultBlockedSyncCollectsSuccessorEpoch(t *testing.T) {
 					appends.Add(1)
 				}
 				if e.Point == durabilitycut.BeforeDependencyFileSync {
+					privateReserve, err := isPrivateCommandWALReserveSync(e)
+					if err != nil {
+						return err
+					}
+					if privateReserve {
+						return nil
+					}
 					i := int(syncs.Add(1)) - 1
 					if i < 2 {
 						close(entered[i])
