@@ -169,6 +169,66 @@ func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
 	return w, nil
 }
 
+// PrepareAndPublish prepares and publishes a successor root directly from an
+// owned immutable COWRoot without allocating an intermediate COWWriter,
+// btree.Map wrapper, or COWPrepared on the heap, and without accumulating
+// per-fork COWWriter header charges in generation history.
+func (r *COWRoot) PrepareAndPublish(entries []COWMutation, opts COWPrepareOptions, observeProjected bool) (*COWRoot, error) {
+	if r == nil {
+		return nil, ErrCOWClosed
+	}
+	if !r.RetainOwned() {
+		return nil, ErrCOWClosed
+	}
+	defer func() {
+		retired := r.Release()
+		retired.Drain()
+	}()
+	if r.tree == nil {
+		return nil, ErrCOWClosed
+	}
+	if r.ordered != nil || opts.ResourceSlots != 0 {
+		w, err := ForkCOWWriter(r)
+		if err != nil {
+			return nil, err
+		}
+		var prep *COWPrepared
+		if observeProjected {
+			prep, err = w.PrepareNativeProjectedWithOptions(entries, opts)
+		} else {
+			prep, err = w.Prepare(entries, opts)
+		}
+		if err != nil {
+			ret := w.Close()
+			ret.Drain()
+			return nil, err
+		}
+		next := prep.Publish()
+		ret := w.Close()
+		ret.Drain()
+		return next, nil
+	}
+	w := COWWriter{
+		private:       r.tree,
+		delta:         r.delta,
+		l1:            r.l1,
+		bulk:          r.bulk,
+		deltaAdded:    r.deltaAdded,
+		hasTombstones: r.hasTombstones,
+		generation:    r.generation,
+		maxEntries:    r.Len(),
+	}
+	if r.tree.Len() > 0 {
+		w.privateMaxKey, _, w.hasPrivateMax = r.tree.Max()
+	}
+	var prep COWPrepared
+	prepared, err := w.prepare(&prep, entries, opts, observeProjected)
+	if err != nil {
+		return nil, err
+	}
+	return prepared.Publish(), nil
+}
+
 // NewCOWWriterWithMaintenanceConstruction admits only a fixed empty-source
 // constructor from the original coarse reserve. Subsequent Prepare calls still
 // use the producer budget, including payload, COW nodes, resources and scratch.
@@ -1732,6 +1792,9 @@ func (p *COWPrepared) Publish() *COWRoot {
 	b.stats.TotalBytes -= p.charge.Temporary
 	g.history += p.charge.History()
 	b.stats.HistoryBytes += p.charge.History()
+	if g.retired {
+		b.stats.RetiredBytes += p.charge.History()
+	}
 	g.refs++
 	g.ids = append(g.ids, p.ids...)
 	g.owners = append(g.owners, p.owners...)
