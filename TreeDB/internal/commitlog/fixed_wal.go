@@ -1830,7 +1830,7 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 	if err != nil {
 		return nil, 0, walContainerSelection{}, err
 	}
-	selection := existingWALContainer(*file, state, w.preferExt4Stream)
+	selection := existingWALContainer(*file, state, w.productionMediumPolicy, w.preferExt4Stream)
 	info, err := (*file).Stat()
 	if err != nil {
 		return nil, 0, selection, err

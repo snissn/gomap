@@ -243,7 +243,7 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 		}
 	}
 	w := j.writer
-	if j.fixedAhead != nil || j.closing || w == nil || w.fixed == nil || w.containerSelection.ext4Stream || j.stableParent == nil || !FixedWALCreationSupported() ||
+	if j.fixedAhead != nil || j.closing || w == nil || w.fixed == nil || w.containerSelection.ext4Stream || w.containerSelection.apfsStream || j.stableParent == nil || !FixedWALCreationSupported() ||
 		j.pendingStableSuccessor != nil || len(j.pendingStableRotations) != 0 || j.segmentSeq == ^uint64(0) || j.fixedAheadGeneration == ^uint64(0) {
 		return nil
 	}
@@ -360,7 +360,7 @@ func (j *CommandJournal) PrepareFixedWALCheckpointReserve() error {
 		}
 	}
 	w := j.writer
-	if j.closing || w == nil || w.fixed == nil || w.containerSelection.ext4Stream || j.stableParent == nil || !FixedWALCreationSupported() ||
+	if j.closing || w == nil || w.fixed == nil || w.containerSelection.ext4Stream || w.containerSelection.apfsStream || j.stableParent == nil || !FixedWALCreationSupported() ||
 		j.pendingStableSuccessor != nil || len(j.pendingStableRotations) != 0 || j.segmentSeq == ^uint64(0) || j.fixedAheadGeneration == ^uint64(0) ||
 		w.ActiveBytes() == 0 {
 		return nil
@@ -429,7 +429,7 @@ func (j *CommandJournal) runFixedWALAhead(slot *fixedWALAheadSlot) {
 		j.pendingCheckpointReserveSeq != 0 && j.pendingCheckpointReserveSeq == j.segmentSeq {
 		j.fixedAhead = nil
 		j.pendingCheckpointReserveSeq = 0
-		if w := j.writer; w != nil && w.fixed != nil && !w.containerSelection.ext4Stream && j.stableParent != nil &&
+		if w := j.writer; w != nil && w.fixed != nil && !w.containerSelection.ext4Stream && !w.containerSelection.apfsStream && j.stableParent != nil &&
 			j.pendingStableSuccessor == nil && len(j.pendingStableRotations) == 0 &&
 			j.segmentSeq != ^uint64(0) && j.fixedAheadGeneration != ^uint64(0) && w.ActiveBytes() > 0 {
 			if plan, planErr := fixedSuccessorSizePlan(w.fixed, w.fixedBudget, fixedWALForcedRotation, 0); planErr == nil && plan.capacity > 0 && plan.capacity <= fixedWALDefaultPhysicalBudget {

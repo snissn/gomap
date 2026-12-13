@@ -2,6 +2,12 @@ package commitlog
 
 import "os"
 
+type walFilesystemProbe struct {
+	kind   uint64
+	memory bool
+	apfs   bool
+}
+
 // walContainerSelection is cold diagnostic metadata for one exact segment. It
 // never authorizes a sync or changes how an existing segment is decoded.
 type walContainerSelection struct {
@@ -10,6 +16,7 @@ type walContainerSelection struct {
 	filesystemType uint64
 	memory         bool
 	ext4Stream     bool
+	apfsStream     bool
 	bulkStream     bool
 }
 
@@ -20,11 +27,19 @@ func walContainerName(fixed bool) string {
 	return "stream"
 }
 
-func existingWALContainer(file *os.File, state *fixedWAL, preferExt4Stream bool) walContainerSelection {
-	return walContainerSelection{
-		fixed: state != nil, reason: "existing_format",
-		ext4Stream: state != nil && preferExt4Stream && IsExt4WALFilesystem(file),
+func existingWALContainer(file *os.File, state *fixedWAL, production, preferExt4Stream bool) walContainerSelection {
+	selected := walContainerSelection{
+		fixed:  state != nil,
+		reason: "existing_format",
 	}
+	if state != nil && production {
+		if preferExt4Stream && IsExt4WALFilesystem(file) {
+			selected.ext4Stream = true
+		} else if walIsAPFSMount(file) {
+			selected.apfsStream = true
+		}
+	}
+	return selected
 }
 
 func selectWALContainer(file *os.File, capacity int64, production, preferExt4Stream bool) walContainerSelection {
@@ -35,19 +50,27 @@ func selectWALContainer(file *os.File, capacity int64, production, preferExt4Str
 	if !production {
 		return selected
 	}
-	kind, err := walFilesystemType(file)
-	ext4Stream := preferExt4Stream && err == nil && walIsExt4Mount(file, kind)
-	return productionWALContainer(capacity, FixedWALCreationSupported(), kind, err, ext4Stream)
+	probe, err := walProbeFilesystem(file)
+	ext4Stream := preferExt4Stream && err == nil && walIsExt4Mount(file, probe.kind)
+	return productionWALContainer(capacity, FixedWALCreationSupported(), probe.kind, err, ext4Stream, err == nil && probe.apfs, err == nil && probe.memory)
 }
 
 func bulkStreamWALContainer(file *os.File) walContainerSelection {
-	kind, err := walFilesystemType(file)
-	if err == nil && walMemoryFilesystem(kind) {
+	probe, err := walProbeFilesystem(file)
+	if err == nil && probe.memory {
 		return walContainerSelection{
 			fixed:          false,
 			reason:         "memory_filesystem",
-			filesystemType: kind,
+			filesystemType: probe.kind,
 			memory:         true,
+		}
+	}
+	if err == nil && probe.apfs {
+		return walContainerSelection{
+			fixed:          false,
+			reason:         "apfs_stream",
+			filesystemType: probe.kind,
+			apfsStream:     true,
 		}
 	}
 	selected := walContainerSelection{
@@ -56,12 +79,12 @@ func bulkStreamWALContainer(file *os.File) walContainerSelection {
 		bulkStream: true,
 	}
 	if err == nil {
-		selected.filesystemType = kind
+		selected.filesystemType = probe.kind
 	}
 	return selected
 }
 
-func productionWALContainer(capacity int64, supported bool, kind uint64, probeErr error, ext4Stream bool) walContainerSelection {
+func productionWALContainer(capacity int64, supported bool, kind uint64, probeErr error, ext4Stream, apfsStream, memoryFS bool) walContainerSelection {
 	selected := walContainerSelection{fixed: capacity > 0 && supported, filesystemType: kind}
 	if !supported {
 		selected.reason = "platform_stream"
@@ -77,7 +100,13 @@ func productionWALContainer(capacity int64, supported bool, kind uint64, probeEr
 		selected.reason = "ext4_stream"
 		return selected
 	}
-	selected.memory = walMemoryFilesystem(kind)
+	if apfsStream {
+		selected.fixed = false
+		selected.apfsStream = true
+		selected.reason = "apfs_stream"
+		return selected
+	}
+	selected.memory = memoryFS || walMemoryFilesystem(kind)
 	if selected.memory {
 		selected.fixed = false
 		selected.reason = "memory_filesystem"
@@ -91,6 +120,16 @@ func productionWALContainer(capacity int64, supported bool, kind uint64, probeEr
 func IsExt4WALFilesystem(file *os.File) bool {
 	kind, err := walFilesystemType(file)
 	return err == nil && walIsExt4Mount(file, kind)
+}
+
+func walIsAPFSMount(file *os.File) bool {
+	probe, err := walProbeFilesystem(file)
+	return err == nil && probe.apfs
+}
+
+func walPrefersProductionStream(file *os.File) bool {
+	probe, err := walProbeFilesystem(file)
+	return err == nil && (probe.memory || probe.apfs)
 }
 
 // Only positively identified Linux memory filesystems change the default.

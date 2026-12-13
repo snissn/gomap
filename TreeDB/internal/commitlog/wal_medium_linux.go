@@ -11,6 +11,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func walProbeFilesystem(file *os.File) (walFilesystemProbe, error) {
+	kind, err := walFilesystemType(file)
+	if err != nil {
+		return walFilesystemProbe{}, err
+	}
+	return walFilesystemProbe{
+		kind:   kind,
+		memory: walMemoryFilesystem(kind),
+	}, nil
+}
+
 func walFilesystemType(file *os.File) (uint64, error) {
 	var stat unix.Statfs_t
 	if err := unix.Fstatfs(int(file.Fd()), &stat); err != nil {

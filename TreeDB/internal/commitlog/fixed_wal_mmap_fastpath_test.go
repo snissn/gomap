@@ -336,8 +336,8 @@ func TestFixedWALAtomicMmapRelaxed_BulkStreamReturnsToFixedOnPointBurst(t *testi
 	}
 	defer j.Close()
 
-	if probe, probeErr := walFilesystemType(j.writer.f); probeErr == nil && walMemoryFilesystem(probe) {
-		t.Skip("TempDir is on a memory filesystem")
+	if walPrefersProductionStream(j.writer.f) {
+		t.Skip("TempDir filesystem selects stream WAL in production")
 	}
 
 	bulkFrame := fixedWALLifecycleFrame(t, 1<<20)

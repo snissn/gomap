@@ -415,7 +415,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 			return nil, err
 		}
 	}
-	selection := existingWALContainer(f, state, opts.productionMediumPolicy && opts.preferExt4Stream)
+	selection := existingWALContainer(f, state, opts.productionMediumPolicy, opts.preferExt4Stream)
 	if state == nil {
 		info, e := f.Stat()
 		if e != nil {

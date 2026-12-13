@@ -17,22 +17,30 @@ func openFixedTestCommandJournal(dir string, opts CommandJournalOptions) (*Comma
 
 func TestWALMediumPolicyClassification(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		kind             uint64
-		err              error
-		supported, fixed bool
-		reason           string
+		name       string
+		kind       uint64
+		err        error
+		supported  bool
+		ext4Stream bool
+		apfsStream bool
+		memoryFS   bool
+		fixed      bool
+		reason     string
 	}{
-		{"tmpfs", 0x01021994, nil, true, false, "memory_filesystem"},
-		{"ramfs", 0x858458f6, nil, true, false, "memory_filesystem"},
-		{"ext4", 0xef53, nil, true, true, "persistent_or_unknown_filesystem"},
-		{"overlay", 0x794c7630, nil, true, true, "persistent_or_unknown_filesystem"},
-		{"unknown", 0, nil, true, true, "persistent_or_unknown_filesystem"},
-		{"probe_error", 0, os.ErrPermission, true, true, "filesystem_probe_error"},
-		{"unsupported", 0x01021994, nil, false, false, "platform_stream"},
+		{"tmpfs", 0x01021994, nil, true, false, false, true, false, "memory_filesystem"},
+		{"ramfs", 0x858458f6, nil, true, false, false, true, false, "memory_filesystem"},
+		{"darwin_tmpfs", 24, nil, true, false, false, true, false, "memory_filesystem"},
+		{"apfs", 25, nil, true, false, true, false, false, "apfs_stream"},
+		{"ext4_stream", 0xef53, nil, true, true, false, false, false, "ext4_stream"},
+		{"ext4", 0xef53, nil, true, false, false, false, true, "persistent_or_unknown_filesystem"},
+		{"darwin_hfs", 23, nil, true, false, false, false, true, "persistent_or_unknown_filesystem"},
+		{"overlay", 0x794c7630, nil, true, false, false, false, true, "persistent_or_unknown_filesystem"},
+		{"unknown", 0, nil, true, false, false, false, true, "persistent_or_unknown_filesystem"},
+		{"probe_error", 0, os.ErrPermission, true, false, false, false, true, "filesystem_probe_error"},
+		{"unsupported", 0x01021994, nil, false, false, false, true, false, "platform_stream"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := productionWALContainer(1024, tc.supported, tc.kind, tc.err, false)
+			got := productionWALContainer(1024, tc.supported, tc.kind, tc.err, tc.ext4Stream, tc.apfsStream, tc.memoryFS)
 			if got.fixed != tc.fixed || got.reason != tc.reason {
 				t.Fatalf("selection=%+v", got)
 			}
@@ -59,10 +67,10 @@ func TestWALMediumProductionSelectionAndBothRotations(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer j.Close()
-					probe, err := walFilesystemType(j.writer.f)
-					want := FixedWALCreationSupported() && (err != nil || !walMemoryFilesystem(probe))
-					if (j.writer.fixed != nil) != want || j.writer.containerSelection.filesystemType != probe {
-						t.Fatalf("initial=%+v fixed=%t filesystem=%x", j.writer.containerSelection, j.writer.fixed != nil, probe)
+					probe, err := walProbeFilesystem(j.writer.f)
+					want := FixedWALCreationSupported() && (err != nil || (!probe.memory && !probe.apfs))
+					if (j.writer.fixed != nil) != want || j.writer.containerSelection.filesystemType != probe.kind {
+						t.Fatalf("initial=%+v fixed=%t filesystem=%x", j.writer.containerSelection, j.writer.fixed != nil, probe.kind)
 					}
 					if _, err = j.AppendCommand(fixedWALTestBarrier()); err != nil {
 						t.Fatal(err)
