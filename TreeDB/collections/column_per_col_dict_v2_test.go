@@ -448,7 +448,8 @@ func TestI4bDictV2PublishedCollectionMultiColumnDefaultAndSelectiveDecompression
 		closeView()
 		t.Fatalf("newColumnPhysicalAssetReadCacheWithIntegrity: %v", err)
 	}
-	rawPart, err := readCache.read(view.TypedColumnPartRefs[0].Ref, nil)
+	rawPartView, err := readCache.read(view.TypedColumnPartRefs[0].Ref, nil)
+	rawPart := append([]byte(nil), rawPartView...)
 	_ = readCache.close()
 	closeView()
 	if err != nil {
@@ -566,7 +567,8 @@ func TestI4bDictV2PublishedCollectionMultiColumnDefaultAndSelectiveDecompression
 		sClose()
 		t.Fatalf("single readCache: %v", err)
 	}
-	sRaw, err := sRC.read(sView.TypedColumnPartRefs[0].Ref, nil)
+	sRawView, err := sRC.read(sView.TypedColumnPartRefs[0].Ref, nil)
+	sRaw := append([]byte(nil), sRawView...)
 	_ = sRC.close()
 	sClose()
 	if err != nil {
