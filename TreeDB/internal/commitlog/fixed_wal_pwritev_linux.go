@@ -63,11 +63,13 @@ func writeFixedAtParts(file *os.File, offset int64, header, frame, tail []byte) 
 	return syscalls, opErr
 }
 
-// hintFixedWALWriteback flushes and drains a bounded fixed-WAL initialization
-// chunk to storage without triggering a journal-wide fsync barrier. Pacing
-// writeback in 1 MiB chunks prevents a multi-MiB ahead-reserve initialization
-// from saturating the NVMe queue or building a huge dirty backlog that stalls
-// concurrent foreground fdatasyncs when the final mandatory fsync barrier runs.
+// hintFixedWALWriteback asynchronously initiates writeback for a bounded
+// fixed-WAL initialization chunk without blocking on per-chunk completion or
+// issuing a journal-wide fsync barrier. Non-blocking SYNC_FILE_RANGE_WRITE
+// drips dirty pages to storage steadily while avoiding synchronous writeback
+// drains that contend with concurrent foreground fdatasyncs; the mandatory
+// final fixedWALInitializeSync still guarantees full durability before
+// publication.
 func hintFixedWALWriteback(file *os.File, offset, length int64) {
 	if file == nil || length <= 0 {
 		return
@@ -76,7 +78,7 @@ func hintFixedWALWriteback(file *os.File, offset, length int64) {
 	if err != nil {
 		return
 	}
-	const flags = unix.SYNC_FILE_RANGE_WAIT_BEFORE | unix.SYNC_FILE_RANGE_WRITE | unix.SYNC_FILE_RANGE_WAIT_AFTER
+	const flags = unix.SYNC_FILE_RANGE_WRITE
 	_ = rawConn.Control(func(fd uintptr) {
 		_ = unix.SyncFileRange(int(fd), offset, length, flags)
 	})

@@ -158,33 +158,35 @@ func TestFixedWALBulkPressureSteppingAndAheadAdoption(t *testing.T) {
 			t.Fatalf("sub-threshold incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, 2*fixedWALDefaultCapacity, err)
 		}
 	}
-	// Compressed bulk frames (>=72 KiB) skip 8 MiB on the initial 4 MiB container
-	// (4 -> 16 -> 32 -> 64 MiB), >=96 KiB frames step 4x (4 -> 16 -> 64 MiB),
-	// and tiny interleaved barrier frames inherit the same plan via maxIncoming.
-	wantStep1 := int64(4 * fixedWALDefaultCapacity)
-	for _, incoming := range []int64{80 << 10, 133 << 10, 256 << 10, 646 << 10} {
+	// Compressed bulk frames (>=72 KiB, <96 KiB) skip 8 MiB on the initial 4 MiB
+	// container (4 -> 16 -> 32 -> 64 MiB); >=96 KiB frames step directly to the
+	// normal physical budget (4 -> 64 MiB), and tiny interleaved barrier frames
+	// inherit the same plan via maxIncoming.
+	wantMedStep1 := int64(4 * fixedWALDefaultCapacity)
+	if plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 80<<10); err != nil || plan.capacity != wantMedStep1 {
+		t.Fatalf("medium bulk incoming=%d plan=%+v want capacity=%d err=%v", 80<<10, plan, wantMedStep1, err)
+	}
+	for _, incoming := range []int64{133 << 10, 256 << 10, 646 << 10} {
 		plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming)
-		if err != nil || plan.capacity != wantStep1 {
-			t.Fatalf("compressed bulk incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, wantStep1, err)
+		if err != nil || plan.capacity != fixedWALDefaultPhysicalBudget {
+			t.Fatalf("fast bulk incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, fixedWALDefaultPhysicalBudget, err)
 		}
 	}
-	barrierCurrent := &fixedWAL{capacity: fixedWALDefaultCapacity, maxIncoming: 646 << 10}
-	if plan, err := fixedSuccessorSizePlan(barrierCurrent, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 128); err != nil || plan.capacity != wantStep1 {
-		t.Fatalf("barrier after bulk plan=%+v want capacity=%d err=%v", plan, wantStep1, err)
+	barrierMed := &fixedWAL{capacity: fixedWALDefaultCapacity, maxIncoming: 80 << 10}
+	if plan, err := fixedSuccessorSizePlan(barrierMed, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 128); err != nil || plan.capacity != wantMedStep1 {
+		t.Fatalf("barrier after medium bulk plan=%+v want capacity=%d err=%v", plan, wantMedStep1, err)
 	}
-	step2Med := &fixedWAL{capacity: wantStep1, maxIncoming: 80 << 10}
+	barrierFast := &fixedWAL{capacity: fixedWALDefaultCapacity, maxIncoming: 646 << 10}
+	if plan, err := fixedSuccessorSizePlan(barrierFast, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 128); err != nil || plan.capacity != fixedWALDefaultPhysicalBudget {
+		t.Fatalf("barrier after fast bulk plan=%+v want capacity=%d err=%v", plan, fixedWALDefaultPhysicalBudget, err)
+	}
+	step2Med := &fixedWAL{capacity: wantMedStep1, maxIncoming: 80 << 10}
 	if plan, err := fixedSuccessorSizePlan(step2Med, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 80<<10); err != nil || plan.capacity != 8*fixedWALDefaultCapacity {
 		t.Fatalf("second medium bulk step plan=%+v want capacity=%d err=%v", plan, 8*fixedWALDefaultCapacity, err)
 	}
-	for _, incoming := range []int64{133 << 10, 646 << 10} {
-		step2Fast := &fixedWAL{capacity: wantStep1, maxIncoming: incoming}
-		if plan, err := fixedSuccessorSizePlan(step2Fast, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming); err != nil || plan.capacity != fixedWALDefaultPhysicalBudget {
-			t.Fatalf("second fast bulk step incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, fixedWALDefaultPhysicalBudget, err)
-		}
-	}
-	// Multi-MiB bulk frames quantize to the same power-of-two multiple (~32 MiB)
-	// across slightly varying sizes so ahead-reserve adoption matches exactly.
-	wantBulk := int64(8 * fixedWALDefaultCapacity)
+	// Multi-MiB bulk frames (>=96 KiB) step directly to the 64 MiB physical
+	// budget across slightly varying sizes so ahead-reserve adoption matches exactly.
+	wantBulk := int64(fixedWALDefaultPhysicalBudget)
 	for _, incoming := range []int64{3_200_000, 3_250_000} {
 		plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming)
 		if err != nil || plan.capacity != wantBulk {

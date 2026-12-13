@@ -114,6 +114,11 @@ func TestFixedWALAheadStartsWithinThreeFrameLookahead(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer j.Close()
+	// Cap physical budget to 16 MiB so the fast-step successor is a 16 MiB
+	// segment and 6 frames of 1.8 MiB exercise the 4-frame lookahead below 75%.
+	j.mu.Lock()
+	j.writer.fixedBudget = 16 << 20
+	j.mu.Unlock()
 
 	// Fill segment 1 (4 MiB) with two ~1.8 MiB frames, wait for 8 MiB ahead
 	// reserve, then rotate into segment 2 (8 MiB).
@@ -161,7 +166,7 @@ func TestFixedWALAheadStartsWithinThreeFrameLookahead(t *testing.T) {
 	physBytes := j.writer.fixed.physical
 	j.mu.Unlock()
 	if slot == nil || slot.done {
-		t.Fatalf("expected 32 MiB ahead-reserve to start within lookahead of 16 MiB segment (cap=%d phys=%d slot=%v)", capBytes, physBytes, slot)
+		t.Fatalf("expected ahead-reserve to start within lookahead of 16 MiB segment (cap=%d phys=%d slot=%v)", capBytes, physBytes, slot)
 	}
 }
 

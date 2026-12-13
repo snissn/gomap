@@ -311,10 +311,13 @@ func TestFixedWALBulkSpawns64MiBAhead(t *testing.T) {
 	}
 	defer j.Close()
 
-	// Step into a 32 MiB fixed container with 3 MiB bulk frames (>= fixedWALBulkSteppingMinIncoming).
+	// Step into a 64 MiB fixed container with 3 MiB bulk frames (>= fixedWALBulkSteppingFastMin)
+	// and fill past the 75% occupancy threshold (~48 MiB) so a 64 MiB .wal-ahead
+	// successor is spawned in the background.
 	bigFrame := fixedWALLifecycleFrame(t, 3<<20)
-	// First append into 4 MiB, second rotates to 32 MiB via bulk stepping.
-	for i := 0; i < 8; i++ {
+	// First append into 4 MiB, second rotates directly to 64 MiB via fast bulk
+	// stepping; 16 more 3 MiB frames cross the 75% (48 MiB) threshold.
+	for i := 0; i < 18; i++ {
 		if _, err := j.AppendCommand(bigFrame); err != nil {
 			t.Fatal(err)
 		}
