@@ -122,25 +122,71 @@ func TestTryScanFixedWALFileLSNs_ParityAndFallback(t *testing.T) {
 		}
 	}
 
-	// Corrupt a byte in an extent payload and verify TryScanFixedWALFileLSNs
-	// declines (handled=false) so caller falls back to NewReader for exact error reporting.
-	corruptPath := filepath.Join(t.TempDir(), CommandSegmentName(0, 2))
+	// Corrupt a byte in an extent payload, header witness CRC, header reserved
+	// bytes, and extent zero-padding, and verify TryScanFixedWALFileLSNs declines
+	// (handled=false, err=nil) and NewReader rejects each with ErrCorrupt.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	raw[fixedWALHeaderSize+fixedWALWitnessSize+16] ^= 0xff
-	if err := os.WriteFile(corruptPath, raw, 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+	firstLen := int(raw[fixedWALHeaderSize+40]) | int(raw[fixedWALHeaderSize+41])<<8 | int(raw[fixedWALHeaderSize+42])<<16 | int(raw[fixedWALHeaderSize+43])<<24
+	firstFooterOff := int(fixedWALAlign(int64(fixedWALHeaderSize + fixedWALWitnessSize + firstLen)))
+	corruptCases := []struct {
+		name   string
+		offset int
+	}{
+		{name: "payload", offset: fixedWALHeaderSize + fixedWALWitnessSize + 16},
+		{name: "header_crc", offset: fixedWALHeaderSize + 92},
+		{name: "header_reserved", offset: fixedWALHeaderSize + 80},
 	}
-	cf, err := os.Open(corruptPath)
-	if err != nil {
-		t.Fatalf("os.Open corrupt: %v", err)
+	if padStart := fixedWALHeaderSize + fixedWALWitnessSize + firstLen; padStart < firstFooterOff {
+		corruptCases = append(corruptCases, struct {
+			name   string
+			offset int
+		}{name: "padding", offset: padStart})
 	}
-	defer cf.Close()
-	_, _, handledCorrupt, corruptErr := TryScanFixedWALFileLSNs(cf, Options{MaxSegmentSize: 16 << 20}, 4, func(uint64, int64) error { return nil })
-	if corruptErr != nil || handledCorrupt {
-		t.Fatalf("expected corrupt fixed WAL to fall back (handled=false, err=nil), got handled=%v err=%v", handledCorrupt, corruptErr)
+	for idx, tc := range corruptCases {
+		t.Run("corrupt_"+tc.name, func(t *testing.T) {
+			mutated := append([]byte(nil), raw...)
+			mutated[tc.offset] ^= 0xff
+			corruptPath := filepath.Join(t.TempDir(), CommandSegmentName(0, uint64(idx+2)))
+			if err := os.WriteFile(corruptPath, mutated, 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			cf, err := os.Open(corruptPath)
+			if err != nil {
+				t.Fatalf("os.Open corrupt: %v", err)
+			}
+			defer cf.Close()
+			_, _, handledCorrupt, corruptErr := TryScanFixedWALFileLSNs(cf, Options{MaxSegmentSize: 16 << 20}, 4, func(uint64, int64) error { return nil })
+			if corruptErr != nil || handledCorrupt {
+				t.Fatalf("expected corrupt %s fixed WAL to fall back (handled=false, err=nil), got handled=%v err=%v", tc.name, handledCorrupt, corruptErr)
+			}
+			rCorrupt, openErr := NewReader(corruptPath)
+			if openErr == nil {
+				_ = rCorrupt.Close()
+				t.Fatalf("expected NewReader to reject corrupt %s fixed WAL", tc.name)
+			}
+			if !errors.Is(openErr, ErrCorrupt) {
+				t.Fatalf("expected ErrCorrupt for %s, got %v", tc.name, openErr)
+			}
+		})
+	}
+}
+
+func TestAllZeroBytes(t *testing.T) {
+	for n := 0; n <= 136; n++ {
+		buf := make([]byte, n)
+		if !allZeroBytes(buf) {
+			t.Fatalf("allZeroBytes(len=%d) = false for all zeros", n)
+		}
+		for pos := 0; pos < n; pos++ {
+			buf[pos] = 0x01
+			if allZeroBytes(buf) {
+				t.Fatalf("allZeroBytes(len=%d) = true with non-zero at %d", n, pos)
+			}
+			buf[pos] = 0
+		}
 	}
 }
 
