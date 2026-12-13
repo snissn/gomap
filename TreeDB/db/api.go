@@ -409,20 +409,17 @@ func (db *DB) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	}
 	retryEpoch := db.readRetryRefreshEpoch.Load()
 	var called atomic.Bool
-	err := db.getManyViewOnce(keys, func(index int, key []byte, value []byte, found bool) error {
-		called.Store(true)
-		return fn(index, key, value, found)
-	})
+	err := db.getManyViewOnce(keys, fn, &called)
 	if db.refreshOnValueLogFileNotFound(err) && !called.Load() {
 		if refreshErr := db.refreshValueLogSetForReadRetry(retryEpoch); refreshErr != nil {
 			return refreshErr
 		}
-		return db.getManyViewOnce(keys, fn)
+		return db.getManyViewOnce(keys, fn, nil)
 	}
 	return err
 }
 
-func (db *DB) getManyViewOnce(keys [][]byte, fn GetManyViewFunc) error {
+func (db *DB) getManyViewOnce(keys [][]byte, fn GetManyViewFunc, called *atomic.Bool) error {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -434,18 +431,34 @@ func (db *DB) getManyViewOnce(keys [][]byte, fn GetManyViewFunc) error {
 
 	workers := getManyWorkerCount(len(keys))
 	if getManyCanParallelize(len(keys), workers) {
-		return db.getManyViewParallel(snap, keys, fn, workers)
+		return db.getManyViewParallel(snap, keys, fn, workers, called)
 	}
-	return snap.GetManyView(keys, fn)
+	if called == nil {
+		return snap.GetManyView(keys, fn)
+	}
+	localCalled := false
+	return snap.GetManyView(keys, func(index int, key []byte, value []byte, found bool) error {
+		if !localCalled {
+			localCalled = true
+			called.Store(true)
+		}
+		return fn(index, key, value, found)
+	})
 }
 
-func (db *DB) getManyViewParallel(snap *Snapshot, keys [][]byte, fn GetManyViewFunc, workers int) error {
+func (db *DB) getManyViewParallel(snap *Snapshot, keys [][]byte, fn GetManyViewFunc, workers int, called *atomic.Bool) error {
 	var (
 		wg       sync.WaitGroup
 		stop     atomic.Bool
 		errMu    sync.Mutex
 		firstErr error
+		waited   bool
 	)
+	defer func() {
+		if !waited {
+			wg.Wait()
+		}
+	}()
 	setErr := func(err error) {
 		if err == nil {
 			return
@@ -463,7 +476,25 @@ func (db *DB) getManyViewParallel(snap *Snapshot, keys [][]byte, fn GetManyViewF
 		errMu.Unlock()
 		return err
 	}
-	for worker := 0; worker < workers; worker++ {
+	runWorker := func(start, end int) {
+		localCalled := false
+		err := snap.tree.GetManyView(keys[start:end], func(index int, key []byte, value []byte, found bool) error {
+			if stop.Load() {
+				return getErr()
+			}
+			if called != nil && !localCalled {
+				localCalled = true
+				called.Store(true)
+			}
+			err := fn(start+index, key, value, found)
+			if err != nil {
+				setErr(err)
+			}
+			return err
+		})
+		setErr(err)
+	}
+	for worker := 1; worker < workers; worker++ {
 		start, end := getManyChunkBounds(worker, workers, len(keys))
 		if start >= end {
 			continue
@@ -471,20 +502,14 @@ func (db *DB) getManyViewParallel(snap *Snapshot, keys [][]byte, fn GetManyViewF
 		wg.Add(1)
 		go func(start, end int) {
 			defer wg.Done()
-			err := snap.tree.GetManyView(keys[start:end], func(index int, key []byte, value []byte, found bool) error {
-				if stop.Load() {
-					return getErr()
-				}
-				err := fn(start+index, key, value, found)
-				if err != nil {
-					setErr(err)
-				}
-				return err
-			})
-			setErr(err)
+			runWorker(start, end)
 		}(start, end)
 	}
+	if start, end := getManyChunkBounds(0, workers, len(keys)); start < end {
+		runWorker(start, end)
+	}
 	wg.Wait()
+	waited = true
 	return getErr()
 }
 
@@ -499,31 +524,41 @@ func (db *DB) getManySequential(snap *Snapshot, keys [][]byte, out [][]byte) err
 func (db *DB) getManyParallel(snap *Snapshot, keys [][]byte, out [][]byte, workers int) error {
 	var (
 		wg       sync.WaitGroup
-		stop     atomic.Bool
 		firstErr error
 		errMu    sync.Mutex
+		waited   bool
 	)
-	for worker := 0; worker < workers; worker++ {
+	defer func() {
+		if !waited {
+			wg.Wait()
+		}
+	}()
+	runWorker := func(start, end int) {
+		arena := make([]byte, 0, getManyArenaCap(end-start))
+		if _, err := snap.tree.GetManyAppend(keys[start:end], out[start:end], arena); err != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			errMu.Unlock()
+		}
+	}
+	for worker := 1; worker < workers; worker++ {
 		start, end := getManyChunkBounds(worker, workers, len(keys))
 		if start >= end {
 			continue
 		}
-		workerArenaCap := getManyArenaCap(end - start)
 		wg.Add(1)
-		go func(start, end, arenaCap int) {
+		go func(start, end int) {
 			defer wg.Done()
-			arena := make([]byte, 0, arenaCap)
-			if _, err := snap.tree.GetManyAppend(keys[start:end], out[start:end], arena); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					stop.Store(true)
-				}
-				errMu.Unlock()
-			}
-		}(start, end, workerArenaCap)
+			runWorker(start, end)
+		}(start, end)
+	}
+	if start, end := getManyChunkBounds(0, workers, len(keys)); start < end {
+		runWorker(start, end)
 	}
 	wg.Wait()
+	waited = true
 	return firstErr
 }
 
@@ -696,9 +731,12 @@ func (db *DB) DeleteSync(key []byte) error {
 
 // DBIterator wraps tree.Iterator and holds a Snapshot.
 type DBIterator struct {
-	snap *Snapshot
-	iter iterator.UnsafeIterator
-	err  error
+	snap          *Snapshot
+	iter          iterator.UnsafeIterator
+	err           error
+	useInlineSnap bool
+	closed        atomic.Bool
+	inlineSnap    Snapshot
 }
 
 type IteratorMode = tree.IteratorMode
@@ -723,6 +761,9 @@ func (it *DBIterator) Next() {
 }
 
 func (it *DBIterator) Valid() bool {
+	if it == nil || it.closed.Load() || it.iter == nil {
+		return false
+	}
 	return it.iter.Valid() && it.err == nil
 }
 
@@ -760,16 +801,39 @@ func (it *DBIterator) ValueCopy(dst []byte) []byte {
 }
 
 func (it *DBIterator) Error() error {
+	if it == nil {
+		return nil
+	}
 	if it.err != nil {
 		return it.err
+	}
+	if it.closed.Load() || it.iter == nil {
+		return nil
 	}
 	return it.iter.Error()
 }
 
 func (it *DBIterator) Close() error {
-	err := it.iter.Close()
-	if e := it.snap.Close(); e != nil {
-		if err == nil {
+	if it == nil {
+		return nil
+	}
+	if !it.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	var err error
+	if it.iter != nil {
+		if it.err == nil {
+			it.err = it.iter.Error()
+		}
+		err = it.iter.Close()
+		it.iter = nil
+	}
+	if it.useInlineSnap {
+		if _, e := it.inlineSnap.CloseAndResetInline(); e != nil && err == nil {
+			err = e
+		}
+	} else if it.snap != nil {
+		if e := it.snap.Close(); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -778,6 +842,9 @@ func (it *DBIterator) Close() error {
 
 // UnsafeIterator methods
 func (it *DBIterator) Seek(key []byte) {
+	if it == nil || it.closed.Load() || it.iter == nil {
+		return
+	}
 	it.iter.Seek(key)
 }
 
@@ -822,12 +889,18 @@ func (db *DB) Iterator(start, end []byte) (iterator.UnsafeIterator, error) {
 // IteratorWithOptions returns an iterator with explicit value materialization
 // controls.
 func (db *DB) IteratorWithOptions(start, end []byte, opts IteratorOptions) (iterator.UnsafeIterator, error) {
-	snap, err := db.acquireSnapshotOrErr()
-	if err != nil {
+	if db == nil {
+		return nil, ErrClosed
+	}
+	if err := db.publicationPoisonedError(); err != nil {
 		return nil, err
 	}
-	it := snap.tree.IteratorWithOptions(start, end, opts)
-	return &DBIterator{snap: snap, iter: it}, nil
+	it := &DBIterator{useInlineSnap: true}
+	if db.AcquireSnapshotInto(&it.inlineSnap) == nil {
+		return nil, ErrClosed
+	}
+	it.iter = it.inlineSnap.tree.IteratorWithOptions(start, end, opts)
+	return it, nil
 }
 
 // Iterator returns an iterator bound to an existing snapshot.
@@ -858,12 +931,18 @@ func (db *DB) ReverseIterator(start, end []byte) (iterator.UnsafeIterator, error
 // ReverseIteratorWithOptions returns a reverse iterator with explicit value
 // materialization controls.
 func (db *DB) ReverseIteratorWithOptions(start, end []byte, opts IteratorOptions) (iterator.UnsafeIterator, error) {
-	snap, err := db.acquireSnapshotOrErr()
-	if err != nil {
+	if db == nil {
+		return nil, ErrClosed
+	}
+	if err := db.publicationPoisonedError(); err != nil {
 		return nil, err
 	}
-	it := snap.tree.ReverseIteratorWithOptions(start, end, opts)
-	return &DBIterator{snap: snap, iter: it}, nil
+	it := &DBIterator{useInlineSnap: true}
+	if db.AcquireSnapshotInto(&it.inlineSnap) == nil {
+		return nil, ErrClosed
+	}
+	it.iter = it.inlineSnap.tree.ReverseIteratorWithOptions(start, end, opts)
+	return it, nil
 }
 
 // ReverseIterator returns a reverse iterator bound to an existing snapshot.
