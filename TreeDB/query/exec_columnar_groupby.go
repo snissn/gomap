@@ -885,6 +885,40 @@ func accumulateInt64KeyPart(
 
 const pairHashPartitions = 16
 
+const (
+	pairSeenCacheSize = 2048
+	pairSeenCacheMask = pairSeenCacheSize - 1
+)
+
+// pairSeenCache is a small fixed-size direct-mapped cache of (k, v) pairs
+// already known to be present in a worker's pairHashSet partitions. Entries
+// are populated only after insertion into the exact set, so a cache hit is
+// guaranteed to be a duplicate (zero false positives) and avoids random DRAM
+// probes into large per-partition hash tables on repeated pairs.
+type pairSeenCache struct {
+	valid [pairSeenCacheSize]uint8
+	pairs [pairSeenCacheSize]pairHashKV
+}
+
+// dictCodeCacheEntry caches the worker-local group ID and canonical string
+// hash for a per-part dictionary code under a generation stamp, avoiding both
+// repeated xxh3 hashing and random keyHashes[gid] loads in hot row loops.
+type dictCodeCacheEntry struct {
+	gen  uint32
+	gid  int32
+	hash uint64
+}
+
+type dictKeyFilterMode uint8
+
+const (
+	dictFilterNone dictKeyFilterMode = iota
+	dictFilterAll
+	dictFilterSingleExcl
+	dictFilterSingleIncl
+	dictFilterLUTMode
+)
+
 type pairHashKV struct {
 	k int64
 	v int64
@@ -2502,9 +2536,31 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		return nil, false, nil
 	}
 
+	// Check whether the entire filter consists solely of dictionary string
+	// predicates on the single group-key column. When true (e.g., col <> '',
+	// col != const, col = const, col IN (...), col LIKE ...), we evaluate the
+	// predicate(s) once per dictionary code into a reusable LUT and filter
+	// directly in the row loop without materializing matched []int.
+	sameColDictFilter := false
+	if hasFastFilter && len(p.keySlots) == 1 {
+		keySlot0 := p.keySlots[0]
+		sameColDictFilter = true
+		for i := range fastFilter {
+			fp := &fastFilter[i]
+			if fp.slotIdx != keySlot0 ||
+				(fp.kind != colPredDictEq && fp.kind != colPredDictNeq &&
+					fp.kind != colPredDictIn && fp.kind != colPredDictLike &&
+					fp.kind != colPredDictMultiLike) {
+				sameColDictFilter = false
+				break
+			}
+		}
+	}
+
 	type workerDistinctState struct {
-		parts   [pairHashPartitions]*pairHashSet
-		partMem [pairHashPartitions]int64
+		parts     [pairHashPartitions]*pairHashSet
+		partMem   [pairHashPartitions]int64
+		seenCache *pairSeenCache
 
 		// Mode A (single int64 key):
 		intTable        *int64TypedGroupTable
@@ -2520,12 +2576,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		// Mode B (string/dict or multi-column key):
 		keys        *bytesKeyTypedGroupTable
 		keysBytes   int64
-		codeGen     []uint32
-		codeGID     []int32
+		codeCache   []dictCodeCacheEntry
 		curCodeGen  uint32
 		multiKeyBuf []byte
 		selRows     []int
 		lutScratch  []uint8
+		lutScratch2 []uint8
 	}
 
 	workerStates := make([]*workerDistinctState, workers)
@@ -2601,10 +2657,26 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 
 		ws := workerStates[workerID]
-		var matched []int
-		if hasFastFilter {
+		useSameColDictPushdown := sameColDictFilter && !int64SingleMode && lockedKeyKinds[0] == collections.ProjectedColumnString
+
+		var (
+			matched     []int
+			lutScratch  []uint8
+			lutScratch2 []uint8
+			filterMode  dictKeyFilterMode
+			filterLUT   []uint8
+			filterCode  int64 // exclCode for dictFilterSingleExcl, inclCode for dictFilterSingleIncl
+			filterHits  int
+		)
+
+		if useSameColDictPushdown {
+			keyCol0 := &batch.Columns[p.keySlots[0]]
+			if ((keyCol0.Valid != nil || keyCol0.Missing != nil) && sem != NullSemanticsSQL) || !isDictStringColumn(keyCol0, batch.Rows) {
+				fallbackHit.Store(true)
+				return errUnnestEarlyStop
+			}
+		} else if hasFastFilter {
 			var selRows []int
-			var lutScratch []uint8
 			if ws != nil {
 				selRows = ws.selRows[:0]
 				lutScratch = ws.lutScratch
@@ -2633,18 +2705,124 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		if n := scanCount.Add(visCount); maxScan > 0 && n > maxScan {
 			return ErrScanLimitExceeded
 		}
-		if hasFastFilter && len(matched) == 0 {
+		if !useSameColDictPushdown && hasFastFilter && len(matched) == 0 {
 			return nil
 		}
 
+		if useSameColDictPushdown {
+			keyCol0 := &batch.Columns[p.keySlots[0]]
+			dictLen := dictColumnLen(keyCol0)
+			if dictLen == 0 {
+				return nil
+			}
+			if ws != nil {
+				lutScratch = ws.lutScratch
+				lutScratch2 = ws.lutScratch2
+			}
+			if cap(lutScratch) < dictLen {
+				lutScratch = make([]uint8, dictLen)
+			} else {
+				lutScratch = lutScratch[:dictLen]
+			}
+			filterHits = buildDictPredLUT(keyCol0, &fastFilter[0], lutScratch)
+			if ws != nil {
+				ws.lutScratch = lutScratch
+			}
+			if filterHits == 0 {
+				return nil
+			}
+			for fi := 1; fi < len(fastFilter); fi++ {
+				if cap(lutScratch2) < dictLen {
+					lutScratch2 = make([]uint8, dictLen)
+				} else {
+					lutScratch2 = lutScratch2[:dictLen]
+				}
+				h2 := buildDictPredLUT(keyCol0, &fastFilter[fi], lutScratch2)
+				if ws != nil {
+					ws.lutScratch2 = lutScratch2
+				}
+				if h2 == 0 {
+					return nil
+				}
+				filterHits = 0
+				for ci := 0; ci < dictLen; ci++ {
+					if lutScratch[ci] != 0 && lutScratch2[ci] != 0 {
+						filterHits++
+					} else {
+						lutScratch[ci] = 0
+					}
+				}
+				if filterHits == 0 {
+					return nil
+				}
+			}
+			filterLUT = lutScratch
+			switch {
+			case filterHits == dictLen:
+				filterMode = dictFilterAll
+			case filterHits == 1:
+				filterMode = dictFilterSingleIncl
+				for ci := 0; ci < dictLen; ci++ {
+					if filterLUT[ci] != 0 {
+						filterCode = int64(ci)
+						break
+					}
+				}
+			case filterHits == dictLen-1:
+				filterMode = dictFilterSingleExcl
+				for ci := 0; ci < dictLen; ci++ {
+					if filterLUT[ci] == 0 {
+						filterCode = int64(ci)
+						break
+					}
+				}
+			default:
+				filterMode = dictFilterLUTMode
+			}
+		}
+
 		if ws == nil {
-			ws = &workerDistinctState{}
+			ws = &workerDistinctState{
+				lutScratch:  lutScratch,
+				lutScratch2: lutScratch2,
+			}
+			if matched != nil {
+				ws.selRows = matched[:0]
+			}
+			// Pre-size per-partition hash sets from the first non-empty batch
+			// to avoid small doubling/memmove cycles on large scans while
+			// avoiding over-allocation on selective filters or tight memory budgets.
+			initPartCap := 64
+			estBatchRows := batch.Rows
+			if !useSameColDictPushdown && hasFastFilter {
+				estBatchRows = len(matched)
+			} else if useSameColDictPushdown {
+				if filterMode == dictFilterSingleIncl {
+					estBatchRows = 0
+				} else if filterMode != dictFilterAll {
+					estBatchRows = batch.Rows / 8
+				}
+			}
+			if estBatchRows >= 1024 {
+				estPerPart := estBatchRows / pairHashPartitions
+				if estPerPart > 2048 {
+					estPerPart = 2048
+				}
+				cand := pairHashCapForItems(estPerPart)
+				estBytes := int64(pairHashPartitions) * (int64(cand)*5 + int64((cand*7)/10)*16)
+				if maxMem <= 0 || estBytes <= maxMem/int64(workers*4) {
+					initPartCap = cand
+				}
+			}
 			var initBytes int64
 			for pi := 0; pi < pairHashPartitions; pi++ {
-				ws.parts[pi] = newPairHashSet(64)
+				ws.parts[pi] = newPairHashSet(initPartCap)
 				b := ws.parts[pi].approxBytes()
 				ws.partMem[pi] = b
 				initBytes += b
+			}
+			if maxMem <= 0 || maxMem >= 4<<20 {
+				ws.seenCache = &pairSeenCache{}
 			}
 			if err := addMem(initBytes); err != nil {
 				return err
@@ -2670,6 +2848,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		vCol := &batch.Columns[p.valSlot]
 		vs := vCol.Int64s
 		valNullable := vCol.Valid != nil || vCol.Missing != nil
+		sc := ws.seenCache
 
 		if int64SingleMode {
 			kCol := &batch.Columns[p.keySlots[0]]
@@ -2678,19 +2857,61 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 			// Ultra-fast dense path: 0 sibling aggs, non-null key & val.
 			if numSib == 0 && !keyNullable && !valNullable {
+				n := batch.Rows
+				if len(ks) >= n && len(vs) >= n {
+					ks = ks[:n]
+					vs = vs[:n]
+				}
+				var lastK, lastV int64
+				hasLast := false
 				if hasFastFilter {
 					for i, r := range matched {
 						k := ks[r]
 						v := vs[r]
-						h := pairHash(k, v)
-						pi := pairHashPartIdx(h)
-						part := ws.parts[pi]
-						if part.insertWithHash(k, v, h) {
-							if nb := part.approxBytes(); nb > ws.partMem[pi] {
-								if err := addMem(nb - ws.partMem[pi]); err != nil {
+						if hasLast && k == lastK && v == lastV {
+							if i&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
 									return err
 								}
-								ws.partMem[pi] = nb
+							}
+							continue
+						}
+						lastK, lastV, hasLast = k, v, true
+						h := pairHash(k, v)
+						if sc != nil {
+							ci := h & pairSeenCacheMask
+							if sc.valid[ci] != 0 && sc.pairs[ci].k == k && sc.pairs[ci].v == v {
+								if i&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+								continue
+							}
+							pi := pairHashPartIdx(h)
+							part := ws.parts[pi]
+							oldLimit := part.limit
+							if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+								if nb := part.approxBytes(); nb > ws.partMem[pi] {
+									if err := addMem(nb - ws.partMem[pi]); err != nil {
+										return err
+									}
+									ws.partMem[pi] = nb
+								}
+							}
+							sc.valid[ci] = 1
+							sc.pairs[ci] = pairHashKV{k: k, v: v}
+						} else {
+							pi := pairHashPartIdx(h)
+							part := ws.parts[pi]
+							oldLimit := part.limit
+							if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+								if nb := part.approxBytes(); nb > ws.partMem[pi] {
+									if err := addMem(nb - ws.partMem[pi]); err != nil {
+										return err
+									}
+									ws.partMem[pi] = nb
+								}
 							}
 						}
 						if i&1023 == 1023 {
@@ -2701,21 +2922,56 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					}
 				} else {
 					vis := batch.Visible
-					for r := 0; r < batch.Rows; r++ {
+					for r := 0; r < n; r++ {
 						if vis != nil && !vis[r] {
 							continue
 						}
 						k := ks[r]
 						v := vs[r]
-						h := pairHash(k, v)
-						pi := pairHashPartIdx(h)
-						part := ws.parts[pi]
-						if part.insertWithHash(k, v, h) {
-							if nb := part.approxBytes(); nb > ws.partMem[pi] {
-								if err := addMem(nb - ws.partMem[pi]); err != nil {
+						if hasLast && k == lastK && v == lastV {
+							if r&1023 == 1023 {
+								if err := ctx.Err(); err != nil {
 									return err
 								}
-								ws.partMem[pi] = nb
+							}
+							continue
+						}
+						lastK, lastV, hasLast = k, v, true
+						h := pairHash(k, v)
+						if sc != nil {
+							ci := h & pairSeenCacheMask
+							if sc.valid[ci] != 0 && sc.pairs[ci].k == k && sc.pairs[ci].v == v {
+								if r&1023 == 1023 {
+									if err := ctx.Err(); err != nil {
+										return err
+									}
+								}
+								continue
+							}
+							pi := pairHashPartIdx(h)
+							part := ws.parts[pi]
+							oldLimit := part.limit
+							if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+								if nb := part.approxBytes(); nb > ws.partMem[pi] {
+									if err := addMem(nb - ws.partMem[pi]); err != nil {
+										return err
+									}
+									ws.partMem[pi] = nb
+								}
+							}
+							sc.valid[ci] = 1
+							sc.pairs[ci] = pairHashKV{k: k, v: v}
+						} else {
+							pi := pairHashPartIdx(h)
+							part := ws.parts[pi]
+							oldLimit := part.limit
+							if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+								if nb := part.approxBytes(); nb > ws.partMem[pi] {
+									if err := addMem(nb - ws.partMem[pi]); err != nil {
+										return err
+									}
+									ws.partMem[pi] = nb
+								}
 							}
 						}
 						if r&1023 == 1023 {
@@ -2724,6 +2980,127 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 							}
 						}
 					}
+				}
+				return nil
+			}
+
+			// Dense Mode A with sibling aggs, non-null key & val (e.g. Q9):
+			// inline loop without closure overhead, caching last key->gi and
+			// deduplicating repeated (k, v) pairs via consecutive + L1/L2 seenCache.
+			if numSib > 0 && !keyNullable && !valNullable {
+				n := batch.Rows
+				if len(ks) >= n && len(vs) >= n {
+					ks = ks[:n]
+					vs = vs[:n]
+				}
+				var (
+					lastK    int64
+					lastGI   int
+					lastV    int64
+					hasLastK bool
+					hasLastP bool
+				)
+				intTable := ws.intTable
+				runRow := func(r int) error {
+					k := ks[r]
+					var gi int
+					if hasLastK && k == lastK {
+						gi = lastGI
+					} else {
+						var inserted bool
+						gi, inserted = intTable.findOrInsert(k)
+						if inserted && (len(intTable.keys)&63 == 0 || len(intTable.keys) == 1) {
+							nb := intTable.approxBytes()
+							if nb > ws.intTableBytes {
+								if err := addMem(nb - ws.intTableBytes); err != nil {
+									return err
+								}
+								ws.intTableBytes = nb
+							}
+						}
+						lastK, lastGI, hasLastK = k, gi, true
+						hasLastP = false
+					}
+					base := gi * numSib
+					safe, err := updateTypedAggsRow(batch, p.siblingAggs, lockedSibKinds, intTable.aggs[base:base+numSib], &intTable.strArena, r, sem, maxMem, &usedMem, &peakMem)
+					if err != nil {
+						return err
+					}
+					if !safe {
+						fallbackHit.Store(true)
+						return errUnnestEarlyStop
+					}
+					v := vs[r]
+					if hasLastP && v == lastV {
+						return nil
+					}
+					lastV, hasLastP = v, true
+					h := pairHash(k, v)
+					if sc != nil {
+						ci := h & pairSeenCacheMask
+						if sc.valid[ci] != 0 && sc.pairs[ci].k == k && sc.pairs[ci].v == v {
+							return nil
+						}
+						pi := pairHashPartIdx(h)
+						part := ws.parts[pi]
+						oldLimit := part.limit
+						if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+							if nb := part.approxBytes(); nb > ws.partMem[pi] {
+								if err := addMem(nb - ws.partMem[pi]); err != nil {
+									return err
+								}
+								ws.partMem[pi] = nb
+							}
+						}
+						sc.valid[ci] = 1
+						sc.pairs[ci] = pairHashKV{k: k, v: v}
+					} else {
+						pi := pairHashPartIdx(h)
+						part := ws.parts[pi]
+						oldLimit := part.limit
+						if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+							if nb := part.approxBytes(); nb > ws.partMem[pi] {
+								if err := addMem(nb - ws.partMem[pi]); err != nil {
+									return err
+								}
+								ws.partMem[pi] = nb
+							}
+						}
+					}
+					return nil
+				}
+				if hasFastFilter {
+					for i, r := range matched {
+						if err := runRow(r); err != nil {
+							return err
+						}
+						if i&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				} else {
+					vis := batch.Visible
+					for r := 0; r < n; r++ {
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if err := runRow(r); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				if nb := intTable.approxBytes(); nb > ws.intTableBytes {
+					if err := addMem(nb - ws.intTableBytes); err != nil {
+						return err
+					}
+					ws.intTableBytes = nb
 				}
 				return nil
 			}
@@ -2812,14 +3189,35 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				if !vNull {
 					v := vs[r]
 					h := pairHash(k, v)
-					pi := pairHashPartIdx(h)
-					part := ws.parts[pi]
-					if part.insertWithHash(k, v, h) {
-						if nb := part.approxBytes(); nb > ws.partMem[pi] {
-							if err := addMem(nb - ws.partMem[pi]); err != nil {
-								return err
+					if sc != nil {
+						ci := h & pairSeenCacheMask
+						if sc.valid[ci] != 0 && sc.pairs[ci].k == k && sc.pairs[ci].v == v {
+							return nil
+						}
+						pi := pairHashPartIdx(h)
+						part := ws.parts[pi]
+						oldLimit := part.limit
+						if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+							if nb := part.approxBytes(); nb > ws.partMem[pi] {
+								if err := addMem(nb - ws.partMem[pi]); err != nil {
+									return err
+								}
+								ws.partMem[pi] = nb
 							}
-							ws.partMem[pi] = nb
+						}
+						sc.valid[ci] = 1
+						sc.pairs[ci] = pairHashKV{k: k, v: v}
+					} else {
+						pi := pairHashPartIdx(h)
+						part := ws.parts[pi]
+						oldLimit := part.limit
+						if part.insertWithHash(k, v, h) && part.limit != oldLimit {
+							if nb := part.approxBytes(); nb > ws.partMem[pi] {
+								if err := addMem(nb - ws.partMem[pi]); err != nil {
+									return err
+								}
+								ws.partMem[pi] = nb
+							}
 						}
 					}
 				}
@@ -2867,86 +3265,330 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		// Mode B: single string/dict key or multi-column key.
 		isSingleStr := len(p.keySlots) == 1 && lockedKeyKinds[0] == collections.ProjectedColumnString
 
-		// Optional generation-stamped dict-code -> localGID LUT for single dict string key.
+		// Optional generation-stamped dict-code -> (localGID, keyHash) cache for
+		// single dict string key. Reusing an already-allocated cache is O(1)
+		// (just bump curCodeGen), so it stays enabled even on selective parts.
 		var useDictLUT bool
 		var dictCodes []int64
-		var dictBytes [][]byte
-		var dictArena []byte
-		var dictOffsets []uint32
 		var dictLen int
 		var keyNullable bool
 		var keyCol0 *collections.ProjectedColumnSlice
 		if isSingleStr {
 			keyCol0 = &batch.Columns[p.keySlots[0]]
 			keyNullable = keyCol0.Valid != nil || keyCol0.Missing != nil
-			if keyCol0.DictBytes != nil || len(keyCol0.DictOffsets) > 1 {
+			if isDictStringColumn(keyCol0, batch.Rows) {
 				dictCodes = keyCol0.DictCodes
-				dictBytes = keyCol0.DictBytes
-				dictArena = keyCol0.DictArena
-				dictOffsets = keyCol0.DictOffsets
-				if dictBytes != nil {
-					dictLen = len(dictBytes)
-				} else {
-					dictLen = len(dictOffsets) - 1
-				}
+				dictLen = dictColumnLen(keyCol0)
 				estRows := batch.Rows
-				if hasFastFilter {
+				if !useSameColDictPushdown && hasFastFilter {
 					estRows = len(matched)
 				}
-				if dictLen > 0 && estRows*4 >= dictLen && (maxMem <= 0 || int64(dictLen)*8 <= maxMem/8) {
-					useDictLUT = true
-					if cap(ws.codeGen) < dictLen {
-						ws.codeGen = make([]uint32, dictLen)
-						ws.codeGID = make([]int32, dictLen)
-						ws.curCodeGen = 1
-					} else {
-						ws.codeGen = ws.codeGen[:dictLen]
-						ws.codeGID = ws.codeGID[:dictLen]
+				if dictLen > 0 && filterMode != dictFilterSingleIncl {
+					if cap(ws.codeCache) >= dictLen {
+						useDictLUT = true
+						ws.codeCache = ws.codeCache[:dictLen]
 						ws.curCodeGen++
 						if ws.curCodeGen == 0 {
-							clear(ws.codeGen)
+							clear(ws.codeCache)
 							ws.curCodeGen = 1
 						}
+					} else if (dictLen <= 65536 || estRows*8 >= dictLen) && (maxMem <= 0 || int64(dictLen)*16 <= maxMem/8) {
+						useDictLUT = true
+						ws.codeCache = make([]dictCodeCacheEntry, dictLen)
+						ws.curCodeGen = 1
 					}
 				}
 			}
 		}
 
+		// Fast inline path for single dict-encoded string key with 0 sibling aggs
+		// and non-null distinct value (e.g. Q13: GROUP BY SearchPhrase, COUNT(DISTINCT UserID)
+		// WHERE SearchPhrase <> ''). Eliminates closure overhead, matched []int
+		// materialization, repeated xxh3 hashing, and keyHashes[gid] random loads.
+		if isSingleStr && numSib == 0 && !valNullable && (useDictLUT || filterMode == dictFilterSingleIncl) && (!keyNullable || useSameColDictPushdown) {
+			n := batch.Rows
+			uDict := uint64(dictLen)
+			codeCache := ws.codeCache
+			curGen := ws.curCodeGen
+			keysTbl := ws.keys
+			if len(dictCodes) >= n && len(vs) >= n {
+				dictCodes = dictCodes[:n]
+				vs = vs[:n]
+			}
+			var (
+				lastCode       int64
+				lastV          int64
+				hasLast        bool
+				singleResolved bool
+				singleGID      int
+				singleKH       uint64
+			)
+			insertDictRow := func(c int64, v int64) error {
+				if hasLast && c == lastCode && v == lastV {
+					return nil
+				}
+				lastCode, lastV, hasLast = c, v, true
+
+				var gid int
+				var kh uint64
+				var inserted bool
+				if filterMode == dictFilterSingleIncl {
+					if !singleResolved {
+						b := dictColumnBytesAt(keyCol0, int(c))
+						kh = xxh3.Hash(b)
+						var fits bool
+						gid, inserted, fits = keysTbl.findOrInsertBytes(b, kh)
+						if !fits {
+							fallbackHit.Store(true)
+							return errUnnestEarlyStop
+						}
+						singleGID = gid
+						singleKH = kh
+						singleResolved = true
+					} else {
+						gid = singleGID
+						kh = singleKH
+					}
+				} else if uint64(c) >= uDict {
+					gid, inserted = keysTbl.findOrInsertNull()
+					kh = keysTbl.keyHashes[gid]
+				} else {
+					ent := &codeCache[c]
+					if ent.gen == curGen {
+						gid = int(ent.gid)
+						kh = ent.hash
+					} else {
+						b := dictColumnBytesAt(keyCol0, int(c))
+						kh = xxh3.Hash(b)
+						var fits bool
+						gid, inserted, fits = keysTbl.findOrInsertBytes(b, kh)
+						if !fits {
+							fallbackHit.Store(true)
+							return errUnnestEarlyStop
+						}
+						ent.gen = curGen
+						ent.gid = int32(gid)
+						ent.hash = kh
+					}
+				}
+				if inserted && (len(keysTbl.keyHashes)&63 == 0 || len(keysTbl.keyHashes) == 1) {
+					if nb := keysTbl.approxBytes(); nb > ws.keysBytes {
+						if err := addMem(nb - ws.keysBytes); err != nil {
+							return err
+						}
+						ws.keysBytes = nb
+					}
+				}
+				gid64 := int64(gid)
+				slotHash := pairHash(gid64, v)
+				if sc != nil {
+					ci := slotHash & pairSeenCacheMask
+					if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+						return nil
+					}
+					pi := pairHash(int64(kh), v) & (pairHashPartitions - 1)
+					part := ws.parts[pi]
+					oldLimit := part.limit
+					if part.insertWithHash(gid64, v, slotHash) && part.limit != oldLimit {
+						if nb := part.approxBytes(); nb > ws.partMem[pi] {
+							if err := addMem(nb - ws.partMem[pi]); err != nil {
+								return err
+							}
+							ws.partMem[pi] = nb
+						}
+					}
+					sc.valid[ci] = 1
+					sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+				} else {
+					pi := pairHash(int64(kh), v) & (pairHashPartitions - 1)
+					part := ws.parts[pi]
+					oldLimit := part.limit
+					if part.insertWithHash(gid64, v, slotHash) && part.limit != oldLimit {
+						if nb := part.approxBytes(); nb > ws.partMem[pi] {
+							if err := addMem(nb - ws.partMem[pi]); err != nil {
+								return err
+							}
+							ws.partMem[pi] = nb
+						}
+					}
+				}
+				return nil
+			}
+
+			vis := batch.Visible
+			if useSameColDictPushdown {
+				switch filterMode {
+				case dictFilterSingleExcl:
+					excl := filterCode
+					for r := 0; r < n; r++ {
+						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+							continue
+						}
+						c := dictCodes[r]
+						if c == excl || uint64(c) >= uDict {
+							continue
+						}
+						if err := insertDictRow(c, vs[r]); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				case dictFilterSingleIncl:
+					incl := filterCode
+					for r := 0; r < n; r++ {
+						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+							continue
+						}
+						c := dictCodes[r]
+						if c != incl {
+							continue
+						}
+						if err := insertDictRow(c, vs[r]); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				case dictFilterAll:
+					for r := 0; r < n; r++ {
+						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+							continue
+						}
+						c := dictCodes[r]
+						if uint64(c) >= uDict {
+							continue
+						}
+						if err := insertDictRow(c, vs[r]); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				default: // dictFilterLUTMode
+					for r := 0; r < n; r++ {
+						if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+							continue
+						}
+						c := dictCodes[r]
+						if uint64(c) >= uDict || filterLUT[c] == 0 {
+							continue
+						}
+						if err := insertDictRow(c, vs[r]); err != nil {
+							return err
+						}
+						if r&1023 == 1023 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			} else if hasFastFilter {
+				for i, r := range matched {
+					if err := insertDictRow(dictCodes[r], vs[r]); err != nil {
+						return err
+					}
+					if i&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			} else {
+				for r := 0; r < n; r++ {
+					if vis != nil && !vis[r] {
+						continue
+					}
+					if err := insertDictRow(dictCodes[r], vs[r]); err != nil {
+						return err
+					}
+					if r&1023 == 1023 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			if nb := ws.keys.approxBytes(); nb > ws.keysBytes {
+				if err := addMem(nb - ws.keysBytes); err != nil {
+					return err
+				}
+				ws.keysBytes = nb
+			}
+			return nil
+		}
+
+		var (
+			singleResolved bool
+			singleGID      int
+			singleKH       uint64
+		)
 		processRowB := func(r int) error {
 			var gid int
+			var kh uint64
 			var inserted bool
 			if isSingleStr {
 				if keyNullable && columnarRowIsNullOrMissing(keyCol0, r) {
 					gid, inserted = ws.keys.findOrInsertNull()
-				} else if useDictLUT {
-					c := dictCodes[r]
-					if c < 0 || int(c) >= dictLen {
-						gid, inserted = ws.keys.findOrInsertNull()
-					} else if ws.codeGen[c] == ws.curCodeGen {
-						gid = int(ws.codeGID[c])
-					} else {
-						var b []byte
-						if dictBytes != nil {
-							b = dictBytes[c]
-						} else {
-							b = dictArena[dictOffsets[c]:dictOffsets[c+1]]
-						}
-						kh := xxh3.Hash(b)
+					kh = ws.keys.keyHashes[gid]
+				} else if filterMode == dictFilterSingleIncl {
+					if !singleResolved {
+						b := dictColumnBytesAt(keyCol0, int(filterCode))
+						kh = xxh3.Hash(b)
 						var fits bool
 						gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
 						if !fits {
 							fallbackHit.Store(true)
 							return errUnnestEarlyStop
 						}
-						ws.codeGen[c] = ws.curCodeGen
-						ws.codeGID[c] = int32(gid)
+						singleGID = gid
+						singleKH = kh
+						singleResolved = true
+					} else {
+						gid = singleGID
+						kh = singleKH
+					}
+				} else if useDictLUT {
+					c := dictCodes[r]
+					if c < 0 || int(c) >= dictLen {
+						gid, inserted = ws.keys.findOrInsertNull()
+						kh = ws.keys.keyHashes[gid]
+					} else {
+						ent := &ws.codeCache[c]
+						if ent.gen == ws.curCodeGen {
+							gid = int(ent.gid)
+							kh = ent.hash
+						} else {
+							b := dictColumnBytesAt(keyCol0, int(c))
+							kh = xxh3.Hash(b)
+							var fits bool
+							gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
+							if !fits {
+								fallbackHit.Store(true)
+								return errUnnestEarlyStop
+							}
+							ent.gen = ws.curCodeGen
+							ent.gid = int32(gid)
+							ent.hash = kh
+						}
 					}
 				} else {
 					b, ok := readColumnStringBytes(keyCol0, r)
 					if !ok {
 						gid, inserted = ws.keys.findOrInsertNull()
+						kh = ws.keys.keyHashes[gid]
 					} else {
-						kh := xxh3.Hash(b)
+						kh = xxh3.Hash(b)
 						var fits bool
 						gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
 						if !fits {
@@ -2962,7 +3604,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					fallbackHit.Store(true)
 					return errUnnestEarlyStop
 				}
-				kh := xxh3.Hash(ws.multiKeyBuf)
+				kh = xxh3.Hash(ws.multiKeyBuf)
 				var fits bool
 				gid, inserted, fits = ws.keys.findOrInsertBytes(ws.multiKeyBuf, kh)
 				if !fits {
@@ -2994,23 +3636,79 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 			if !(valNullable && columnarRowIsNullOrMissing(vCol, r)) {
 				v := vs[r]
-				kh := ws.keys.keyHashes[gid]
-				pi := pairHash(int64(kh), v) & (pairHashPartitions - 1)
-				slotHash := pairHash(int64(gid), v)
-				part := ws.parts[pi]
-				if part.insertWithHash(int64(gid), v, slotHash) {
-					if nb := part.approxBytes(); nb > ws.partMem[pi] {
-						if err := addMem(nb - ws.partMem[pi]); err != nil {
-							return err
+				gid64 := int64(gid)
+				slotHash := pairHash(gid64, v)
+				if sc != nil {
+					ci := slotHash & pairSeenCacheMask
+					if sc.valid[ci] != 0 && sc.pairs[ci].k == gid64 && sc.pairs[ci].v == v {
+						return nil
+					}
+					pi := pairHash(int64(kh), v) & (pairHashPartitions - 1)
+					part := ws.parts[pi]
+					oldLimit := part.limit
+					if part.insertWithHash(gid64, v, slotHash) && part.limit != oldLimit {
+						if nb := part.approxBytes(); nb > ws.partMem[pi] {
+							if err := addMem(nb - ws.partMem[pi]); err != nil {
+								return err
+							}
+							ws.partMem[pi] = nb
 						}
-						ws.partMem[pi] = nb
+					}
+					sc.valid[ci] = 1
+					sc.pairs[ci] = pairHashKV{k: gid64, v: v}
+				} else {
+					pi := pairHash(int64(kh), v) & (pairHashPartitions - 1)
+					part := ws.parts[pi]
+					oldLimit := part.limit
+					if part.insertWithHash(gid64, v, slotHash) && part.limit != oldLimit {
+						if nb := part.approxBytes(); nb > ws.partMem[pi] {
+							if err := addMem(nb - ws.partMem[pi]); err != nil {
+								return err
+							}
+							ws.partMem[pi] = nb
+						}
 					}
 				}
 			}
 			return nil
 		}
 
-		if hasFastFilter {
+		if useSameColDictPushdown {
+			vis := batch.Visible
+			uDict := uint64(dictLen)
+			for r := 0; r < batch.Rows; r++ {
+				if (vis != nil && !vis[r]) || (keyNullable && columnarRowIsNullOrMissing(keyCol0, r)) {
+					continue
+				}
+				c := dictCodes[r]
+				switch filterMode {
+				case dictFilterSingleExcl:
+					if c == filterCode || uint64(c) >= uDict {
+						continue
+					}
+				case dictFilterSingleIncl:
+					if c != filterCode {
+						continue
+					}
+				case dictFilterAll:
+					if uint64(c) >= uDict {
+						continue
+					}
+				default:
+					if uint64(c) >= uDict || filterLUT[c] == 0 {
+						continue
+					}
+				}
+				if err := processRowB(r); err != nil {
+					return err
+				}
+				if r&1023 == 1023 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
+		} else if hasFastFilter {
 			for i, r := range matched {
 				if err := processRowB(r); err != nil {
 					return err
@@ -3156,7 +3854,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						src := ws.parts[pi]
 						for _, kv := range src.pairs {
 							h := pairHash(kv.k, kv.v)
-							if mergedSet.insertWithHash(kv.k, kv.v, h) {
+							oldLimit := mergedSet.limit
+							if mergedSet.insertWithHash(kv.k, kv.v, h) && mergedSet.limit != oldLimit {
 								if nb := mergedSet.approxBytes(); nb > mergedMem {
 									if err := addMem(nb - mergedMem); err != nil {
 										mergeErr.CompareAndSwap(nil, &err)
@@ -3704,7 +4403,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						for _, kv := range srcPairs {
 							ggid := int64(rm[kv.k])
 							h := pairHash(ggid, kv.v)
-							if mergedSet.insertWithHash(ggid, kv.v, h) {
+							oldLimit := mergedSet.limit
+							if mergedSet.insertWithHash(ggid, kv.v, h) && mergedSet.limit != oldLimit {
 								if nb := mergedSet.approxBytes(); nb > mergedMem {
 									if err := addMem(nb - mergedMem); err != nil {
 										mergeErr.CompareAndSwap(nil, &err)
