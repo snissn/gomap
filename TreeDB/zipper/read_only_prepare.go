@@ -993,7 +993,17 @@ func resolveSpanNativeApplyWorkers(opts ApplyOptions, summary ReadOnlyLeafSpanSu
 		workers = gomax
 	}
 	if summary.Spans > 0 && workers > summary.Spans {
-		workers = summary.Spans
+		if summary.Spans == 1 && !summary.Maintenance && summary.MaxSpanOps >= spanNativeSingleSpanParallelMinOps {
+			maxChunks := summary.MaxSpanOps / spanNativeSingleSpanMinOpsPerChunk
+			if maxChunks < 1 {
+				maxChunks = 1
+			}
+			if workers > maxChunks {
+				workers = maxChunks
+			}
+		} else {
+			workers = summary.Spans
+		}
 	}
 	if workers <= 0 {
 		workers = 1
@@ -1133,7 +1143,9 @@ func (z *Zipper) ApplyWithOptions(rootID uint64, b *batch.Batch, opts ApplyOptio
 			spanResult.ReadOnlyPrepareRequested = result.ReadOnlyPrepareRequested
 			spanResult.ReadOnlyPrepareWorkerSummary = result.ReadOnlyPrepareWorkerSummary
 			spanResult.SpanNativeEligible = true
-			spanResult.SpanNativeWorkers = workers
+			if spanResult.SpanNativeWorkers <= 0 {
+				spanResult.SpanNativeWorkers = workers
+			}
 			if spanErr != nil && spanResult.SpanNativeFallbackReason == "" {
 				spanResult.SpanNativeFallbackReason = spanNativeApplyExecutionFallbackReason(spanErr)
 			}
