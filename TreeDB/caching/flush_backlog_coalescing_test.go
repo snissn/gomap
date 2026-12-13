@@ -259,7 +259,9 @@ func TestFlushBacklogCoalescingPreservesLaneAndRangeBarriers(t *testing.T) {
 			t.Fatalf("rotate lane1: %v", err)
 		}
 		db.mu.Unlock()
-		db.flushAll(false)
+		if !db.flushLaneOnce(false, 0) {
+			t.Fatalf("flushLaneOnce(0) returned false")
+		}
 		if got := coalescingStatUint64(t, db, "treedb.cache.flush_backlog_coalescing.skip.reason.lane_barrier_total"); got == 0 {
 			t.Fatalf("lane barrier skip=%d want >0", got)
 		}

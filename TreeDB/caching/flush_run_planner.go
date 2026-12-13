@@ -1269,6 +1269,30 @@ func (db *DB) writeCanonicalFlushRunChunks(run *canonicalFlushRun, chunks []back
 	return emitted, nil
 }
 
+func collectFlushUnitLaneIDs(laneID int, units []flushUnit, scratch []int) []int {
+	if laneID >= 0 {
+		return append(scratch[:0], laneID)
+	}
+	out := scratch[:0]
+	for i := range units {
+		id := units[i].laneID
+		if id < 0 {
+			continue
+		}
+		dup := false
+		for _, existing := range out {
+			if existing == id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, laneID int, commandPublish *checkpointCommandWALPublish, units []flushUnit, ids []uint64, totalBytes int64, _ int, totalSpans int, mode flushCollectionMode) bool {
 	flushStart := time.Now()
 	buildStart := flushStart
@@ -1318,20 +1342,26 @@ func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, lan
 	writeStart := time.Now()
 	ops := getEntrySlice(chunkEntriesCap)
 	defer func() { putEntrySlice(ops) }()
+	var flushLaneScratch [64]int
+	flushLaneIDs := collectFlushUnitLaneIDs(laneID, units, flushLaneScratch[:0])
+	materializeLaneID := laneID
+	if materializeLaneID < 0 && len(flushLaneIDs) > 0 {
+		materializeLaneID = flushLaneIDs[0]
+	}
 	valueLogNeedsFlush := db.valueLogEnabled()
 	flushValueLogIfNeeded := func() error {
 		if !valueLogNeedsFlush {
 			return nil
 		}
 		flushStart := time.Now()
-		err := db.flushValueLog(laneID)
+		err := db.flushValueLog(flushLaneIDs...)
 		db.observeFlushApplyVLogFlush(time.Since(flushStart))
 		if err != nil {
 			return err
 		}
 		if syncFlush && !db.relaxedSync {
 			syncStart := time.Now()
-			err := db.syncValueLog(laneID)
+			err := db.syncValueLog(flushLaneIDs...)
 			db.observeFlushApplyVLogSync(time.Since(syncStart))
 			if err != nil {
 				return err
@@ -1395,7 +1425,7 @@ func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, lan
 			return nil
 		}
 		materializeStart := time.Now()
-		wrotePointers, err := db.materializeCanonicalOpsDeferredValueLogPointers(ops, syncFlush, laneID)
+		wrotePointers, err := db.materializeCanonicalOpsDeferredValueLogPointers(ops, syncFlush, materializeLaneID)
 		db.observeFlushApplyDeferredVLogPointerMaterialize(time.Since(materializeStart))
 		if err != nil {
 			return fmt.Errorf("defer vlog: %w", err)
@@ -1550,20 +1580,26 @@ func (db *DB) flushCanonicalPointUnitsStreamed(syncFlush bool, laneID int, comma
 	writeStart := time.Now()
 	ops := getEntrySlice(chunkEntriesCap)
 	defer func() { putEntrySlice(ops) }()
+	var flushLaneScratch [64]int
+	flushLaneIDs := collectFlushUnitLaneIDs(laneID, units, flushLaneScratch[:0])
+	materializeLaneID := laneID
+	if materializeLaneID < 0 && len(flushLaneIDs) > 0 {
+		materializeLaneID = flushLaneIDs[0]
+	}
 	valueLogNeedsFlush := db.valueLogEnabled()
 	flushValueLogIfNeeded := func() error {
 		if !valueLogNeedsFlush {
 			return nil
 		}
 		flushStart := time.Now()
-		err := db.flushValueLog(laneID)
+		err := db.flushValueLog(flushLaneIDs...)
 		db.observeFlushApplyVLogFlush(time.Since(flushStart))
 		if err != nil {
 			return err
 		}
 		if syncFlush && !db.relaxedSync {
 			syncStart := time.Now()
-			err := db.syncValueLog(laneID)
+			err := db.syncValueLog(flushLaneIDs...)
 			db.observeFlushApplyVLogSync(time.Since(syncStart))
 			if err != nil {
 				return err
@@ -1577,7 +1613,7 @@ func (db *DB) flushCanonicalPointUnitsStreamed(syncFlush bool, laneID int, comma
 			return nil
 		}
 		materializeStart := time.Now()
-		wrotePointers, err := db.materializeCanonicalOpsDeferredValueLogPointers(ops, syncFlush, laneID)
+		wrotePointers, err := db.materializeCanonicalOpsDeferredValueLogPointers(ops, syncFlush, materializeLaneID)
 		db.observeFlushApplyDeferredVLogPointerMaterialize(time.Since(materializeStart))
 		if err != nil {
 			return fmt.Errorf("defer vlog: %w", err)
@@ -1740,8 +1776,14 @@ func (db *DB) flushCanonicalPointUnits(syncFlush bool, laneID int, commandPublis
 		return false
 	}
 
+	var flushLaneScratch [64]int
+	flushLaneIDs := collectFlushUnitLaneIDs(laneID, units, flushLaneScratch[:0])
+	materializeLaneID := laneID
+	if materializeLaneID < 0 && len(flushLaneIDs) > 0 {
+		materializeLaneID = flushLaneIDs[0]
+	}
 	materializeStart := time.Now()
-	if err := db.materializeCanonicalRunDeferredValueLogPointers(run, syncFlush, laneID); err != nil {
+	if err := db.materializeCanonicalRunDeferredValueLogPointers(run, syncFlush, materializeLaneID); err != nil {
 		db.observeFlushApplyDeferredVLogPointerMaterialize(time.Since(materializeStart))
 		db.reportError(fmt.Errorf("cachingdb: flush failed (defer vlog): %w", err))
 		return false
@@ -1755,7 +1797,7 @@ func (db *DB) flushCanonicalPointUnits(syncFlush bool, laneID int, commandPublis
 
 	if db.valueLogEnabled() {
 		flushStart := time.Now()
-		err := db.flushValueLog(laneID)
+		err := db.flushValueLog(flushLaneIDs...)
 		db.observeFlushApplyVLogFlush(time.Since(flushStart))
 		if err != nil {
 			db.reportError(fmt.Errorf("cachingdb: flush failed (vlog): %w", err))
@@ -1763,7 +1805,7 @@ func (db *DB) flushCanonicalPointUnits(syncFlush bool, laneID int, commandPublis
 		}
 		if syncFlush && !db.relaxedSync {
 			syncStart := time.Now()
-			err := db.syncValueLog(laneID)
+			err := db.syncValueLog(flushLaneIDs...)
 			db.observeFlushApplyVLogSync(time.Since(syncStart))
 			if err != nil {
 				db.reportError(fmt.Errorf("cachingdb: flush failed (vlog sync): %w", err))
