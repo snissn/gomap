@@ -347,8 +347,12 @@ dependency-before-marker ordering retain their existing contracts.
 
 Production segment creation classifies the actual opened file once. A positive
 `tmpfs` or `ramfs` identification selects the existing strict V2 stream container
-and full file sync. Supported persistent storage, unknown filesystems, and
-classification errors retain fixed containers. Both successor creation routes
+and full file sync (`memory_filesystem`). On macOS (`darwin`), a positive `apfs`
+identification via `fstatfs` likewise selects the strict V2 stream container and
+full file sync (`apfs_stream`) to avoid Copy-on-Write zero-fill write
+amplification and rotation stalls while preserving full durable sync barriers.
+Supported non-COW persistent storage (such as Linux `ext4`), unknown filesystems,
+and classification errors retain fixed containers. Both successor creation routes
 apply this rule. Existing occupied files are detected first and retain their
 actual format on reopen; captured handles use that format through completion.
 This changes neither the frame encoding nor the dependency-complete contiguous

@@ -91,9 +91,8 @@ func TestProductionHybridFixedToStreamRotationAndReopen(t *testing.T) {
 			}
 			defer j.Close()
 
-			probe, probeErr := walFilesystemType(j.writer.f)
-			if probeErr == nil && walMemoryFilesystem(probe) {
-				t.Skip("TempDir is on a memory filesystem")
+			if walPrefersProductionStream(j.writer.f) {
+				t.Skip("TempDir filesystem selects stream WAL in production")
 			}
 			if j.writer.fixed == nil || j.writer.fixed.capacity != fixedWALDefaultCapacity {
 				t.Fatalf("initial container=%+v fixed=%+v; want 4 MiB fixed", j.writer.containerSelection, j.writer.fixed)
@@ -293,9 +292,8 @@ func TestProductionHybridSmallFramesStayFixed(t *testing.T) {
 	}
 	defer j.Close()
 
-	probe, probeErr := walFilesystemType(j.writer.f)
-	if probeErr == nil && walMemoryFilesystem(probe) {
-		t.Skip("TempDir is on a memory filesystem")
+	if walPrefersProductionStream(j.writer.f) {
+		t.Skip("TempDir filesystem selects stream WAL in production")
 	}
 	firstPath := j.Path()
 	smallFrame := fixedWALLifecycleFrame(t, 4<<10)
@@ -329,9 +327,8 @@ func TestProductionHybridCancelsStaleAheadOnBulkFrame(t *testing.T) {
 	}
 	defer j.Close()
 
-	probe, probeErr := walFilesystemType(j.writer.f)
-	if probeErr == nil && walMemoryFilesystem(probe) {
-		t.Skip("TempDir is on a memory filesystem")
+	if walPrefersProductionStream(j.writer.f) {
+		t.Skip("TempDir filesystem selects stream WAL in production")
 	}
 
 	// Fill >50% of the initial 4 MiB fixed container with sub-threshold frames
@@ -412,9 +409,8 @@ func TestProductionDurableBulkStaysFixedWithAheadAdoption(t *testing.T) {
 	}
 	defer j.Close()
 
-	probe, probeErr := walFilesystemType(j.writer.f)
-	if probeErr == nil && walMemoryFilesystem(probe) {
-		t.Skip("TempDir is on a memory filesystem")
+	if walPrefersProductionStream(j.writer.f) {
+		t.Skip("TempDir filesystem selects stream WAL in production")
 	}
 	if j.writer.fixed == nil || j.writer.fixed.capacity != fixedWALDefaultCapacity {
 		t.Fatalf("initial container=%+v fixed=%+v; want 4 MiB fixed", j.writer.containerSelection, j.writer.fixed)

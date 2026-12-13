@@ -175,7 +175,16 @@ func TestCommandJournalAppendRawKVPointV2ObservedAndFlush(t *testing.T) {
 				SegmentTargetBytes:     256,
 				CaptureStableResources: true,
 			}
-			journal, err := OpenCommandJournal(walDir, opts)
+			var journal *CommandJournal
+			var err error
+			if mode.seedStreamFile {
+				journal, err = OpenCommandJournal(walDir, opts)
+			} else {
+				// Explicit fixed-WAL creation so the fixed subtest exercises fixed
+				// containers even on filesystems where production selects stream
+				// (such as Linux tmpfs or macOS APFS).
+				journal, err = openFixedTestCommandJournal(walDir, opts)
+			}
 			if err != nil {
 				t.Fatalf("OpenCommandJournal: %v", err)
 			}
