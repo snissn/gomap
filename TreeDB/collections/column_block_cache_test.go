@@ -332,8 +332,11 @@ func TestColumnBlockCache_DictModeSupersetReuse(t *testing.T) {
 	}
 	// ValuesByCode-only lookup should hit the superset entry.
 	gotV, ok := cache.getDict(pk, "region", columnBlockDictModeValuesByCode)
-	if !ok || len(gotV.valuesByCode) != 3 || gotV.valuesByCode[2] != "beta" {
+	if !ok || gotV.count() != 3 {
 		t.Fatalf("ValuesByCode superset lookup failed: ok=%v got=%+v", ok, gotV)
+	}
+	if v2, ok := gotV.valueAt(2); !ok || v2 != "beta" {
+		t.Fatalf("ValuesByCode superset valueAt(2)=%q,%v want beta,true", v2, ok)
 	}
 	// Forward-only lookup should also hit the superset entry.
 	gotF, ok := cache.getDict(pk, "region", columnBlockDictModeForward)
@@ -372,7 +375,7 @@ func TestColumnBlockCache_ConcurrentRaceAndBudgetCeiling(t *testing.T) {
 					d := newColumnBlockCachedDict([]string{"a", "bb", "ccc"}, map[string]int64{"a": 0, "bb": 1, "ccc": 2}, nil)
 					cache.putDict(pk, col, columnBlockDictModeValuesByCode|columnBlockDictModeForward, d)
 					if got, ok := cache.getDict(pk, col, columnBlockDictModeValuesByCode); ok {
-						_ = got.valuesByCode[0]
+						_, _ = got.valueAt(0)
 						_ = len(got.dictArena)
 					}
 				}
@@ -673,12 +676,14 @@ func TestColumnBlockCache_V1MonolithicAndV2PerColumnDictCompatibility(t *testing
 
 			reg1, _ := parsed1.part.columnByName("region")
 			reg2, _ := parsed2.part.columnByName("region")
-			if len(reg1.DictionaryValuesByCode) != len(reg2.DictionaryValuesByCode) || len(reg2.DictionaryValuesByCode) != 5 {
-				t.Fatalf("region dict len mismatch: cold=%d hot=%d", len(reg1.DictionaryValuesByCode), len(reg2.DictionaryValuesByCode))
+			if reg1.cachedProjectedDict.count() != reg2.cachedProjectedDict.count() || reg2.cachedProjectedDict.count() != 5 {
+				t.Fatalf("region dict len mismatch: cold=%d hot=%d", reg1.cachedProjectedDict.count(), reg2.cachedProjectedDict.count())
 			}
-			for i := range reg1.DictionaryValuesByCode {
-				if reg1.DictionaryValuesByCode[i] != reg2.DictionaryValuesByCode[i] {
-					t.Fatalf("region dict[%d] cold=%q hot=%q", i, reg1.DictionaryValuesByCode[i], reg2.DictionaryValuesByCode[i])
+			for i := 0; i < reg1.cachedProjectedDict.count(); i++ {
+				v1, _ := reg1.cachedProjectedDict.valueAt(i)
+				v2, _ := reg2.cachedProjectedDict.valueAt(i)
+				if v1 != v2 {
+					t.Fatalf("region dict[%d] cold=%q hot=%q", i, v1, v2)
 				}
 			}
 			if reg2.Dictionary["r-3"] != reg1.Dictionary["r-3"] {
@@ -687,11 +692,11 @@ func TestColumnBlockCache_V1MonolithicAndV2PerColumnDictCompatibility(t *testing
 
 			url1, _ := parsed1.part.columnByName("url")
 			url2, _ := parsed2.part.columnByName("url")
-			if len(url1.DictionaryValuesByCode) != len(url2.DictionaryValuesByCode) || len(url2.DictionaryValuesByCode) != 19 {
-				t.Fatalf("url dict len mismatch: cold=%d hot=%d", len(url1.DictionaryValuesByCode), len(url2.DictionaryValuesByCode))
+			if url1.cachedProjectedDict.count() != url2.cachedProjectedDict.count() || url2.cachedProjectedDict.count() != 19 {
+				t.Fatalf("url dict len mismatch: cold=%d hot=%d", url1.cachedProjectedDict.count(), url2.cachedProjectedDict.count())
 			}
-			if url2.cachedProjectedDict == nil || len(url2.cachedProjectedDict.dictBytes) != 19 {
-				t.Fatalf("expected cachedProjectedDict with 19 DictBytes entries")
+			if url2.cachedProjectedDict == nil || len(url2.cachedProjectedDict.dictOffsets) != 20 || url2.cachedProjectedDict.valuesByCode != nil {
+				t.Fatalf("expected pointer-free flat cachedProjectedDict with 20 offsets and nil valuesByCode")
 			}
 		})
 	}
@@ -797,6 +802,319 @@ func BenchmarkColumnBlockCache_ProjectedScan_ColdVsHot(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			runScan(b)
+		}
+	})
+}
+
+func TestColumnBlockCache_ZeroCopyFlatDictAndInMemoryForwardUpgrade(t *testing.T) {
+	fields := []TypedStorageField{
+		{Name: "k", Path: "k", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	baseOpts := typedColumnAdapterOptions{
+		Fields:        fields,
+		SchemaVersion: 1,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"url": {ValuesByCode: true},
+		},
+	}
+	rows := make([]typedColumnAdapterRow, 256)
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"k":   {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+				"url": {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("https://host.example/path/%04d", i%64)},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(baseOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := builtPart.imageOptions()
+	imgOpts.SectionCompression = typedcolumn.CompressionZSTD
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, imgOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	cache := newColumnBlockCache(16 << 20)
+	pk := i5BlockCachePartKey("/tmp/flat_upgrade", "ns", 3, 0)
+
+	// Step 1: cold ValuesByCode decode populates pointer-free flat cache entry.
+	parsed1, err := typedColumnAdapterParseProjectedPartMetadata(baseOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse1: %v", err)
+	}
+	if decodes := i5BlockCacheDeltaDictDecodes(func() {
+		if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed1, baseOpts, cache, pk, true); err != nil {
+			t.Fatalf("decode1: %v", err)
+		}
+	}); decodes != 1 {
+		t.Fatalf("cold decodes=%d want 1", decodes)
+	}
+	url1, _ := parsed1.part.columnByName("url")
+	if url1.cachedProjectedDict == nil || url1.cachedProjectedDict.valuesByCode != nil || url1.cachedProjectedDict.forward != nil {
+		t.Fatalf("expected pointer-free flat dict entry without valuesByCode or forward map")
+	}
+	if got := url1.cachedProjectedDict.count(); got != 64 {
+		t.Fatalf("flat dict count=%d want 64", got)
+	}
+	// Verify compact byte accounting: arena + offsets + 128 overhead (much smaller than legacy []string + [][]byte + 2x arena).
+	wantApprox := columnBlockCacheEntryOverheadBytes + int64(len(url1.cachedProjectedDict.dictArena)) + int64(len(url1.cachedProjectedDict.dictOffsets))*4
+	if url1.cachedProjectedDict.approxBytes != wantApprox {
+		t.Fatalf("approxBytes=%d want %d", url1.cachedProjectedDict.approxBytes, wantApprox)
+	}
+
+	// Step 2: subsequent query requesting ValuesByCode|Forward upgrades in memory with ZERO section decodes.
+	fwdOpts := baseOpts
+	fwdOpts.DictionaryModes = map[string]typedColumnAdapterDictionaryMode{
+		"url": {ValuesByCode: true, Forward: true},
+	}
+	parsed2, err := typedColumnAdapterParseProjectedPartMetadata(fwdOpts, img.Bytes, false)
+	if err != nil {
+		t.Fatalf("parse2: %v", err)
+	}
+	if decodes := i5BlockCacheDeltaDictDecodes(func() {
+		if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed2, fwdOpts, cache, pk, true); err != nil {
+			t.Fatalf("decode2: %v", err)
+		}
+	}); decodes != 0 {
+		t.Fatalf("in-memory upgrade decodes=%d want 0", decodes)
+	}
+	url2, _ := parsed2.part.columnByName("url")
+	if len(url2.Dictionary) != 64 {
+		t.Fatalf("upgraded forward dict len=%d want 64", len(url2.Dictionary))
+	}
+	if code, ok := url2.Dictionary["https://host.example/path/0017"]; !ok {
+		t.Fatalf("missing expected forward entry")
+	} else if got, ok := url2.cachedProjectedDict.valueAt(int(code)); !ok || got != "https://host.example/path/0017" {
+		t.Fatalf("round-trip valueAt(%d)=%q,%v", code, got, ok)
+	}
+	// Zero-copy check: upgraded entry shares the exact same backing dictArena slice.
+	if &url2.cachedProjectedDict.dictArena[0] != &url1.cachedProjectedDict.dictArena[0] {
+		t.Fatalf("expected upgraded cached dict to share backing dictArena zero-copy")
+	}
+}
+
+func TestPartZoneMapFromTypedColumnAdapterPart_CachedHitAndInvalidation(t *testing.T) {
+	fields := []TypedStorageField{
+		{Name: "day", Path: "day", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "region", Path: "region", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:        fields,
+		SchemaVersion: 1,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"region": {ValuesByCode: true},
+		},
+	}
+	rows := make([]typedColumnAdapterRow, 256)
+	regions := []string{"ap-south", "eu-west", "us-east", "us-west"}
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"day":    {Type: ColumnStoreValueInt64, Present: true, Int64: int64(1000 + i)},
+				"amount": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(10 + (i % 50))},
+				"region": {Type: ColumnStoreValueString, Present: true, String: regions[i%len(regions)]},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := builtPart.imageOptions()
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, imgOpts)
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	rootDir := t.TempDir()
+	ref := ColumnAssetRef{
+		Namespace: "zone_cache_test",
+		FileID:    11,
+		Offset:    0,
+		Length:    int64(len(img.Bytes)),
+		Checksum:  0xabcdef11,
+	}
+	t.Cleanup(func() {
+		globalColumnPartHeaderCache.invalidateRoot(rootDir)
+	})
+
+	parsed1, err := typedColumnAdapterParseProjectedPartMetadataCached(adapterOpts, rootDir, ref, img.Bytes, false, true)
+	if err != nil {
+		t.Fatalf("parse1: %v", err)
+	}
+	zm1 := PartZoneMapFromTypedColumnAdapterPart(parsed1.part)
+	if zm1.RowCount != 256 {
+		t.Fatalf("zm1.RowCount=%d want 256", zm1.RowCount)
+	}
+
+	// Second fresh parsed part for the same immutable ref must hit cached baseZoneMap.
+	parsed2, err := typedColumnAdapterParseProjectedPartMetadataCached(adapterOpts, rootDir, ref, img.Bytes, false, true)
+	if err != nil {
+		t.Fatalf("parse2: %v", err)
+	}
+	beforeHits := globalColumnPartHeaderCache.stats().Hits
+	zm2 := PartZoneMapFromTypedColumnAdapterPart(parsed2.part)
+	afterHits := globalColumnPartHeaderCache.stats().Hits
+	if afterHits <= beforeHits {
+		t.Fatalf("expected globalColumnPartHeaderCache hit on PartZoneMapFromTypedColumnAdapterPart: before=%d after=%d", beforeHits, afterHits)
+	}
+	if zm2.RowCount != 256 || zm2.Columns["day"].Min.Int64 != 1000 || zm2.Columns["day"].Max.Int64 != 1255 {
+		t.Fatalf("unexpected zm2: %+v", zm2.Columns["day"])
+	}
+
+	// Repeat call on same part must allocate 0 bytes.
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = PartZoneMapFromTypedColumnAdapterPart(parsed2.part)
+	})
+	if allocs != 0 {
+		t.Fatalf("cached PartZoneMapFromTypedColumnAdapterPart allocs=%v want 0", allocs)
+	}
+
+	// Evaluate string and integer zone predicates on flat-cached dict without Forward map.
+	cache := newColumnBlockCache(8 << 20)
+	pk, _ := columnBlockPartKeyForRef(rootDir, ref)
+	if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed2, adapterOpts, cache, pk, true); err != nil {
+		t.Fatalf("decode dicts: %v", err)
+	}
+	if !EvalTypedColumnAdapterPartZoneMap(parsed2.part, []ColumnZonePredicate{
+		{Column: "day", Op: ColumnZoneOpGte, IntVal: 1200},
+		{Column: "region", Op: ColumnZoneOpEq, IsString: true, StrVal: "us-east"},
+	}) {
+		t.Fatalf("expected matching int+string predicates to return true")
+	}
+	if EvalTypedColumnAdapterPartZoneMap(parsed2.part, []ColumnZonePredicate{
+		{Column: "region", Op: ColumnZoneOpEq, IsString: true, StrVal: "nonexistent"},
+	}) {
+		t.Fatalf("expected non-matching string Eq predicate to prune part")
+	}
+	if EvalTypedColumnAdapterPartZoneMap(parsed2.part, []ColumnZonePredicate{
+		{Column: "region", Op: ColumnZoneOpGt, IsString: true, StrVal: "zz-top"},
+	}) {
+		t.Fatalf("expected non-matching string Gt predicate to prune part")
+	}
+	if EvalTypedColumnAdapterPartZoneMap(parsed2.part, []ColumnZonePredicate{
+		{Column: "region", Op: ColumnZoneOpLike, IsString: true, StrVal: "no-match%"},
+	}) {
+		t.Fatalf("expected non-matching string Like predicate to prune part")
+	}
+	if !EvalTypedColumnAdapterPartZoneMap(parsed2.part, []ColumnZonePredicate{
+		{Column: "region", Op: ColumnZoneOpLike, IsString: true, StrVal: "us-%"},
+	}) {
+		t.Fatalf("expected matching string Like predicate to keep part")
+	}
+
+	// Segment invalidation must evict the cached baseZoneMap.
+	globalColumnPartHeaderCache.invalidateSegment(rootDir, ref.Namespace, ref.FileID)
+	hk, _ := columnPartHeaderCacheKeyForRef(rootDir, ref)
+	if _, ok := globalColumnPartHeaderCache.getBaseZoneMap(hk); ok {
+		t.Fatalf("expected baseZoneMap to be invalidated after invalidateSegment")
+	}
+}
+
+func BenchmarkPartZoneMapFromTypedColumnAdapterPart_CachedHit(b *testing.B) {
+	fields := []TypedStorageField{
+		{Name: "day", Path: "day", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "score", Path: "score", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+		{Name: "region", Path: "region", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 64,
+	}
+	rows := make([]typedColumnAdapterRow, 4096)
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"day":    {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+				"amount": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i * 3)},
+				"score":  {Type: ColumnStoreValueDouble, Present: true, Double: float64(i) * 0.5},
+				"region": {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("r-%02d", i%32)},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		b.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, builtPart.imageOptions())
+	if err != nil {
+		b.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	rootDir := b.TempDir()
+	ref := ColumnAssetRef{
+		Namespace: "bench_zm",
+		FileID:    1,
+		Offset:    0,
+		Length:    int64(len(img.Bytes)),
+		Checksum:  0x55aa55aa,
+	}
+	b.Cleanup(func() {
+		globalColumnPartHeaderCache.invalidateRoot(rootDir)
+	})
+	parsed, err := typedColumnAdapterParseProjectedPartMetadataCached(adapterOpts, rootDir, ref, img.Bytes, false, true)
+	if err != nil {
+		b.Fatalf("parse: %v", err)
+	}
+	// Warm the header cache.
+	_ = PartZoneMapFromTypedColumnAdapterPart(parsed.part)
+
+	b.Run("PartLocalHit", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = PartZoneMapFromTypedColumnAdapterPart(parsed.part)
+		}
+	})
+	b.Run("CrossQueryHeaderCacheHit", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			parsed.part.cachedBaseZoneMap = nil
+			_ = PartZoneMapFromTypedColumnAdapterPart(parsed.part)
+		}
+	})
+}
+
+func BenchmarkNewColumnBlockCachedDictFromFlat(b *testing.B) {
+	const entries = 16384
+	vals := make([]string, entries)
+	total := 0
+	for i := range vals {
+		vals[i] = fmt.Sprintf("https://cdn.example.org/assets/v2/region-%02d/item-%06d.html", i%16, i)
+		total += len(vals[i])
+	}
+	arena := make([]byte, 0, total)
+	offsets := make([]uint32, entries+1)
+	for i, s := range vals {
+		offsets[i] = uint32(len(arena))
+		arena = append(arena, s...)
+	}
+	offsets[entries] = uint32(len(arena))
+
+	b.Run("ZeroCopyFlat", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = newColumnBlockCachedDictFromFlat(arena, offsets, nil, nil, nil)
+		}
+	})
+	b.Run("FromStringSlice", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = newColumnBlockCachedDict(vals, nil, nil)
 		}
 	})
 }
