@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"errors"
 
@@ -11,31 +12,123 @@ import (
 )
 
 // The first exact raw census covers only the ordinary DATA user-tree role.
-// An empty pager-backed system leaf proves there are no descriptor attachments
-// or system/user aliases. All richer root sets retain the full closure scanner.
+// A single pager-backed system leaf (or single-leaf leaf_vlog system root)
+// with only inline, non-descriptor entries proves there are no value-log
+// pointers, descriptor attachments, or system/user aliases. All richer root
+// sets retain the full closure scanner.
 func ordinaryRawRootEligible(idx *indexGen, user, system uint64) bool {
+	var nilDB *DB
+	ok, _, _ := nilDB.ordinaryRawRootEligibleWithReader(idx, user, system, nil)
+	return ok
+}
+
+func (db *DB) ordinaryRawRootEligibleWithReader(idx *indexGen, user, system uint64, reader *valueReader) (bool, page.LeafLogPtr, bool) {
 	if idx == nil || idx.pager == nil || idx.primary != nil || user == 0 || system == 0 || user == system {
-		return false
+		return false, page.LeafLogPtr{}, false
 	}
 	image, err := idx.pager.Get(system)
 	if err != nil {
-		return false
+		return false, page.LeafLogPtr{}, false
 	}
 	n := node.NewNodeView(image)
-	if n.Type() != page.PageTypeLeaf || n.Count() != 0 {
-		return false
+	var sysLeafPtr page.LeafLogPtr
+	var hasSysLeafPtr bool
+	switch n.Type() {
+	case page.PageTypeLeaf:
+		if !ordinaryRawSystemLeafEligible(n) {
+			return false, page.LeafLogPtr{}, false
+		}
+	case page.PageTypeInternal:
+		// Under IndexOuterLeavesInValueLog with FreshSystemPagerLeaves=false,
+		// a single-leaf SystemRootPageID is a 1-child internal root pointing
+		// to one outer leaf in leaf_vlog. Reject multi-leaf or multi-level
+		// internal system roots fail-closed.
+		if n.Count() != 1 {
+			return false, page.LeafLogPtr{}, false
+		}
+		var children []uint64
+		var ptrCount int
+		if err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
+			ptrCount++
+			sysLeafPtr = ptr
+			return nil
+		}); err != nil || len(children) != 0 || ptrCount != 1 || sysLeafPtr.FileID == 0 {
+			return false, page.LeafLogPtr{}, false
+		}
+		vr := reader
+		if vr == nil {
+			if db == nil || db.valueLogManager == nil {
+				return false, page.LeafLogPtr{}, false
+			}
+			set := db.valueLogManager.CurrentSetNoRefresh()
+			if set == nil {
+				return false, page.LeafLogPtr{}, false
+			}
+			defer db.valueLogManager.Release(set)
+			var local valueReader
+			local.reconfigure(set, db.leafPageReadCache)
+			vr = &local
+		}
+		data, lease, ok, err := vr.ReadLeafLogPageUnsafeView(sysLeafPtr)
+		if err != nil {
+			return false, page.LeafLogPtr{}, false
+		}
+		if !ok {
+			var scratch [page.PageSize]byte
+			data, _, err = vr.ReadLeafLogPageUnsafeTo(sysLeafPtr, scratch[:0])
+			if err != nil {
+				return false, page.LeafLogPtr{}, false
+			}
+		}
+		eligible := len(data) == page.PageSize && ordinaryRawSystemLeafEligible(node.NewNodeView(data))
+		if lease != nil {
+			lease.ReleaseLeafLogPageView()
+		}
+		if !eligible {
+			return false, page.LeafLogPtr{}, false
+		}
+		hasSysLeafPtr = true
+	default:
+		return false, page.LeafLogPtr{}, false
 	}
 	image, err = idx.pager.Get(user)
 	if err != nil {
-		return false
+		return false, page.LeafLogPtr{}, false
 	}
 	rootNode := node.NewNodeView(image)
 	kind := rootNode.Type()
-	return kind == page.PageTypeLeaf || kind == page.PageTypeInternal
+	if kind != page.PageTypeLeaf && kind != page.PageTypeInternal {
+		return false, page.LeafLogPtr{}, false
+	}
+	return true, sysLeafPtr, hasSysLeafPtr
+}
+
+func ordinaryRawSystemLeafEligible(n node.Node) bool {
+	if n.Type() != page.PageTypeLeaf {
+		return false
+	}
+	count := n.Count()
+	for i := uint16(0); i < count; i++ {
+		key, flags, err := n.GetLeafKeyFlagsView(i)
+		if err != nil {
+			return false
+		}
+		if flags&node.FlagPointer != 0 {
+			return false
+		}
+		if bytes.HasPrefix(key, collectionRootDescriptorPrefixBytes) || bytes.HasPrefix(key, collectionRootOverlayDescriptorPrefixBytes) {
+			return false
+		}
+	}
+	return true
 }
 
 func (db *DB) captureOrdinaryRawCensus(snapshot *Snapshot, candidate *candidateValueLogRefCountsV1) error {
-	if !db.indexOuterLeavesInValueLog || !ordinaryRawRootEligible(snapshot.idx, snapshot.state.RootPageID, snapshot.state.SystemRootPageID) {
+	if !db.indexOuterLeavesInValueLog {
+		return nil
+	}
+	eligible, sysLeafPtr, hasSysLeafPtr := db.ordinaryRawRootEligibleWithReader(snapshot.idx, snapshot.state.RootPageID, snapshot.state.SystemRootPageID, &snapshot.reader)
+	if !eligible {
 		return nil
 	}
 	counts := valueLogRefCounts{metadata: db.valueLogIdentityPins.MetadataOwner()}
@@ -47,6 +140,15 @@ func (db *DB) captureOrdinaryRawCensus(snapshot *Snapshot, candidate *candidateV
 		}
 		return counts.set(id, n+1)
 	})
+	if err == nil && hasSysLeafPtr {
+		id := sysLeafPtr.ValueLogFileID()
+		n := counts.get(id)
+		if n == ^uint64(0) {
+			err = errors.New("raw leaf census overflow")
+		} else {
+			err = counts.set(id, n+1)
+		}
+	}
 	if err != nil {
 		counts.close()
 		return err
@@ -57,7 +159,11 @@ func (db *DB) captureOrdinaryRawCensus(snapshot *Snapshot, candidate *candidateV
 }
 
 func (db *DB) projectOrdinaryRawReferences(idx *indexGen, next page.MetaPageBody, delta *valueLogRefDelta, candidate *candidateValueLogRefCountsV1) (map[uint32]struct{}, bool, error) {
-	if candidate == nil || delta == nil || !delta.rawExact || delta.rawIndexID != idx.id || delta.rawOutput != next.UserRootPageID || !ordinaryRawRootEligible(idx, next.UserRootPageID, next.SystemRootPageID) {
+	if candidate == nil || delta == nil || !delta.rawExact || delta.rawIndexID != idx.id || delta.rawOutput != next.UserRootPageID {
+		return nil, false, nil
+	}
+	eligible, sysLeafPtr, hasSysLeafPtr := db.ordinaryRawRootEligibleWithReader(idx, next.UserRootPageID, next.SystemRootPageID, nil)
+	if !eligible {
 		return nil, false, nil
 	}
 	tracker := db.valueLogRefTracker
@@ -71,13 +177,14 @@ func (db *DB) projectOrdinaryRawReferences(idx *indexGen, next page.MetaPageBody
 		tracker.mu.RUnlock()
 		// Registration proves ownership, not reachability: a cached COW
 		// producer need not retain a created-segment inventory after registering
-		// rotations. Bootstrap from the exact receipt only when BOTH roots of
-		// its predecessor are provably empty. Read the predecessor before taking
-		// the tracker lock, preserving the publication lock order.
+		// rotations. Bootstrap from the exact receipt only when the predecessor
+		// user root is provably empty and its system root is unchanged and eligible.
+		// Read the predecessor before taking the tracker lock, preserving the
+		// publication lock order.
 		db.mu.RLock()
 		previous := db.meta
 		db.mu.RUnlock()
-		if previous.CommitSeq != next.CommitSeq-1 || previous.UserRootPageID != delta.rawInput || previous.SystemRootPageID != next.SystemRootPageID || !ordinaryRawRootEligible(idx, previous.UserRootPageID, previous.SystemRootPageID) {
+		if previous.CommitSeq != next.CommitSeq-1 || previous.UserRootPageID != delta.rawInput || previous.SystemRootPageID != next.SystemRootPageID {
 			return nil, false, nil
 		}
 		image, err := idx.pager.Get(previous.UserRootPageID)
@@ -96,12 +203,15 @@ func (db *DB) projectOrdinaryRawReferences(idx *indexGen, next page.MetaPageBody
 		}
 	}
 	// A valid ordinary census clones its predecessor. The empty-root proof
-	// above instead contributes exactly zero edges, without changing rawValid
-	// or any live tracker state before publication succeeds.
+	// above instead contributes zero user edges plus any single-leaf system root
+	// edge, without changing rawValid or any live tracker state before
+	// publication succeeds.
 	raw := valueLogRefCounts{metadata: tracker.metadata}
 	var err error
 	if valid {
 		raw, err = tracker.rawCounts.clone()
+	} else if hasSysLeafPtr {
+		err = raw.set(sysLeafPtr.ValueLogFileID(), 1)
 	}
 	if err != nil {
 		tracker.mu.RUnlock()

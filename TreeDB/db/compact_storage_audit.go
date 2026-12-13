@@ -464,14 +464,21 @@ func (db *DB) scanCompactStorageAudit(ctx context.Context, in *compactStorageAud
 	if in == nil {
 		return compactStorageAuditRaw{}, fmt.Errorf("compact storage audit: missing input")
 	}
-	result, err := db.maintenanceReachabilityScan(ctx, in.snap, maintenanceReachabilityScanOptions{
-		CountMetadata: db.valueLogIdentityPins.MetadataOwner(),
-		Collectors: maintenanceReachabilityValueLogRefCounts |
-			maintenanceReachabilityValueLogLiveBytes |
-			maintenanceReachabilityLeafGenerationTotals,
+	scanOpts := maintenanceReachabilityScanOptions{
+		Collectors:             maintenanceReachabilityLeafGenerationTotals,
 		ProtectedRootIDs:       in.protectedRootIDs,
 		ProtectedSystemRootIDs: in.protectedSystemRootIDs,
-	})
+	}
+	var vlogSet *valuelog.Set
+	if in.snap != nil && in.snap.state != nil {
+		vlogSet = in.snap.state.ValueLogSet
+	}
+	if db.hasOrdinaryValueLogSegments(vlogSet) {
+		scanOpts.CountMetadata = db.valueLogIdentityPins.MetadataOwner()
+		scanOpts.Collectors |= maintenanceReachabilityValueLogRefCounts |
+			maintenanceReachabilityValueLogLiveBytes
+	}
+	result, err := db.maintenanceReachabilityScan(ctx, in.snap, scanOpts)
 	raw := compactStorageAuditRaw{
 		countRecords: result.countRecords.take(),
 		compactStorageAuditCachedRaw: compactStorageAuditCachedRaw{

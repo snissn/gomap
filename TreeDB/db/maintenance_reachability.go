@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
@@ -997,7 +999,34 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 	result.counters.SharedScans = 1
+	runMaintenanceReachabilityScanHook(result)
 	return result, nil
+}
+
+var maintenanceReachabilityScanHook struct {
+	mu sync.Mutex
+	fn func(result maintenanceReachabilityResult)
+}
+
+func runMaintenanceReachabilityScanHook(result maintenanceReachabilityResult) {
+	maintenanceReachabilityScanHook.mu.Lock()
+	fn := maintenanceReachabilityScanHook.fn
+	maintenanceReachabilityScanHook.mu.Unlock()
+	if fn != nil {
+		fn(result)
+	}
+}
+
+func setMaintenanceReachabilityScanHookForTesting(fn func(result maintenanceReachabilityResult)) func() {
+	maintenanceReachabilityScanHook.mu.Lock()
+	prev := maintenanceReachabilityScanHook.fn
+	maintenanceReachabilityScanHook.fn = fn
+	maintenanceReachabilityScanHook.mu.Unlock()
+	return func() {
+		maintenanceReachabilityScanHook.mu.Lock()
+		maintenanceReachabilityScanHook.fn = prev
+		maintenanceReachabilityScanHook.mu.Unlock()
+	}
 }
 
 // CollectRetainedValueLogLiveIDs returns all value-log and non-primary leaf-log
@@ -1035,8 +1064,12 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 				return refs, RetainedValueLogLiveIDScanStats{FromTracker: true}, nil
 			}
 		}
+		collectors := maintenanceReachabilityLeafFileIDs
+		if db.hasOrdinaryValueLogSegments(snap.state.ValueLogSet) {
+			collectors |= maintenanceReachabilityValueLogRefCounts
+		}
 		res, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
-			Collectors:                maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityLeafFileIDs,
+			Collectors:                collectors,
 			ProtectedRootIDs:          protectedRootIDs,
 			ProtectedSystemRootIDs:    protectedSystemRootIDs,
 			ProjectProtectedValueLog:  true,
@@ -1076,4 +1109,45 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 		return nil, RetainedValueLogLiveIDScanStats{}, err
 	}
 	return live, stats, nil
+}
+
+// hasOrdinaryValueLogSegments reports whether any ordinary (non-leaf)
+// value-log segments exist in the captured ValueLogSet or on disk in
+// value_vlog/. Fails closed (returns true) on unexpected directory read errors.
+func (db *DB) hasOrdinaryValueLogSegments(set *valuelog.Set) bool {
+	if db == nil {
+		return true
+	}
+	if set != nil {
+		for id, file := range set.Files {
+			if file != nil && !db.isLeafLogValueFile(id, file) {
+				return true
+			}
+		}
+	} else if db.valueLogManager != nil {
+		if current := db.valueLogManager.CurrentSetNoRefresh(); current != nil {
+			defer db.valueLogManager.Release(current)
+			for id, file := range current.Files {
+				if file != nil && !db.isLeafLogValueFile(id, file) {
+					return true
+				}
+			}
+		}
+	}
+	if db.dir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(ValueLogDirPath(db.dir))
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(entry.Name(), ".log") {
+			return true
+		}
+	}
+	return false
 }

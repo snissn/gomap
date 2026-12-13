@@ -705,6 +705,7 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		}
 		return db.rebindCandidateValueLogSetWithLimitsV1(snapshot, limits)
 	}
+	owner := db.valueLogIdentityPins.MetadataOwner()
 	// Raw outer-leaf pointers can be discovered without dereferencing their
 	// segments. Register those exact canonical files first so an unreported but
 	// valid producer segment remains readable during the full closure scan.
@@ -713,41 +714,71 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		return nil, err
 	}
 	// Pointer projection exposes the exact value-log IDs in the primary roots
-	// without reading their records. This must precede descriptor decoding: a
-	// collection root descriptor can itself be pointer-backed by a canonical
-	// segment that an external producer has not registered with the manager.
-	if err := registerValuePointers(primaryRootIDs); err != nil {
+	// without reading their records. Running with CountMetadata on the primary
+	// frontier computes countRecords in a single pass when all referenced
+	// segments are already registered; if an external producer wrote an
+	// unregistered segment, ErrFileNotFound triggers the registration fallback
+	// before descriptor decoding.
+	var result maintenanceReachabilityResult
+	defer func() {
+		result.countRecords.close()
+	}()
+	havePrimaryResult := false
+	result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
+		Collectors:      maintenanceReachabilityValueLogRefCounts,
+		CountMetadata:   owner,
+		ExplicitRootIDs: primaryRootIDs,
+	})
+	if err == nil {
+		havePrimaryResult = true
+		for fileID := range result.valueLogReferencedSegments {
+			references[fileID] = struct{}{}
+		}
+		if err := db.requireDurableValueLogReferencesRegisteredV1(references); err != nil {
+			return nil, err
+		}
+		if err := db.rebindCandidateValueLogSetWithLimitsV1(snapshot, limits); err != nil {
+			return nil, err
+		}
+	} else if errors.Is(err, valuelog.ErrFileNotFound) {
+		if regErr := registerValuePointers(primaryRootIDs); regErr != nil {
+			return nil, regErr
+		}
+	} else {
 		return nil, err
 	}
 	roots, _, err := maintenanceReachabilityRoots(context.Background(), snapshot, nil, nil, false, false)
 	if err != nil {
 		return nil, err
 	}
-	// System descriptors may expose collection/vector roots that have their own
-	// raw outer leaves. Register that second bounded frontier before projecting
-	// value pointers inside any of those leaves.
 	rootIDs := maintenanceRootIDs(roots)
-	if err := registerOuterLeaves(rootIDs); err != nil {
-		return nil, err
-	}
-	owner := db.valueLogIdentityPins.MetadataOwner()
-	result, err := db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
-		Collectors:    maintenanceReachabilityValueLogRefCounts,
-		CountMetadata: owner,
-	})
-	if errors.Is(err, valuelog.ErrFileNotFound) {
-		if regErr := registerValuePointers(rootIDs); regErr != nil {
-			return nil, regErr
+	if !(havePrimaryResult && rootIDSetsEqual(primaryRootIDs, rootIDs)) {
+		result.countRecords.close()
+		// System descriptors may expose collection/vector roots that have their own
+		// raw outer leaves. Register that second bounded frontier before projecting
+		// value pointers inside any of those leaves.
+		if !rootIDSetsEqual(primaryRootIDs, rootIDs) {
+			if err := registerOuterLeaves(rootIDs); err != nil {
+				return nil, err
+			}
 		}
 		result, err = db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
 			Collectors:    maintenanceReachabilityValueLogRefCounts,
 			CountMetadata: owner,
 		})
+		if errors.Is(err, valuelog.ErrFileNotFound) {
+			if regErr := registerValuePointers(rootIDs); regErr != nil {
+				return nil, regErr
+			}
+			result, err = db.maintenanceReachabilityScan(context.Background(), snapshot, maintenanceReachabilityScanOptions{
+				Collectors:    maintenanceReachabilityValueLogRefCounts,
+				CountMetadata: owner,
+			})
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer result.countRecords.close()
 	for fileID := range result.valueLogReferencedSegments {
 		references[fileID] = struct{}{}
 	}
@@ -771,6 +802,28 @@ func (db *DB) scanCandidateExternalReferencesWithCountsAndLimitsV1(snapshot *Sna
 		}
 	}
 	return references, nil
+}
+
+func rootIDSetsEqual(a, b []uint64) bool {
+	contains := func(list []uint64, target uint64) bool {
+		for _, id := range list {
+			if id == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, id := range a {
+		if id != 0 && !contains(b, id) {
+			return false
+		}
+	}
+	for _, id := range b {
+		if id != 0 && !contains(a, id) {
+			return false
+		}
+	}
+	return true
 }
 
 // rebindCandidateValueLogSetV1 refreshes only a private candidate snapshot

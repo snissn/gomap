@@ -579,3 +579,125 @@ func BenchmarkMaintenanceReachability(b *testing.B) {
 		}
 	})
 }
+
+func TestCompactStorageAuditAndRetainedLiveIDsSkipOuterLeavesWithoutOrdinaryValueLog(t *testing.T) {
+	db, leafLog := openLeafGenerationGCTestDB(t)
+
+	// Write enough inline keys across two leaf generations so outer leaves exist
+	// in leaf_vlog/, while value_vlog/ has ZERO ordinary value-log segments.
+	writeLeafGenerationKeys(t, db, "gen1", 1024, 'a')
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "gen2", 512, 'b')
+
+	ctx := context.Background()
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	wantLeaf, err := db.scanLeafGenerationLiveStats(ctx, snap)
+	if closeErr := snap.Close(); closeErr != nil {
+		t.Fatalf("close snapshot: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("scanLeafGenerationLiveStats: %v", err)
+	}
+	if len(wantLeaf.Generations) == 0 {
+		t.Fatalf("expected non-empty leaf generation live stats")
+	}
+
+	// 1. scanCompactStorageAudit must not decompress/scan outer leaves when no
+	// ordinary value_vlog segments exist, while still computing exact
+	// leafGenerationLive totals from internal nodes.
+	var auditOuterLeafRecords int64
+	var auditScanCalls int
+	restore := setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+		auditScanCalls++
+		auditOuterLeafRecords += res.outerLeafRecords
+	})
+	in, err := db.acquireCompactStorageAuditInput(CompactStorageOptions{})
+	if err != nil {
+		restore()
+		t.Fatalf("acquireCompactStorageAuditInput: %v", err)
+	}
+	raw, err := db.scanCompactStorageAudit(ctx, in)
+	raw.countRecords.close()
+	in.close()
+	restore()
+	if err != nil {
+		t.Fatalf("scanCompactStorageAudit: %v", err)
+	}
+	if auditScanCalls != 1 {
+		t.Fatalf("scanCompactStorageAudit scan calls=%d want 1", auditScanCalls)
+	}
+	if auditOuterLeafRecords != 0 {
+		t.Fatalf("scanCompactStorageAudit outerLeafRecords=%d want 0 when value_vlog has zero ordinary segments", auditOuterLeafRecords)
+	}
+	if !reflect.DeepEqual(raw.leafGenerationLive, wantLeaf) {
+		t.Fatalf("scanCompactStorageAudit leafGenerationLive mismatch: got=%+v want=%+v", raw.leafGenerationLive, wantLeaf)
+	}
+
+	// 2. CollectRetainedValueLogLiveIDs must also skip outer leaf decompression
+	// when no ordinary value_vlog segments exist.
+	liveIDs, stats, err := db.CollectRetainedValueLogLiveIDs(ctx, nil)
+	if err != nil {
+		t.Fatalf("CollectRetainedValueLogLiveIDs: %v", err)
+	}
+	if stats.OuterLeafRecords != 0 || stats.OuterLeafBytes != 0 {
+		t.Fatalf("CollectRetainedValueLogLiveIDs scanned outer leaves (records=%d bytes=%d), want 0", stats.OuterLeafRecords, stats.OuterLeafBytes)
+	}
+	if len(liveIDs) != 0 {
+		t.Fatalf("expected 0 retained ordinary live IDs, got %v", liveIDs)
+	}
+
+	// 3. Once an ordinary value-log segment exists in value_vlog/, outer leaves
+	// MUST be scanned again (fail-closed).
+	ptr := appendPointersInNewSegment(t, db.dir, 0, 1, 610_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("ordinary-vlog-segment|"), 32)
+	})[0]
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := db.NewBatch().(*Batch)
+	if err := b.SetPointer([]byte("ordinary/ptr"), ptr); err != nil {
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	closeNoErr(t, b)
+
+	auditOuterLeafRecords = 0
+	restore = setMaintenanceReachabilityScanHookForTesting(func(res maintenanceReachabilityResult) {
+		auditOuterLeafRecords += res.outerLeafRecords
+	})
+	in2, err := db.acquireCompactStorageAuditInput(CompactStorageOptions{})
+	if err != nil {
+		restore()
+		t.Fatalf("acquireCompactStorageAuditInput after ordinary vlog: %v", err)
+	}
+	raw2, err := db.scanCompactStorageAudit(ctx, in2)
+	raw2.countRecords.close()
+	in2.close()
+	restore()
+	if err != nil {
+		t.Fatalf("scanCompactStorageAudit after ordinary vlog: %v", err)
+	}
+	if auditOuterLeafRecords == 0 {
+		t.Fatalf("expected outer leaves to be scanned once ordinary value_vlog segment exists")
+	}
+	if _, ok := raw2.valueLogReferencedSegments[ptr.FileID]; !ok {
+		t.Fatalf("expected ordinary file %d in audit references %v", ptr.FileID, raw2.valueLogReferencedSegments)
+	}
+	liveIDs2, stats2, err := db.CollectRetainedValueLogLiveIDs(ctx, nil)
+	if err != nil {
+		t.Fatalf("CollectRetainedValueLogLiveIDs after ordinary vlog: %v", err)
+	}
+	if stats2.OuterLeafRecords == 0 {
+		t.Fatalf("expected CollectRetainedValueLogLiveIDs to scan outer leaves when ordinary value_vlog exists")
+	}
+	if _, ok := liveIDs2[ptr.FileID]; !ok {
+		t.Fatalf("expected ordinary file %d in retained live IDs %v", ptr.FileID, liveIDs2)
+	}
+}
