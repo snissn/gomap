@@ -497,10 +497,14 @@ func (w *COWWriter) l1AllowsMergeWithExtra(nextL1Count, batchLen int) bool {
 	}
 	limits := w.generation.budget.limits
 	budgetCap := min(limits.MaxInFlightBytes, limits.MaxGenerationBytes) / 4
-	// Account for up to cowDeltaL0MaxEntries + 1 more keys arriving before L1
-	// is next flushed to the B-tree, so the eventual Path-3 flush cannot spike
-	// past budgetCap.
-	flushOps := w.bulkCount() + nextL1Count + cowDeltaL0BatchMaxEntries + 1
+	// Account for up to cowDeltaL0BatchMaxEntries plus the largest forcing write
+	// arriving before L1 is next flushed to the B-tree, so the eventual Path-3
+	// flush cannot spike past budgetCap.
+	forcingOps := 1
+	if w.private.Len() >= cowDeltaBatchMinTreeEntries {
+		forcingOps = cowDeltaBatchMaxEntries
+	}
+	flushOps := w.bulkCount() + nextL1Count + cowDeltaL0BatchMaxEntries + forcingOps
 	logicalAfter := w.private.Len() + w.deltaAdded + batchLen + cowDeltaL0BatchMaxEntries
 	h := cowMaximumHeight(logicalAfter)
 	if ph := w.private.Height(); ph > h {

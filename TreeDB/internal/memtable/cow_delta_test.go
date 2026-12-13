@@ -1655,13 +1655,15 @@ func BenchmarkCOWWriterPrepareSmallBatch16(b *testing.B) {
 		if i > 0 && i%512 == 0 {
 			b.StopTimer()
 			ret := cur.Release()
+			cur = nil
 			ret.Drain()
 			ret = writer.Close()
 			ret.Drain()
-			writer, err = NewCOWWriter(budget)
-			if err != nil {
-				b.Fatalf("NewCOWWriter: %v", err)
+			nextWriter, werr := NewCOWWriter(budget)
+			if werr != nil {
+				b.Fatalf("NewCOWWriter: %v", werr)
 			}
+			writer = nextWriter
 			prep, err = writer.Prepare(seed, COWPrepareOptions{})
 			if err != nil {
 				b.Fatalf("seed Prepare: %v", err)

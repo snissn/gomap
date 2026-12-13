@@ -13,20 +13,27 @@ finite limits, refusal, recovery and lifetime obligations.
 
 `NewCOWWriter` owns a degree-32 (`cowBTreeDegree = 32`) `cowbtree` private map,
 a two-level immutable sorted front buffer on raw non-ordered writers (`L0` of up
-to `cowDeltaL0MaxEntries` entries, backed by a chunked sorted `L1` of up to
-`cowDeltaL1MaxEntries` entries gated by a deterministic budget cap), and one
+to `cowDeltaL0MaxEntries` entries for singletons and up to `cowDeltaL0BatchMaxEntries`
+(64) entries for small sorted non-delete batches, backed by a chunked sorted `L1`
+of up to `cowDeltaL1MaxEntries` entries gated by a deterministic budget cap), and one
 source generation. `Prepare` first validates and reserves the complete
 allocation charge. For single-op raw non-remove, resource-free updates while
 `L0` has capacity (or overwrites a key in `L0`), `Prepare` shares the sealed
 `cowbtree` and `L1` headers and allocates only a `COWRoot` plus either a
 pre-charged write-once append-tail `L0` backing (shared with `[:k:k]`
 full-slice-expression isolation on strictly-ascending inserts) or an
-exact-capacity immutable `L0` slice. When `L0` fills on a new key and the deterministic budget
-gate permits, `Prepare` merges `L0` and the new entry into a new immutable `L1`
-copying only the outer chunk slice and touched/split chunks, resetting `L0` to
-`nil` while still sharing `cowbtree`. When `L1` reaches its cap or budget gate,
-or on any multi-key batch, physical `Remove`, resource-bearing preparation, or
-ordered writer, `Prepare` forks the sealed private header via `ForkImmutable`,
+exact-capacity immutable `L0` slice. Similarly, for small strictly sorted
+non-delete, resource-free batches (`2..cowDeltaBatchMaxEntries`, i.e. 2–63 keys)
+once the private B-tree has at least `cowDeltaBatchMinTreeEntries` (256) entries,
+`Prepare` merges `L0` and the batch into an exact-capacity `L0` slice (up to
+`cowDeltaL0BatchMaxEntries` = 64 entries) or into `L1` (when within `cowDeltaL1MaxEntries`
+and the deterministic budget gate) without forking `cowbtree`. When `L0` fills on
+a new key and the deterministic budget gate permits, `Prepare` merges `L0` and the
+new entry into a new immutable `L1` copying only the outer chunk slice and
+touched/split chunks, resetting `L0` to `nil` while still sharing `cowbtree`.
+When `L1` reaches its cap or budget gate, or on any remaining multi-key batch
+outside the front-buffer / bulk-run fast paths, physical `Remove`, resource-bearing
+preparation, or ordered writer, `Prepare` forks the sealed private header via `ForkImmutable`,
 flushes `L1` then `L0` into it, copies accepted keys/values into owned immutable
 strings, applies the batch, seals the postimage in place via `SealOwned`, and
 resets both `L0` and `L1` to `nil` (single map header per flush preparation). `Remove` physically deletes a key;

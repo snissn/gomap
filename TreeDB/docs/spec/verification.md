@@ -382,6 +382,9 @@ refusal, owned-key replacement/removal, reads/ranges/cursor seeks and three-leve
 ordering in both default and `treedb_safe` builds. `BenchmarkCOWLargeKeyLookup`
 reports the safe-build rank-search cost and zero key-conversion allocations;
 [build-tag commands and scope](cow-memtable-ownership.md) bind the comparator.
+`TestCOWSmallBatchDeltaL0L1OracleAndBudget` covers small-batch (2–63 key) L0/L1
+front-buffer routing, singleton-after-batch L0 transitions, `Estimate` parity,
+`RawBatchPredictionUpperBound`, and L1 overflow flush to the main B-tree.
 
 ## Opt-in ordered logical MVCC qualification
 
