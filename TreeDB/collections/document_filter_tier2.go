@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"container/list"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -437,8 +438,188 @@ type compiledFieldPredicate struct {
 	regexLiteralPrefix    []byte
 	hasRegexLiteralPrefix bool
 	elemMatch             *compiledDocumentFilter
+	allPureStrings        bool
+	elemStrRangeFast      bool
+	elemStrRangeEmpty     bool
+	elemStrRangeHasLo     bool
+	elemStrRangeLoInc     bool
+	elemStrRangeLo        string
+	elemStrRangeHasHi     bool
+	elemStrRangeHiInc     bool
+	elemStrRangeHi        string
 	modDivisor            int64
 	modRemainder          int64
+}
+
+func compiledFieldValuesArePureStrings(vals []FieldValue) bool {
+	if len(vals) == 0 || len(vals) > 64 {
+		return false
+	}
+	for i := range vals {
+		if vals[i].Kind != FieldValueString {
+			return false
+		}
+	}
+	return true
+}
+
+func initCompiledElemMatchStringRange(dst *compiledFieldPredicate, sub *compiledDocumentFilter) {
+	if sub == nil || sub.requiresDocument || len(sub.or) > 0 || len(sub.nor) > 0 || sub.not != nil || len(sub.predicates) == 0 {
+		return
+	}
+	var hasLo, loInc, hasHi, hiInc bool
+	var lo, hi string
+	for i := range sub.predicates {
+		p := &sub.predicates[i]
+		if p.field != "" || p.value.Kind != FieldValueString {
+			return
+		}
+		s := p.value.Str
+		switch p.op {
+		case FilterOpGte:
+			if !hasLo || s > lo {
+				lo, hasLo, loInc = s, true, true
+			}
+		case FilterOpGt:
+			if !hasLo || s > lo || (s == lo && loInc) {
+				lo, hasLo, loInc = s, true, false
+			}
+		case FilterOpLte:
+			if !hasHi || s < hi {
+				hi, hasHi, hiInc = s, true, true
+			}
+		case FilterOpLt:
+			if !hasHi || s < hi || (s == hi && hiInc) {
+				hi, hasHi, hiInc = s, true, false
+			}
+		default:
+			return
+		}
+	}
+	if !hasLo && !hasHi {
+		return
+	}
+	dst.elemStrRangeFast = true
+	dst.elemStrRangeHasLo, dst.elemStrRangeLoInc, dst.elemStrRangeLo = hasLo, loInc, lo
+	dst.elemStrRangeHasHi, dst.elemStrRangeHiInc, dst.elemStrRangeHi = hasHi, hiInc, hi
+	if hasLo && hasHi {
+		if lo > hi || (lo == hi && (!loInc || !hiInc)) {
+			dst.elemStrRangeEmpty = true
+		}
+	}
+}
+
+func compiledPredicateEvalCost(op FilterOp) uint8 {
+	switch op {
+	case FilterOpAll, FilterOpElemMatch:
+		return 2
+	case FilterOpSize, FilterOpRegex:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// reorderCompiledTopLevelPredicates groups single-segment predicates by field
+// and orders cheap scalar groups (e.g. $mod, $eq, ranges) before expensive
+// array/regex groups ($size, $all, $elemMatch, $regex), keeping intra-field
+// predicates contiguous and ordered by op cost.
+func reorderCompiledTopLevelPredicates(preds []compiledFieldPredicate) {
+	n := len(preds)
+	if n <= 1 || n > 16 {
+		return
+	}
+	for i := range preds {
+		if !preds[i].isSingleSegment() {
+			return
+		}
+	}
+	type fieldGroup struct {
+		field   string
+		maxCost uint8
+	}
+	var groups [16]fieldGroup
+	nGroups := 0
+	for i := range preds {
+		f := preds[i].field
+		c := compiledPredicateEvalCost(preds[i].op)
+		found := -1
+		for g := 0; g < nGroups; g++ {
+			if groups[g].field == f {
+				found = g
+				break
+			}
+		}
+		if found >= 0 {
+			if c > groups[found].maxCost {
+				groups[found].maxCost = c
+			}
+		} else {
+			groups[nGroups] = fieldGroup{field: f, maxCost: c}
+			nGroups++
+		}
+	}
+	alreadyOrdered := true
+	for g := 1; g < nGroups; g++ {
+		if groups[g].maxCost < groups[g-1].maxCost {
+			alreadyOrdered = false
+			break
+		}
+	}
+	if alreadyOrdered {
+		for i := 1; i < n; i++ {
+			if preds[i].field == preds[i-1].field {
+				if compiledPredicateEvalCost(preds[i].op) < compiledPredicateEvalCost(preds[i-1].op) {
+					alreadyOrdered = false
+					break
+				}
+			} else {
+				for j := 0; j < i-1; j++ {
+					if preds[j].field == preds[i].field {
+						alreadyOrdered = false
+						break
+					}
+				}
+				if !alreadyOrdered {
+					break
+				}
+			}
+		}
+	}
+	if alreadyOrdered {
+		return
+	}
+	for g := 1; g < nGroups; g++ {
+		cur := groups[g]
+		j := g - 1
+		for j >= 0 && groups[j].maxCost > cur.maxCost {
+			groups[j+1] = groups[j]
+			j--
+		}
+		groups[j+1] = cur
+	}
+	var tmp [16]compiledFieldPredicate
+	out := tmp[:0]
+	for g := 0; g < nGroups; g++ {
+		f := groups[g].field
+		start := len(out)
+		for i := range preds {
+			if preds[i].field == f {
+				out = append(out, preds[i])
+			}
+		}
+		for i := start + 1; i < len(out); i++ {
+			cur := out[i]
+			curCost := compiledPredicateEvalCost(cur.op)
+			j := i - 1
+			for j >= start && compiledPredicateEvalCost(out[j].op) > curCost {
+				out[j+1] = out[j]
+				j--
+			}
+			out[j+1] = cur
+		}
+	}
+	copy(preds, out)
 }
 
 func (p *compiledFieldPredicate) pathSegments() []string {
@@ -545,6 +726,9 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 				if len(src.Values) > documentFilterMaxValues {
 					return nil, fmt.Errorf("collections: filter predicate[%d] values count %d exceeds max %d", i, len(src.Values), documentFilterMaxValues)
 				}
+				if src.Op == FilterOpAll {
+					dst.allPureStrings = compiledFieldValuesArePureStrings(src.Values)
+				}
 			case FilterOpExists:
 				if src.Value.Kind != FieldValueBool {
 					return nil, fmt.Errorf("collections: $exists predicate[%d] requires bool operand", i)
@@ -573,6 +757,7 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 					return nil, err
 				}
 				dst.elemMatch = sub
+				initCompiledElemMatchStringRange(dst, sub)
 			case FilterOpSize:
 				if src.Value.Kind != FieldValueInt32 && src.Value.Kind != FieldValueInt64 {
 					return nil, fmt.Errorf("collections: $size predicate[%d] requires integer operand", i)
@@ -614,6 +799,7 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 		}
 	}
 
+	reorderCompiledTopLevelPredicates(cf.predicates)
 	if len(cf.predicates) >= 1 && len(cf.predicates) <= 64 {
 		allTopLevel := true
 		for i := range cf.predicates {
@@ -703,10 +889,144 @@ func (p *compiledFieldPredicate) matchesMissingField() bool {
 
 // --- Compiled BSON Evaluation ---
 
+func bsonCoreValueLenFast(t bsoncore.Type, rem []byte) (int, bool) {
+	switch t {
+	case bsoncore.TypeInt32:
+		if len(rem) < 4 {
+			return 0, false
+		}
+		return 4, true
+	case bsoncore.TypeInt64, bsoncore.TypeDouble, bsoncore.TypeDateTime, bsoncore.TypeTimestamp:
+		if len(rem) < 8 {
+			return 0, false
+		}
+		return 8, true
+	case bsoncore.TypeString, bsoncore.TypeJavaScript, bsoncore.TypeSymbol:
+		if len(rem) < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 1 || 4+n > len(rem) || rem[4+n-1] != 0 {
+			return 0, false
+		}
+		return 4 + n, true
+	case bsoncore.TypeEmbeddedDocument, bsoncore.TypeArray:
+		if len(rem) < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 5 || n > len(rem) || rem[n-1] != 0 {
+			return 0, false
+		}
+		return n, true
+	case bsoncore.TypeBoolean:
+		if len(rem) < 1 {
+			return 0, false
+		}
+		return 1, true
+	case bsoncore.TypeNull, bsoncore.TypeUndefined, bsoncore.TypeMinKey, bsoncore.TypeMaxKey:
+		return 0, true
+	case bsoncore.TypeObjectID:
+		if len(rem) < 12 {
+			return 0, false
+		}
+		return 12, true
+	case bsoncore.TypeBinary:
+		if len(rem) < 5 {
+			return 0, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 0 || 5+n > len(rem) {
+			return 0, false
+		}
+		return 5 + n, true
+	case bsoncore.TypeDecimal128:
+		if len(rem) < 16 {
+			return 0, false
+		}
+		return 16, true
+	default:
+		_, tail, ok := bsoncore.ReadValue(rem, t)
+		if !ok {
+			return 0, false
+		}
+		return len(rem) - len(tail), true
+	}
+}
+
+func lookupTopLevelBSONCoreValue(doc bsoncore.Document, field string) (bsoncore.Value, bool) {
+	if len(doc) < 5 || strings.IndexByte(field, 0) >= 0 {
+		return bsoncore.Value{}, false
+	}
+	docLen := int(int32(binary.LittleEndian.Uint32(doc[:4])))
+	if docLen < 5 || docLen > len(doc) || doc[docLen-1] != 0 {
+		return bsoncore.Value{}, false
+	}
+	rem := []byte(doc[4 : docLen-1])
+	flen := len(field)
+	var firstByte byte
+	if flen > 0 {
+		firstByte = field[0]
+	}
+	for len(rem) > 0 {
+		if len(rem) < 2 {
+			return bsoncore.Value{}, false
+		}
+		t := bsoncore.Type(rem[0])
+		rem = rem[1:]
+		nul := -1
+		if flen > 0 && len(rem) > flen && rem[0] == firstByte && rem[flen] == 0 && string(rem[:flen]) == field {
+			nul = flen
+		} else {
+			lim := len(rem)
+			if lim > 12 {
+				lim = 12
+			}
+			for j := 0; j < lim; j++ {
+				if rem[j] == 0 {
+					nul = j
+					break
+				}
+			}
+			if nul < 0 {
+				nul = bytes.IndexByte(rem, 0)
+				if nul < 0 {
+					return bsoncore.Value{}, false
+				}
+			}
+		}
+		keyBytes := rem[:nul]
+		valRem := rem[nul+1:]
+		vlen, ok := bsonCoreValueLenFast(t, valRem)
+		if !ok {
+			return bsoncore.Value{}, false
+		}
+		if len(keyBytes) == flen && (flen == 0 || (keyBytes[0] == firstByte && string(keyBytes) == field)) {
+			return bsoncore.Value{Type: t, Data: valRem[:vlen]}, true
+		}
+		rem = valRem[vlen:]
+	}
+	return bsoncore.Value{}, false
+}
+
 func (cf *compiledDocumentFilter) matchBSON(doc bsoncore.Document) (bool, error) {
+	var lastField string
+	var lastVal bsoncore.Value
+	var lastFound bool
 	for i := range cf.predicates {
 		p := &cf.predicates[i]
-		val, found := lookupBSONPathSegs(doc, p.pathSegments())
+		var val bsoncore.Value
+		var found bool
+		if p.isSingleSegment() {
+			if i > 0 && p.field == lastField {
+				val, found = lastVal, lastFound
+			} else {
+				val, found = lookupTopLevelBSONCoreValue(doc, p.field)
+				lastField, lastVal, lastFound = p.field, val, found
+			}
+		} else {
+			val, found = lookupBSONPathSegs(doc, p.pathSegments())
+		}
 		if !found {
 			if !p.matchesMissingField() {
 				return false, nil
@@ -832,9 +1152,166 @@ func (cf *compiledDocumentFilter) matchBSONElement(elem bsoncore.Value) (bool, e
 	return true, nil
 }
 
+func bsonArrayContentsFast(arr []byte) ([]byte, bool) {
+	if len(arr) < 5 {
+		return nil, false
+	}
+	n := int(int32(binary.LittleEndian.Uint32(arr[:4])))
+	if n < 5 || n > len(arr) || arr[n-1] != 0 {
+		return nil, false
+	}
+	return arr[4 : n-1], true
+}
+
+func bsonArrayMatchesSizeFast(arr []byte, want int) (bool, error) {
+	rem, ok := bsonArrayContentsFast(arr)
+	if !ok {
+		return false, errors.New("collections: malformed BSON array")
+	}
+	count := 0
+	for len(rem) > 0 {
+		if len(rem) < 2 {
+			return false, errors.New("collections: malformed BSON array")
+		}
+		t := bsoncore.Type(rem[0])
+		rem = rem[1:]
+		var nul int
+		if rem[0] == 0 {
+			nul = 0
+		} else if len(rem) > 1 && rem[1] == 0 {
+			nul = 1
+		} else if len(rem) > 2 && rem[2] == 0 {
+			nul = 2
+		} else {
+			nul = bytes.IndexByte(rem, 0)
+			if nul < 0 {
+				return false, errors.New("collections: malformed BSON array")
+			}
+		}
+		valRem := rem[nul+1:]
+		vlen, ok := bsonCoreValueLenFast(t, valRem)
+		if !ok {
+			return false, errors.New("collections: malformed BSON array")
+		}
+		count++
+		if count > want {
+			return false, nil
+		}
+		rem = valRem[vlen:]
+	}
+	return count == want, nil
+}
+
+func bsonArrayMatchesAllPureStringsFast(arr []byte, targets []FieldValue) (bool, error) {
+	rem, ok := bsonArrayContentsFast(arr)
+	if !ok {
+		return false, errors.New("collections: malformed BSON array")
+	}
+	n := len(targets)
+	var wantMask uint64
+	if n == 64 {
+		wantMask = ^uint64(0)
+	} else {
+		wantMask = (uint64(1) << uint(n)) - 1
+	}
+	var matchedMask uint64
+	for len(rem) > 0 {
+		if len(rem) < 2 {
+			return false, errors.New("collections: malformed BSON array")
+		}
+		t := bsoncore.Type(rem[0])
+		rem = rem[1:]
+		var nul int
+		if rem[0] == 0 {
+			nul = 0
+		} else if len(rem) > 1 && rem[1] == 0 {
+			nul = 1
+		} else if len(rem) > 2 && rem[2] == 0 {
+			nul = 2
+		} else {
+			nul = bytes.IndexByte(rem, 0)
+			if nul < 0 {
+				return false, errors.New("collections: malformed BSON array")
+			}
+		}
+		valRem := rem[nul+1:]
+		vlen, ok := bsonCoreValueLenFast(t, valRem)
+		if !ok {
+			return false, errors.New("collections: malformed BSON array")
+		}
+		if t == bsoncore.TypeString {
+			sb := valRem[4 : vlen-1]
+			for j := range targets {
+				bit := uint64(1) << uint(j)
+				if matchedMask&bit != 0 {
+					continue
+				}
+				if len(sb) == len(targets[j].Str) && string(sb) == targets[j].Str {
+					matchedMask |= bit
+					if matchedMask == wantMask {
+						return true, nil
+					}
+				}
+			}
+		}
+		rem = valRem[vlen:]
+	}
+	return matchedMask == wantMask, nil
+}
+
+func (p *compiledFieldPredicate) matchBSONArrayElemStrRangeFast(arr []byte) (bool, error) {
+	rem, ok := bsonArrayContentsFast(arr)
+	if !ok {
+		return false, errors.New("collections: malformed BSON array")
+	}
+	if p.elemStrRangeEmpty {
+		return false, nil
+	}
+	for len(rem) > 0 {
+		if len(rem) < 2 {
+			return false, errors.New("collections: malformed BSON array")
+		}
+		t := bsoncore.Type(rem[0])
+		rem = rem[1:]
+		var nul int
+		if rem[0] == 0 {
+			nul = 0
+		} else if len(rem) > 1 && rem[1] == 0 {
+			nul = 1
+		} else if len(rem) > 2 && rem[2] == 0 {
+			nul = 2
+		} else {
+			nul = bytes.IndexByte(rem, 0)
+			if nul < 0 {
+				return false, errors.New("collections: malformed BSON array")
+			}
+		}
+		valRem := rem[nul+1:]
+		vlen, ok := bsonCoreValueLenFast(t, valRem)
+		if !ok {
+			return false, errors.New("collections: malformed BSON array")
+		}
+		if t == bsoncore.TypeString {
+			s := string(valRem[4 : vlen-1])
+			okLo := !p.elemStrRangeHasLo || (p.elemStrRangeLoInc && s >= p.elemStrRangeLo) || (!p.elemStrRangeLoInc && s > p.elemStrRangeLo)
+			if okLo {
+				okHi := !p.elemStrRangeHasHi || (p.elemStrRangeHiInc && s <= p.elemStrRangeHi) || (!p.elemStrRangeHiInc && s < p.elemStrRangeHi)
+				if okHi {
+					return true, nil
+				}
+			}
+		}
+		rem = valRem[vlen:]
+	}
+	return false, nil
+}
+
 func lookupBSONPathSegs(doc bsoncore.Document, segs []string) (bsoncore.Value, bool) {
 	if len(segs) == 0 {
 		return bsoncore.Value{}, false
+	}
+	if len(segs) == 1 {
+		return lookupTopLevelBSONCoreValue(doc, segs[0])
 	}
 	val, err := doc.LookupErr(segs...)
 	if err != nil || val.Type == 0 {
@@ -986,17 +1463,13 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 		if val.Type != bsoncore.TypeArray {
 			return false, nil
 		}
-		count := 0
-		if err := iterateBSONArray(val.Data, func(_ bsoncore.Value) (bool, error) {
-			count++
-			return count <= p.sizeVal, nil
-		}); err != nil {
-			return false, err
-		}
-		return count == p.sizeVal, nil
+		return bsonArrayMatchesSizeFast(val.Data, p.sizeVal)
 	case FilterOpElemMatch:
 		if val.Type != bsoncore.TypeArray {
 			return false, nil
+		}
+		if p.elemStrRangeFast {
+			return p.matchBSONArrayElemStrRangeFast(val.Data)
 		}
 		matched := false
 		if err := iterateBSONArray(val.Data, func(el bsoncore.Value) (bool, error) {
@@ -1023,6 +1496,9 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 				return err == nil && cmp == 0, nil
 			}
 			return false, nil
+		}
+		if p.allPureStrings {
+			return bsonArrayMatchesAllPureStringsFast(val.Data, p.values)
 		}
 		for _, target := range p.values {
 			found := false
