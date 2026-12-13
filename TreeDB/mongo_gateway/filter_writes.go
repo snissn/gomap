@@ -2,8 +2,10 @@ package mongogateway
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -636,6 +638,414 @@ func (s *Server) selectMongoFilterWriteKeysBorrowedScan(col *collections.Collect
 	}
 }
 
+type rawBSONSetIncOpKind uint8
+
+const (
+	rawBSONOpSet rawBSONSetIncOpKind = iota
+	rawBSONOpInc
+)
+
+type rawBSONSetIncField struct {
+	key        string
+	op         rawBSONSetIncOpKind
+	value      bson.RawValue
+	incInt64   int64
+	incFloat64 float64
+}
+
+type rawBSONSetIncPlan struct {
+	fields      []rawBSONSetIncField
+	fieldIndex  map[string]int
+	appendSlack int
+}
+
+type rawBSONSameShapePatch struct {
+	offset   int
+	fieldIdx int
+	incLen   uint8
+	incVal   [8]byte
+}
+
+func isUnconditionalFindPlan(plan findPlan) bool {
+	return len(plan.predicates) == 0 && len(plan.orBranches) == 0 && len(plan.norBranches) == 0
+}
+
+func mongoFilterUpdateManyCanUseBSONSetBatch(format collections.DocumentFormat, update mongoUpdateItem) bool {
+	return format == collections.DocumentFormatBSON &&
+		isUnconditionalFindPlan(update.plan) &&
+		len(update.elemMatchPreds) == 0 &&
+		update.pureSet &&
+		update.bsonSetFieldsOK &&
+		len(update.bsonSetFields) > 0 &&
+		!mongoUpdateItemNeedsNestingValidation(update)
+}
+
+func buildRawBSONSetIncPlan(update mongoUpdateItem) (rawBSONSetIncPlan, bool) {
+	if len(update.elemMatchPreds) != 0 {
+		return rawBSONSetIncPlan{}, false
+	}
+	var fields []rawBSONSetIncField
+	appendSlack := 0
+	if update.pureSet {
+		if !update.bsonSetFieldsOK || len(update.bsonSetFields) == 0 || mongoUpdateItemNeedsNestingValidation(update) {
+			return rawBSONSetIncPlan{}, false
+		}
+		fields = make([]rawBSONSetIncField, 0, len(update.bsonSetFields))
+		for _, f := range update.bsonSetFields {
+			if f.Key == "" || f.Key == "_id" || strings.Contains(f.Key, ".") {
+				return rawBSONSetIncPlan{}, false
+			}
+			appendSlack += 1 + len(f.Key) + 1 + len(f.Value.Value)
+			fields = append(fields, rawBSONSetIncField{
+				key:   f.Key,
+				op:    rawBSONOpSet,
+				value: f.Value,
+			})
+		}
+	} else {
+		m := update.mutation
+		if len(m.replace) != 0 || len(m.positional) != 0 ||
+			len(m.setOnInsert) != 0 || len(m.unset) != 0 ||
+			len(m.push) != 0 || len(m.addToSet) != 0 ||
+			len(m.min) != 0 || len(m.max) != 0 || len(m.mul) != 0 ||
+			len(m.currentDate) != 0 || len(m.rename) != 0 ||
+			len(m.pop) != 0 || len(m.pull) != 0 || len(m.pullAll) != 0 {
+			return rawBSONSetIncPlan{}, false
+		}
+		total := len(m.set) + len(m.inc)
+		if total == 0 {
+			return rawBSONSetIncPlan{}, false
+		}
+		fields = make([]rawBSONSetIncField, 0, total)
+		for _, f := range m.set {
+			if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") || !mongoBSONSetFieldFitsResultNesting(f.value) {
+				return rawBSONSetIncPlan{}, false
+			}
+			appendSlack += 1 + len(f.name) + 1 + len(f.value.Value)
+			fields = append(fields, rawBSONSetIncField{
+				key:   f.name,
+				op:    rawBSONOpSet,
+				value: f.value,
+			})
+		}
+		for _, f := range m.inc {
+			if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") {
+				return rawBSONSetIncPlan{}, false
+			}
+			var incI64 int64
+			var incF64 float64
+			switch f.value.Type {
+			case bson.TypeInt32:
+				n, ok := f.value.Int32OK()
+				if !ok {
+					return rawBSONSetIncPlan{}, false
+				}
+				incI64 = int64(n)
+				incF64 = float64(n)
+			case bson.TypeInt64:
+				n, ok := f.value.Int64OK()
+				if !ok {
+					return rawBSONSetIncPlan{}, false
+				}
+				incI64 = n
+				incF64 = float64(n)
+			case bson.TypeDouble:
+				d, ok := f.value.DoubleOK()
+				if !ok {
+					return rawBSONSetIncPlan{}, false
+				}
+				incF64 = d
+			default:
+				return rawBSONSetIncPlan{}, false
+			}
+			appendSlack += 1 + len(f.name) + 1 + 8
+			fields = append(fields, rawBSONSetIncField{
+				key:        f.name,
+				op:         rawBSONOpInc,
+				value:      f.value,
+				incInt64:   incI64,
+				incFloat64: incF64,
+			})
+		}
+	}
+	var fieldIndex map[string]int
+	if len(fields) > 8 {
+		fieldIndex = make(map[string]int, len(fields))
+		for i := range fields {
+			fieldIndex[fields[i].key] = i
+		}
+	}
+	return rawBSONSetIncPlan{
+		fields:      fields,
+		fieldIndex:  fieldIndex,
+		appendSlack: appendSlack,
+	}, true
+}
+
+func (p *rawBSONSetIncPlan) lookup(key []byte) int {
+	if p.fieldIndex != nil {
+		if idx, ok := p.fieldIndex[string(key)]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range p.fields {
+		if string(key) == p.fields[i].key {
+			return i
+		}
+	}
+	return -1
+}
+
+func rawBSONIncrement(curType bson.Type, curVal []byte, f *rawBSONSetIncField, buf *[8]byte) (bson.Type, []byte, bool, error) {
+	if curType != bson.TypeInt32 && curType != bson.TypeInt64 && curType != bson.TypeDouble {
+		return 0, nil, false, errors.New("Mongo gateway $inc target must be numeric and not null")
+	}
+	if curType == bson.TypeDouble || f.value.Type == bson.TypeDouble {
+		var a float64
+		switch curType {
+		case bson.TypeDouble:
+			a = math.Float64frombits(binary.LittleEndian.Uint64(curVal))
+		case bson.TypeInt64:
+			a = float64(int64(binary.LittleEndian.Uint64(curVal)))
+		default:
+			a = float64(int32(binary.LittleEndian.Uint32(curVal)))
+		}
+		binary.LittleEndian.PutUint64(buf[:8], math.Float64bits(a+f.incFloat64))
+		changed := curType != bson.TypeDouble || !bytes.Equal(curVal, buf[:8])
+		return bson.TypeDouble, buf[:8], changed, nil
+	}
+	var a int64
+	if curType == bson.TypeInt64 {
+		a = int64(binary.LittleEndian.Uint64(curVal))
+	} else {
+		a = int64(int32(binary.LittleEndian.Uint32(curVal)))
+	}
+	b := f.incInt64
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, nil, false, errors.New("Mongo gateway $inc overflow")
+	}
+	sum := a + b
+	if curType == bson.TypeInt32 && f.value.Type == bson.TypeInt32 && sum >= math.MinInt32 && sum <= math.MaxInt32 {
+		binary.LittleEndian.PutUint32(buf[:4], uint32(int32(sum)))
+		changed := !bytes.Equal(curVal, buf[:4])
+		return bson.TypeInt32, buf[:4], changed, nil
+	}
+	binary.LittleEndian.PutUint64(buf[:8], uint64(sum))
+	changed := curType != bson.TypeInt64 || !bytes.Equal(curVal, buf[:8])
+	return bson.TypeInt64, buf[:8], changed, nil
+}
+
+// applyRawBSONSetInc applies a pure top-level $set/$inc plan directly to a
+// validated raw BSON document without generic bson.D decode/marshal overhead.
+// When all modified fields retain their BSON type and byte length, it copies
+// stored once and patches the updated value bytes in place.
+func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, bool, error) {
+	size := len(stored)
+	var usedInline [8]bool
+	used := usedInline[:]
+	if len(plan.fields) > len(usedInline) {
+		used = make([]bool, len(plan.fields))
+	} else {
+		used = used[:len(plan.fields)]
+	}
+	var patchesInline [8]rawBSONSameShapePatch
+	patchCount := 0
+	sameShape := true
+	changed := false
+	sawID := false
+
+	rem := stored[4 : size-1]
+	for len(rem) > 0 {
+		elemStart := size - 1 - len(rem)
+		elemType := bson.Type(rem[0])
+		afterType := rem[1:]
+		nul := bytes.IndexByte(afterType, 0)
+		if nul < 0 {
+			return nil, false, true, nil
+		}
+		elemKey := afterType[:nul]
+		valRem := afterType[nul+1:]
+		vlen, ok := rawBSONValueLenFast(elemType, valRem)
+		if !ok {
+			return nil, false, true, nil
+		}
+		valData := valRem[:vlen]
+		rem = valRem[vlen:]
+
+		if !sawID && len(elemKey) == 3 && elemKey[0] == '_' && elemKey[1] == 'i' && elemKey[2] == 'd' {
+			sawID = true
+		}
+		fieldIdx := plan.lookup(elemKey)
+		if fieldIdx < 0 {
+			continue
+		}
+		used[fieldIdx] = true
+		f := &plan.fields[fieldIdx]
+		var (
+			nextType     bson.Type
+			nextVal      []byte
+			fieldChanged bool
+			incBuf       [8]byte
+		)
+		if f.op == rawBSONOpSet {
+			nextType = f.value.Type
+			nextVal = f.value.Value
+			fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+		} else {
+			var incErr error
+			nextType, nextVal, fieldChanged, incErr = rawBSONIncrement(elemType, valData, f, &incBuf)
+			if incErr != nil {
+				return nil, false, false, incErr
+			}
+		}
+		if !fieldChanged {
+			continue
+		}
+		changed = true
+		if sameShape && nextType == elemType && len(nextVal) == len(valData) && patchCount < len(patchesInline) {
+			p := rawBSONSameShapePatch{
+				offset:   elemStart + 1 + nul + 1,
+				fieldIdx: fieldIdx,
+			}
+			if f.op == rawBSONOpInc {
+				p.incLen = uint8(len(nextVal))
+				copy(p.incVal[:], nextVal)
+			}
+			patchesInline[patchCount] = p
+			patchCount++
+		} else {
+			sameShape = false
+		}
+	}
+	if !sawID {
+		return nil, false, true, nil
+	}
+	hasAppends := false
+	for _, u := range used {
+		if !u {
+			hasAppends = true
+			changed = true
+			sameShape = false
+			break
+		}
+	}
+	if !changed {
+		return nil, false, false, nil
+	}
+	if sameShape {
+		out := make([]byte, size)
+		copy(out, stored)
+		for i := 0; i < patchCount; i++ {
+			p := &patchesInline[i]
+			if p.incLen != 0 {
+				copy(out[p.offset:p.offset+int(p.incLen)], p.incVal[:p.incLen])
+			} else {
+				v := plan.fields[p.fieldIdx].value.Value
+				copy(out[p.offset:p.offset+len(v)], v)
+			}
+		}
+		return out, true, false, nil
+	}
+	out := make([]byte, 4, size+plan.appendSlack)
+	rem = stored[4 : size-1]
+	for len(rem) > 0 {
+		elemType := bson.Type(rem[0])
+		afterType := rem[1:]
+		nul := bytes.IndexByte(afterType, 0)
+		elemKey := afterType[:nul]
+		valRem := afterType[nul+1:]
+		vlen, _ := rawBSONValueLenFast(elemType, valRem)
+		elemTotalLen := 1 + nul + 1 + vlen
+		elemBytes := rem[:elemTotalLen]
+		valData := valRem[:vlen]
+		rem = rem[elemTotalLen:]
+
+		fieldIdx := plan.lookup(elemKey)
+		if fieldIdx < 0 {
+			out = append(out, elemBytes...)
+			continue
+		}
+		f := &plan.fields[fieldIdx]
+		if f.op == rawBSONOpSet {
+			out = append(out, byte(f.value.Type))
+			out = append(out, elemKey...)
+			out = append(out, 0)
+			out = append(out, f.value.Value...)
+		} else {
+			var incBuf [8]byte
+			nextType, nextVal, _, _ := rawBSONIncrement(elemType, valData, f, &incBuf)
+			out = append(out, byte(nextType))
+			out = append(out, elemKey...)
+			out = append(out, 0)
+			out = append(out, nextVal...)
+		}
+	}
+	if hasAppends {
+		for i := range plan.fields {
+			if used[i] {
+				continue
+			}
+			f := &plan.fields[i]
+			out = append(out, byte(f.value.Type))
+			out = append(out, f.key...)
+			out = append(out, 0)
+			out = append(out, f.value.Value...)
+		}
+	}
+	out = append(out, 0)
+	binary.LittleEndian.PutUint32(out[:4], uint32(len(out)))
+	return out, true, false, nil
+}
+
+type mongoFilterUpdateManyState struct {
+	col              *collections.Collection
+	format           collections.DocumentFormat
+	materializer     *collections.StoredDocumentJSONMaterializer
+	update           mongoUpdateItem
+	unconditional    bool
+	fastPlan         rawBSONSetIncPlan
+	hasFastPlan      bool
+	chunk            [][]byte
+	predicateMatched []bool
+}
+
+func (st *mongoFilterUpdateManyState) updateDoc(key []byte, stored []byte, predMatched *bool) ([]byte, bool, error) {
+	resetMongoFilterWriteAttempt(predMatched)
+	var raw wire.Document
+	if st.format == collections.DocumentFormatBSON {
+		if err := validateStoredBSONFrame(stored); err != nil {
+			return nil, false, err
+		}
+		raw = wire.Document(stored)
+	} else {
+		var matchErr error
+		raw, matchErr = storedDocumentToBSONWithFormat(st.col, st.format, st.materializer, stored)
+		if matchErr != nil {
+			return nil, false, matchErr
+		}
+	}
+	if !st.unconditional {
+		match, matchErr := documentMatchesPlan(raw, st.update.plan)
+		if matchErr != nil || !match {
+			return nil, false, matchErr
+		}
+	}
+	*predMatched = true
+	if st.hasFastPlan {
+		updated, changed, fallback, err := applyRawBSONSetInc(stored, &st.fastPlan)
+		if err != nil {
+			return nil, false, fmt.Errorf("updates[%d]: %w", st.update.index, err)
+		}
+		if !fallback {
+			return updated, changed, nil
+		}
+	}
+	item := st.update
+	item.multi, item.exactID, item.key = false, false, key
+	return applyMongoUpdateToStoredDocument(st.col, st.materializer, item, stored)
+}
+
 // runMongoFilterUpdateMany selects matching document keys (using a secondary
 // index when eligible, or a borrowed collection scan otherwise), then applies
 // bounded batched updates that recheck the original predicate inside each
@@ -668,17 +1078,109 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	if s.filterWriteSelectedHook != nil {
 		s.filterWriteSelectedHook()
 	}
-	materializer, err := storedDocumentMaterializerForCollection(col)
-	if err != nil {
-		return 0, 0, false, err
+	var materializer *collections.StoredDocumentJSONMaterializer
+	if format != collections.DocumentFormatBSON {
+		materializer, err = storedDocumentMaterializerForCollection(col)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if materializer != nil {
+			defer func() { _ = materializer.Close() }()
+		}
 	}
-	if materializer != nil {
-		defer func() { _ = materializer.Close() }()
+
+	var fastPlan rawBSONSetIncPlan
+	hasFastPlan := false
+	if format == collections.DocumentFormatBSON {
+		fastPlan, hasFastPlan = buildRawBSONSetIncPlan(update)
 	}
+	state := &mongoFilterUpdateManyState{
+		col:           col,
+		format:        format,
+		materializer:  materializer,
+		update:        update,
+		unconditional: isUnconditionalFindPlan(update.plan),
+		fastPlan:      fastPlan,
+		hasFastPlan:   hasFastPlan,
+	}
+
 	var matched, modified int32
+	runSequentialChunk := func(chunk [][]byte) error {
+		for _, key := range chunk {
+			if deadlineErr := update.budget.checkDeadline(); deadlineErr != nil {
+				return deadlineErr
+			}
+			predMatched := false
+			matchedOne, modifiedOne, seqErr := col.Update(key, func(stored []byte) ([]byte, bool, error) {
+				return state.updateDoc(key, stored, &predMatched)
+			})
+			if seqErr != nil {
+				return seqErr
+			}
+			reconcileMongoFilterWriteOutcome(&predMatched, matchedOne)
+			if predMatched {
+				matched++
+			}
+			if modifiedOne {
+				modified++
+			}
+		}
+		return nil
+	}
+
 	chunkCap := min(len(keys), mongoFilterUpdateManyChunkSize)
+	if mongoFilterUpdateManyCanUseBSONSetBatch(format, update) {
+		bsonSetItems := make([]collections.BSONSetUpdateBatchItem, chunkCap)
+		for offset := 0; offset < len(keys); offset += mongoFilterUpdateManyChunkSize {
+			if err := update.budget.checkDeadline(); err != nil {
+				return matched, modified, false, err
+			}
+			end := min(offset+mongoFilterUpdateManyChunkSize, len(keys))
+			chunk := keys[offset:end]
+			n := len(chunk)
+			for i, key := range chunk {
+				bsonSetItems[i] = collections.BSONSetUpdateBatchItem{
+					DocumentID: key,
+					Fields:     update.bsonSetFields,
+				}
+			}
+			results, batched, batchErr := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(bsonSetItems[:n])
+			if !batched && batchErr == nil {
+				if seqErr := runSequentialChunk(chunk); seqErr != nil {
+					return matched, modified, false, seqErr
+				}
+				continue
+			}
+			if batchErr != nil {
+				journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
+				if n > 1 && !journalCompleted && !errors.Is(batchErr, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(batchErr) {
+					if seqErr := runSequentialChunk(chunk); seqErr != nil {
+						return matched, modified, false, seqErr
+					}
+					continue
+				}
+				return matched, modified, false, batchErr
+			}
+			for _, res := range results {
+				if res.Matched {
+					matched++
+				}
+				if res.Modified {
+					modified++
+				}
+			}
+		}
+		return matched, modified, false, nil
+	}
+
+	state.predicateMatched = make([]bool, chunkCap)
 	chunkItems := make([]collections.UpdateBatchItem, chunkCap)
-	predicateMatched := make([]bool, chunkCap)
+	for i := 0; i < chunkCap; i++ {
+		idx := i
+		chunkItems[idx].Update = func(stored []byte) ([]byte, bool, error) {
+			return state.updateDoc(state.chunk[idx], stored, &state.predicateMatched[idx])
+		}
+	}
 	for offset := 0; offset < len(keys); offset += mongoFilterUpdateManyChunkSize {
 		if err := update.budget.checkDeadline(); err != nil {
 			return matched, modified, false, err
@@ -686,61 +1188,10 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 		end := min(offset+mongoFilterUpdateManyChunkSize, len(keys))
 		chunk := keys[offset:end]
 		n := len(chunk)
-		clear(predicateMatched[:n])
+		state.chunk = chunk
+		clear(state.predicateMatched[:n])
 		for i, key := range chunk {
-			idx := i
-			item := update
-			item.multi, item.exactID, item.key = false, false, key
-			chunkItems[idx] = collections.UpdateBatchItem{
-				DocumentID: key,
-				Update: func(stored []byte) ([]byte, bool, error) {
-					resetMongoFilterWriteAttempt(&predicateMatched[idx])
-					raw, matchErr := storedDocumentToBSONWithFormat(col, format, materializer, stored)
-					if matchErr != nil {
-						return nil, false, matchErr
-					}
-					match, matchErr := documentMatchesPlan(raw, update.plan)
-					if matchErr != nil || !match {
-						return nil, false, matchErr
-					}
-					predicateMatched[idx] = true
-					return applyMongoUpdateToStoredDocument(col, materializer, item, stored)
-				},
-			}
-		}
-		runSequentialChunk := func() error {
-			for _, key := range chunk {
-				if deadlineErr := update.budget.checkDeadline(); deadlineErr != nil {
-					return deadlineErr
-				}
-				item := update
-				item.multi, item.exactID, item.key = false, false, key
-				predMatched := false
-				matchedOne, modifiedOne, seqErr := col.Update(key, func(stored []byte) ([]byte, bool, error) {
-					resetMongoFilterWriteAttempt(&predMatched)
-					raw, matchErr := storedDocumentToBSONWithFormat(col, format, materializer, stored)
-					if matchErr != nil {
-						return nil, false, matchErr
-					}
-					match, matchErr := documentMatchesPlan(raw, update.plan)
-					if matchErr != nil || !match {
-						return nil, false, matchErr
-					}
-					predMatched = true
-					return applyMongoUpdateToStoredDocument(col, materializer, item, stored)
-				})
-				if seqErr != nil {
-					return seqErr
-				}
-				reconcileMongoFilterWriteOutcome(&predMatched, matchedOne)
-				if predMatched {
-					matched++
-				}
-				if modifiedOne {
-					modified++
-				}
-			}
-			return nil
+			chunkItems[i].DocumentID = key
 		}
 
 		results, batched, err := col.UpdateBatchIfNoSecondaryUniqueIndexChanges(chunkItems[:n])
@@ -749,7 +1200,7 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 			// sequential conditional updates rather than UpdateBatch so a
 			// unique key shift (e.g. doc1 x:1->2 while doc2 still holds x:2)
 			// preserves sequential duplicate-key semantics.
-			if seqErr := runSequentialChunk(); seqErr != nil {
+			if seqErr := runSequentialChunk(chunk); seqErr != nil {
 				return matched, modified, false, seqErr
 			}
 			continue
@@ -762,7 +1213,7 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 			// and matched/modified counts match sequential semantics.
 			journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
 			if n > 1 && !journalCompleted && !errors.Is(err, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(err) {
-				if seqErr := runSequentialChunk(); seqErr != nil {
+				if seqErr := runSequentialChunk(chunk); seqErr != nil {
 					return matched, modified, false, seqErr
 				}
 				continue
@@ -770,8 +1221,8 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 			return matched, modified, false, err
 		}
 		for i, res := range results {
-			reconcileMongoFilterWriteOutcome(&predicateMatched[i], res.Matched)
-			if predicateMatched[i] {
+			reconcileMongoFilterWriteOutcome(&state.predicateMatched[i], res.Matched)
+			if state.predicateMatched[i] {
 				matched++
 			}
 			if res.Modified {
