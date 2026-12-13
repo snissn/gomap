@@ -107,6 +107,7 @@ var (
 	compactAfterRun                 = flag.Bool("compact-after-run", false, "Invoke kvstore.Compactor on all capable DBs after the benchmark run and report before/after disk usage and compaction time")
 	isolateDBProcesses              = flag.Bool("isolate-db-processes", false, "Run each selected DB in an isolated child process and merge results into one combined summary")
 	isolatedResultJSON              = flag.String("isolated-result-json", "", "Internal: write single-DB BenchRun JSON payload to this path")
+	settleBeforeDB                  = flag.Duration("settle-before-db", 10*time.Second, "With -isolate-db-processes: before each DB's child process, sync(2) and wait this long, so the filesystem has finished with the previous DB's deleted files (freeing them made the next DB's fsyncs stall); 0 disables")
 )
 
 var explicitFlags = map[string]bool{}

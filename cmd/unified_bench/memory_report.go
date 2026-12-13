@@ -760,6 +760,7 @@ func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, er
 		return BenchRun{}, fmt.Errorf("isolate-db-processes: resolve executable: %w", err)
 	}
 	return runIsolatedDBBenchmarksWithRunner(cfg, parentArgs, func(dbName string, childArgs []string, _ string) error {
+		settleFilesystem(*settleBeforeDB)
 		fmt.Fprintf(os.Stderr, "[isolate-db-processes] running %s in isolated child process...\n", dbName)
 		cmd := exec.Command(exe, childArgs...)
 		var stdoutBuf bytes.Buffer
@@ -774,6 +775,22 @@ func runIsolatedDBBenchmarks(cfg BenchConfig, parentArgs []string) (BenchRun, er
 		}
 		return nil
 	})
+}
+
+// settleFilesystem syncs all filesystems and waits d. This dramatically
+// reduces the test cross-talk/the variance in benchmark timing
+// caused by the filesystem (e.g. ext4)
+// still doing work from the big cleanup invoked when the previous DB's
+// directory is deleted; while the filesystem is still freeing it,
+// the next DB's fsyncs wait behind that work: on ext4, a durable batch
+// write measured about a third slower for its first few seconds.
+func settleFilesystem(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[isolate-db-processes] sync and settle %v before the next DB...\n", d)
+	syncFilesystems()
+	time.Sleep(d)
 }
 
 func runIsolatedDBBenchmarksWithRunner(cfg BenchConfig, parentArgs []string, runChild func(dbName string, childArgs []string, resultPath string) error) (BenchRun, error) {
