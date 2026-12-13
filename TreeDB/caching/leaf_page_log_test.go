@@ -930,3 +930,174 @@ func TestCachingLeafPageLogLanes_FlushSyncCloseTouchAllLanes(t *testing.T) {
 		t.Fatalf("db Close: %v", err)
 	}
 }
+
+func TestCachingLeafPageLogSmallBlockBatchPreparesOffLock(t *testing.T) {
+	db, captured, dir := openCachingLeafPageLogLaneTestDB(t)
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
+
+	db.valueLogCompressionMode = uint8(vlogCompressionBlock)
+	db.valueLogBlockCodec = valuelog.BlockCodecZSTD
+	db.flushApplyConcurrency = 1
+
+	// Fan out across 16 worker lanes and verify lock-free fast-path lookups
+	// return identical lane pointers.
+	lanes := make([]*lane, 16)
+	for i := 0; i < 16; i++ {
+		lanes[i] = db.leafLogAppendLaneForWorkerIndex(i)
+		if lanes[i] == nil {
+			t.Fatalf("leafLogAppendLaneForWorkerIndex(%d) returned nil", i)
+		}
+		if got := db.leafLogAppendLaneForWorkerIndex(i); got != lanes[i] {
+			t.Fatalf("leafLogAppendLaneForWorkerIndex(%d) second lookup mismatch", i)
+		}
+		if !db.isLeafLogAppendLane(lanes[i]) {
+			t.Fatalf("isLeafLogAppendLane(lane %d) = false, want true", i)
+		}
+	}
+
+	// Small 2-record (< 128 KiB) outer-leaf block-ZSTD batch must prepare
+	// off-lock via prepareAppendFrames rather than deferring compression into
+	// l.vlogMu.Lock().
+	records := []valuelog.Record{
+		{RID: 1, Value: testLeafPageBytes("small-prep-0")},
+		{RID: 2, Value: testLeafPageBytes("small-prep-1")},
+	}
+	rawBytes := len(records[0].Value) + len(records[1].Value)
+	prepared, _, err := db.prepareAppendFrames(
+		lanes[1],
+		0,
+		nil,
+		records,
+		8,
+		0,
+		rawBytes,
+		vlogWriteBlock,
+		false,
+		valuelog.BlockCodecZSTD,
+		0,
+		0,
+		0,
+		time.Time{},
+	)
+	if err != nil {
+		t.Fatalf("prepareAppendFrames(small leaf block batch): %v", err)
+	}
+	if len(prepared) != 1 {
+		releasePreparedDictFrames(prepared)
+		putVlogPreparedFrames(prepared)
+		t.Fatalf("expected 1 off-lock prepared frame for 2-page outer-leaf block batch, got %d", len(prepared))
+	}
+	releasePreparedDictFrames(prepared)
+	putVlogPreparedFrames(prepared)
+
+	// Verify both single-page and 2-page appends on a multi-lane leaf log
+	// succeed with off-lock block-ZSTD prep even when flushApplyConcurrency <= 1
+	// and remain readable after flush.
+	provider, ok := captured.leafLog.(backenddb.LeafPageLogLaneProvider)
+	if !ok {
+		t.Fatalf("expected LeafPageLogLaneProvider, got %T", captured.leafLog)
+	}
+	lane3, ok := provider.LeafPageLogLane(3)
+	if !ok || lane3 == nil {
+		t.Fatal("LeafPageLogLane(3) unavailable")
+	}
+	batcher, ok := lane3.(backenddb.LeafPageBatchLog)
+	if !ok {
+		t.Fatalf("expected LeafPageBatchLog on lane3, got %T", lane3)
+	}
+
+	if !db.leafLogAppendConcurrentOffLockPrep() {
+		t.Fatalf("expected leafLogAppendConcurrentOffLockPrep()=true for multi-lane outer-leaf log with flushApplyConcurrency=%d", db.flushApplyConcurrency)
+	}
+
+	p0 := testLeafPageBytes("offlock-single-0")
+	p1 := testLeafPageBytes("offlock-batch-1")
+	p2 := testLeafPageBytes("offlock-batch-2")
+
+	preparedOne, _, err := db.prepareAppendFrameOne(
+		99,
+		p0,
+		vlogWriteBlock,
+		valuelog.BlockCodecZSTD,
+		0,
+		0,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("prepareAppendFrameOne(leaf, block): %v", err)
+	}
+	if preparedOne.bodyBuf == nil || preparedOne.stats.Records != 1 {
+		releasePreparedDictFrame(&preparedOne)
+		t.Fatalf("expected 1 off-lock prepared single-page frame, got bodyBuf=%v records=%d", preparedOne.bodyBuf != nil, preparedOne.stats.Records)
+	}
+	releasePreparedDictFrame(&preparedOne)
+
+	beforeFrames := db.flushApplyLeafLogAppendFrames.Load()
+	beforeRecords := db.flushApplyLeafLogAppendRecords.Load()
+	ptr0, err := lane3.AppendLeafPage(p0)
+	if err != nil {
+		t.Fatalf("AppendLeafPage: %v", err)
+	}
+	ptrs, err := batcher.AppendLeafPages([][]byte{p1, p2})
+	if err != nil {
+		t.Fatalf("AppendLeafPages: %v", err)
+	}
+	if len(ptrs) != 2 {
+		t.Fatalf("AppendLeafPages returned %d ptrs, want 2", len(ptrs))
+	}
+	if gotFrames := db.flushApplyLeafLogAppendFrames.Load() - beforeFrames; gotFrames != 2 {
+		t.Fatalf("expected 2 appended leaf-log frames (1 single + 1 2-page batch), got %d", gotFrames)
+	}
+	if gotRecords := db.flushApplyLeafLogAppendRecords.Load() - beforeRecords; gotRecords != 3 {
+		t.Fatalf("expected 3 appended leaf-log records, got %d", gotRecords)
+	}
+	if err := captured.leafLog.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	dbClosed = true
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close cached db: %v", err)
+	}
+
+	backend2, err := backenddb.Open(backenddb.Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen backend: %v", err)
+	}
+	reopened, err := Open(dir, backend2, Options{
+		IndexOuterLeavesInValueLog: true,
+		FlushApplyConcurrency:      1,
+		RelaxedSync:                true,
+		AllowUnsafe:                true,
+	})
+	if err != nil {
+		_ = backend2.Close()
+		t.Fatalf("reopen cache: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	checks := []struct {
+		ptr  page.LeafLogPtr
+		want []byte
+	}{
+		{ptr: ptr0, want: p0},
+		{ptr: ptrs[0], want: p1},
+		{ptr: ptrs[1], want: p2},
+	}
+	for i, tc := range checks {
+		got, err := reopened.ReadValueLogRecord(tc.ptr.ValuePtr())
+		if err != nil {
+			t.Fatalf("reopen ReadValueLogRecord[%d]: %v", i, err)
+		}
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("reopen page[%d] mismatch", i)
+		}
+	}
+}

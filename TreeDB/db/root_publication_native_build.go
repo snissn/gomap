@@ -17,7 +17,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/tree"
 )
 
-const nativeOrderedRootMaxLeafLanes = 8
+const nativeOrderedRootMaxLeafLanes = 16
 
 func nativeOrderedRootLeafLaneLimit() int {
 	return min(max(1, runtime.GOMAXPROCS(0)), nativeOrderedRootMaxLeafLanes)
