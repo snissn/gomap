@@ -14,13 +14,13 @@ import (
 	"unsafe"
 
 	"github.com/minio/minlz"
+	"github.com/pierrec/lz4/v4"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
-	"github.com/snissn/lz4/v4"
 )
 
 var (

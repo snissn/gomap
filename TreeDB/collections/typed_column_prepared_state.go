@@ -8,13 +8,13 @@ import (
 	"time"
 
 	"github.com/minio/minlz"
+	"github.com/pierrec/lz4/v4"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/columnlayout"
 	"github.com/snissn/gomap/TreeDB/internal/columnsemantics"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/internal/typedkernel"
-	"github.com/snissn/lz4/v4"
 )
 
 const maxTypedColumnPreparedCompressedDictionarySectionRawBytes = 256 << 20

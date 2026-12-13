@@ -13,6 +13,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.8.0
+	github.com/glycerine/yogadb v0.22.2
 	github.com/hashicorp/go-msgpack/v2 v2.1.2
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.3.1
@@ -22,9 +23,9 @@ require (
 	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/parquet-go/parquet-go v0.33.0
+	github.com/pierrec/lz4/v4 v4.1.36-0.20261212211254-8812da3e29e4
 	github.com/snissn/compress v1.20.5-snissn.1
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2
-	github.com/snissn/lz4/v4 v4.1.36-snissn.1
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tidwall/btree v1.8.1
 	github.com/tidwall/buntdb v1.3.2
@@ -77,7 +78,6 @@ require (
 	github.com/glycerine/idem v0.20.7 // indirect
 	github.com/glycerine/one_tree_rwmut v1.0.0 // indirect
 	github.com/glycerine/vfs v0.4.2 // indirect
-	github.com/glycerine/yogadb v0.22.2 // indirect
 	github.com/go-errors/errors v1.5.1 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
@@ -99,7 +99,6 @@ require (
 	github.com/matttproud/golang_protobuf_extensions v1.0.4 // indirect
 	github.com/parquet-go/bitpack v1.1.1 // indirect
 	github.com/parquet-go/jsonlite v1.5.7 // indirect
-	github.com/pierrec/lz4/v4 v4.1.33 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/client_golang v1.15.0 // indirect
