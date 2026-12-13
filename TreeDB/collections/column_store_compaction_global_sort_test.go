@@ -496,8 +496,16 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 			nonEmptyBuckets: 96,
 			maxProcs:        8,
 			autoTotalBudget: 2 * GiB,
-			wantWorkers:     4,
-			wantPerWorker:   defaultGlobalSortMergeMemoryBudgetBytes,
+			wantWorkers:     8,
+			wantPerWorker:   256 * MiB,
+		},
+		{
+			name:            "auto_16GiB_16c_96buckets",
+			nonEmptyBuckets: 96,
+			maxProcs:        16,
+			autoTotalBudget: 4 * GiB,
+			wantWorkers:     globalSortMergeMaxBucketWorkers,
+			wantPerWorker:   (4 * GiB) / int64(globalSortMergeMaxBucketWorkers),
 		},
 		{
 			name:            "auto_tight_gomemlimit_clamps_to_1",
@@ -524,12 +532,20 @@ func TestResolveGlobalSortMergeBucketWorkersAndBudget(t *testing.T) {
 			wantPerWorker:     64 * MiB,
 		},
 		{
-			name:              "explicit_512MiB_splits_across_6_workers",
+			name:              "explicit_512MiB_splits_across_8_workers",
 			explicitMemBudget: 512 * MiB,
 			nonEmptyBuckets:   10,
 			maxProcs:          16,
-			wantWorkers:       6,
-			wantPerWorker:     (512 * MiB) / 6,
+			wantWorkers:       8,
+			wantPerWorker:     64 * MiB,
+		},
+		{
+			name:              "explicit_1GiB_scales_to_max_bucket_workers",
+			explicitMemBudget: 1 * GiB,
+			nonEmptyBuckets:   24,
+			maxProcs:          16,
+			wantWorkers:       globalSortMergeMaxBucketWorkers,
+			wantPerWorker:     (1 * GiB) / int64(globalSortMergeMaxBucketWorkers),
 		},
 		{
 			name:            "override_clamped_by_nonEmptyBuckets",
@@ -1063,6 +1079,420 @@ func TestGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanup(t *testing.T) {
 			if count != numBatches*rowsPerBatch {
 				t.Fatalf("post-abort row count=%d want %d", count, numBatches*rowsPerBatch)
 			}
+		})
+	}
+}
+
+func TestI6FastCompactResolveScatterWorkers(t *testing.T) {
+	const MiB = int64(1 << 20)
+	const GiB = int64(1 << 30)
+
+	cases := []struct {
+		name              string
+		explicitMemBudget int64
+		numParts          int
+		maxProcs          int
+		workersOverride   int
+		autoTotalBudget   int64
+		wantWorkers       int
+	}{
+		{
+			name:            "auto_29GiB_16c_64parts",
+			numParts:        64,
+			maxProcs:        16,
+			autoTotalBudget: 7 * GiB,
+			wantWorkers:     globalSortMaxWorkers,
+		},
+		{
+			name:            "auto_8GiB_8c_64parts",
+			numParts:        64,
+			maxProcs:        8,
+			autoTotalBudget: 2 * GiB,
+			wantWorkers:     8,
+		},
+		{
+			name:            "auto_tight_gomemlimit_clamps_to_1",
+			numParts:        64,
+			maxProcs:        16,
+			autoTotalBudget: 200 * MiB,
+			wantWorkers:     1,
+		},
+		{
+			name:              "explicit_4KiB_clamps_to_1",
+			explicitMemBudget: 4 << 10,
+			numParts:          32,
+			maxProcs:          16,
+			wantWorkers:       1,
+		},
+		{
+			name:              "explicit_128MiB_clamps_to_2",
+			explicitMemBudget: 128 * MiB,
+			numParts:          32,
+			maxProcs:          16,
+			wantWorkers:       2,
+		},
+		{
+			name:              "explicit_1GiB_scales_to_max",
+			explicitMemBudget: 1 * GiB,
+			numParts:          32,
+			maxProcs:          16,
+			wantWorkers:       globalSortMaxWorkers,
+		},
+		{
+			name:            "capped_by_numParts",
+			numParts:        3,
+			maxProcs:        16,
+			autoTotalBudget: 7 * GiB,
+			wantWorkers:     3,
+		},
+		{
+			name:            "override_capped_by_numParts",
+			numParts:        5,
+			maxProcs:        16,
+			workersOverride: 8,
+			autoTotalBudget: 7 * GiB,
+			wantWorkers:     5,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveGlobalSortScatterWorkersWithInputs(
+				tc.explicitMemBudget,
+				tc.numParts,
+				tc.maxProcs,
+				tc.workersOverride,
+				tc.autoTotalBudget,
+			)
+			if got != tc.wantWorkers {
+				t.Fatalf("resolveGlobalSortScatterWorkersWithInputs()=%d want %d", got, tc.wantWorkers)
+			}
+		})
+	}
+}
+
+func i6FastCompactCreateMultiTypeCollection(t testing.TB, mgr *CollectionManager, name string, omitPK bool) *Collection {
+	t.Helper()
+	cols := []ColumnStoreColumn{
+		{Name: "KeyID", Path: "KeyID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Region", Path: "Region", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Seq", Path: "Seq", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "I32", Path: "I32", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
+		{Name: "U32", Path: "U32", ValueType: ColumnStoreValueUint32, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Score", Path: "Score", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Ratio", Path: "Ratio", ValueType: ColumnStoreValueFloat32, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Active", Path: "Active", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart},
+		{Name: "OptInt", Path: "OptInt", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "OptFlag", Path: "OptFlag", ValueType: ColumnStoreValueBool, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Tag", Path: "Tag", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "Note", Path: "Note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	meta := &CollectionMeta{
+		Name: name,
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     omitPK,
+				Columns:                 cols,
+				SortKey:                 []ColumnSortKey{{Column: "KeyID"}, {Column: "Region"}, {Column: "Seq"}},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	return col
+}
+
+func i6FastCompactSeedMultiTypeBatches(t testing.TB, col *Collection, numBatches, rowsPerBatch int) {
+	t.Helper()
+	regions := []string{"us-east", "us-west", "eu-central", "ap-south", "sa-east", "ca-central"}
+	seq := 0
+	for b := 0; b < numBatches; b++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		for i := 0; i < rowsPerBatch; i++ {
+			kid := int64((i*11+b*3)%200 + 1)
+			reg := regions[(b+i)%len(regions)]
+			uSeq := int64(seq*17 + 1)
+			i32 := int32((seq % 5000) - 2500)
+			u32 := uint32(seq * 7)
+			score := float64(seq%1000) * 0.25
+			ratio := float32(seq%100) * 0.125
+			active := seq%2 == 0
+			tag := fmt.Sprintf("tag-%03d", seq%37)
+			docObj := map[string]any{
+				"KeyID":  kid,
+				"Region": reg,
+				"Seq":    uSeq,
+				"I32":    i32,
+				"U32":    u32,
+				"Score":  score,
+				"Ratio":  ratio,
+				"Active": active,
+				"Tag":    tag,
+			}
+			switch seq % 3 {
+			case 0:
+				docObj["OptInt"] = int64(seq * 3)
+				docObj["OptFlag"] = seq%6 == 0
+				docObj["Note"] = fmt.Sprintf("note-%02d", seq%13)
+			case 1:
+				docObj["OptInt"] = nil
+				docObj["OptFlag"] = nil
+				docObj["Note"] = nil
+			case 2:
+				// Leave nullable fields omitted (missing) to exercise default bitmaps.
+			}
+			raw, err := json.Marshal(docObj)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			ids[i] = []byte(fmt.Sprintf("mt-%06d", seq))
+			docs[i] = raw
+			seq++
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch %d: %v", b, err)
+		}
+	}
+}
+
+func TestI6FastCompactMultiTypeParityAndParallelScatter(t *testing.T) {
+	ctx := context.Background()
+
+	type rowSnap struct {
+		keyID      int64
+		region     string
+		seq        int64
+		i32        int32
+		u32        uint32
+		score      float64
+		ratio      float32
+		active     bool
+		optIntNull bool
+		optInt     int64
+		optFlgNull bool
+		optFlg     bool
+		tag        string
+		noteNull   bool
+		note       string
+	}
+
+	run := func(t *testing.T, scatterWorkers, bucketWorkers int, autoCodec bool) ([]rowSnap, int, int64) {
+		t.Helper()
+		prevScatter := globalSortScatterWorkersOverride
+		prevBucket := globalSortMergeBucketWorkersOverride
+		globalSortScatterWorkersOverride = scatterWorkers
+		globalSortMergeBucketWorkersOverride = bucketWorkers
+		defer func() {
+			globalSortScatterWorkersOverride = prevScatter
+			globalSortMergeBucketWorkersOverride = prevBucket
+		}()
+
+		dir := t.TempDir()
+		d := openGlobalSortCompactTestDB(t, dir)
+		mgr := NewCollectionManager(d)
+		col := i6FastCompactCreateMultiTypeCollection(t, mgr, "mt", true)
+		i6FastCompactSeedMultiTypeBatches(t, col, 16, 80)
+
+		compactOpts := ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+			GlobalSortMerge:      true,
+			TargetMergedPartRows: 120,
+		}
+		if autoCodec {
+			compactOpts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+		}
+		cStats, err := col.ColumnStoreCompact(ctx, compactOpts)
+		if err != nil {
+			t.Fatalf("ColumnStoreCompact(scatter=%d, bucket=%d, auto=%v): %v", scatterWorkers, bucketWorkers, autoCodec, err)
+		}
+		if !cStats.Compacted || cStats.RowsCompacted != 16*80 {
+			t.Fatalf("unexpected stats: %+v", cStats)
+		}
+
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("d.Close: %v", err)
+		}
+
+		d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+		if err != nil {
+			t.Fatalf("reopen db: %v", err)
+		}
+		defer func() { _ = d2.Close() }()
+		mgr2 := NewCollectionManager(d2)
+		defer func() { _ = mgr2.Close() }()
+		col2, err := mgr2.OpenCollection("mt")
+		if err != nil {
+			t.Fatalf("reopen col: %v", err)
+		}
+
+		pruneStats, err := col2.ScanProjectedColumnsParallel(ctx, []string{"KeyID"}, ColumnarBatchScanOptions{
+			Workers: 2,
+			ZonePredicates: []ColumnZonePredicate{
+				{Column: "KeyID", Op: ColumnZoneOpEq, IntVal: 42},
+			},
+		}, func(_ int, _ *ProjectedColumnBatch) error { return nil })
+		if err != nil {
+			t.Fatalf("selective scan: %v", err)
+		}
+		if pruneStats.PartsPruned == 0 {
+			t.Fatalf("expected PartsPruned > 0, got scanned=%d pruned=%d", pruneStats.PartsScanned, pruneStats.PartsPruned)
+		}
+
+		var rows []rowSnap
+		colNames := []string{"KeyID", "Region", "Seq", "I32", "U32", "Score", "Ratio", "Active", "OptInt", "OptFlag", "Tag", "Note"}
+		_, err = col2.ScanProjectedColumnsParallel(ctx, colNames, ColumnarBatchScanOptions{Workers: 1}, func(_ int, batch *ProjectedColumnBatch) error {
+			for r := 0; r < batch.Rows; r++ {
+				optIntNull := batch.Columns[8].Valid != nil && !batch.Columns[8].Valid[r]
+				optInt := int64(0)
+				if !optIntNull {
+					optInt = batch.Columns[8].Int64s[r]
+				}
+				optFlgNull := batch.Columns[9].Valid != nil && !batch.Columns[9].Valid[r]
+				optFlg := false
+				if !optFlgNull {
+					optFlg = batch.Columns[9].Bools[r]
+				}
+				noteNull := batch.Columns[11].Valid != nil && !batch.Columns[11].Valid[r]
+				note := ""
+				if !noteNull {
+					note = batch.Columns[11].Dict[batch.Columns[11].DictCodes[r]]
+				}
+				rows = append(rows, rowSnap{
+					keyID:      batch.Columns[0].Int64s[r],
+					region:     batch.Columns[1].Dict[batch.Columns[1].DictCodes[r]],
+					seq:        batch.Columns[2].Int64s[r],
+					i32:        int32(batch.Columns[3].Int64s[r]),
+					u32:        uint32(batch.Columns[4].Int64s[r]),
+					score:      batch.Columns[5].Float64s[r],
+					ratio:      float32(batch.Columns[6].Float64s[r]),
+					active:     batch.Columns[7].Bools[r],
+					optIntNull: optIntNull,
+					optInt:     optInt,
+					optFlgNull: optFlgNull,
+					optFlg:     optFlg,
+					tag:        batch.Columns[10].Dict[batch.Columns[10].DictCodes[r]],
+					noteNull:   noteNull,
+					note:       note,
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("full scan: %v", err)
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].keyID != rows[j].keyID {
+				return rows[i].keyID < rows[j].keyID
+			}
+			if rows[i].region != rows[j].region {
+				return rows[i].region < rows[j].region
+			}
+			return rows[i].seq < rows[j].seq
+		})
+		return rows, cStats.PartsAfter, pruneStats.PartsPruned
+	}
+
+	serialRows, serialParts, serialPruned := run(t, 1, 1, false)
+	parallelRows, parallelParts, parallelPruned := run(t, 8, 8, false)
+	autoRows, autoParts, _ := run(t, 8, 8, true)
+
+	if serialParts != parallelParts || serialPruned != parallelPruned {
+		t.Fatalf("parts/pruned mismatch: serial=(%d,%d) parallel=(%d,%d)", serialParts, serialPruned, parallelParts, parallelPruned)
+	}
+	if autoParts != serialParts {
+		t.Fatalf("auto codec parts mismatch: auto=%d serial=%d", autoParts, serialParts)
+	}
+	if len(serialRows) != len(parallelRows) || len(serialRows) != len(autoRows) {
+		t.Fatalf("row count mismatch: serial=%d parallel=%d auto=%d", len(serialRows), len(parallelRows), len(autoRows))
+	}
+	for i := range serialRows {
+		if serialRows[i] != parallelRows[i] {
+			t.Fatalf("parallel row[%d] mismatch:\ngot:  %+v\nwant: %+v", i, parallelRows[i], serialRows[i])
+		}
+		if serialRows[i] != autoRows[i] {
+			t.Fatalf("auto codec row[%d] mismatch:\ngot:  %+v\nwant: %+v", i, autoRows[i], serialRows[i])
+		}
+	}
+}
+
+func BenchmarkI6FastCompactGlobalSortMergeMultiColumn(b *testing.B) {
+	ctx := context.Background()
+	const numBatches = 24
+	const rowsPerBatch = 1000
+	const totalRows = numBatches * rowsPerBatch
+
+	modes := []struct {
+		name           string
+		scatterWorkers int
+		bucketWorkers  int
+	}{
+		{name: "serial_1x1", scatterWorkers: 1, bucketWorkers: 1},
+		{name: "legacy_4x6", scatterWorkers: 4, bucketWorkers: 6},
+		{name: "scaled_auto", scatterWorkers: 0, bucketWorkers: 0},
+	}
+
+	for _, mode := range modes {
+		b.Run(mode.name, func(b *testing.B) {
+			prevScatter := globalSortScatterWorkersOverride
+			prevBucket := globalSortMergeBucketWorkersOverride
+			globalSortScatterWorkersOverride = mode.scatterWorkers
+			globalSortMergeBucketWorkersOverride = mode.bucketWorkers
+			defer func() {
+				globalSortScatterWorkersOverride = prevScatter
+				globalSortMergeBucketWorkersOverride = prevBucket
+			}()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				iterDir := b.TempDir()
+				if err := backenddb.SaveFormatConfig(iterDir, backenddb.FormatConfig{
+					RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+				}); err != nil {
+					b.Fatalf("SaveFormatConfig: %v", err)
+				}
+				d, err := backenddb.Open(backenddb.Options{
+					Dir:                    iterDir,
+					DisableBackgroundPrune: true,
+				})
+				if err != nil {
+					b.Fatalf("open iter db: %v", err)
+				}
+				mgr := NewCollectionManager(d)
+				col := i6FastCompactCreateMultiTypeCollection(b, mgr, "bench_mt", true)
+				i6FastCompactSeedMultiTypeBatches(b, col, numBatches, rowsPerBatch)
+				b.StartTimer()
+				cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts: true,
+					GlobalSortMerge:      true,
+					TargetMergedPartRows: 2000,
+				})
+				b.StopTimer()
+				if err != nil {
+					b.Fatalf("ColumnStoreCompact: %v", err)
+				}
+				if !cStats.Compacted || cStats.RowsCompacted != totalRows {
+					b.Fatalf("unexpected stats: %+v", cStats)
+				}
+				_ = mgr.Close()
+				_ = d.Close()
+			}
+			b.ReportMetric(float64(totalRows), "rows/op")
 		})
 	}
 }
