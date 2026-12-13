@@ -614,11 +614,12 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 		if z.leafPageLog == nil {
 			return ApplyResult{}, true, errors.New("zipper: outer leaves in value log enabled without leaf page log")
 		}
-		appendLimit := 1
-		if concurrent, ok := z.leafPageLog.(LeafPageConcurrentAppendLog); ok && concurrent.ConcurrentLeafPageAppends() {
-			appendLimit = scheduledWorkers
-		}
-		leafLogOutput = newSpanNativeLeafLogOutputGate(appendLimit)
+		// Keep single-span parallel leaf builds on the primary leaf-page log
+		// (lane 0) rather than fanning out across worker lanes. Workers still
+		// build leaf pages and compact payloads in parallel before serializing
+		// appends to z.leafPageLog, preserving primary lane segment creation
+		// and dictionary-training sample collection.
+		leafLogOutput = newSpanNativeLeafLogOutputGate(1)
 	}
 	workerScratches := coordinatorScratch.acquireSpanWorkerScratchSlots(len(workerRanges))
 	defer func() {
@@ -1014,11 +1015,12 @@ func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.En
 		if z.leafPageLog == nil {
 			return ApplyResult{}, true, errors.New("zipper: outer leaves in value log enabled without leaf page log")
 		}
-		appendLimit := 1
-		if concurrent, ok := z.leafPageLog.(LeafPageConcurrentAppendLog); ok && concurrent.ConcurrentLeafPageAppends() {
-			appendLimit = scheduledWorkers
-		}
-		leafLogOutput = newSpanNativeLeafLogOutputGate(appendLimit)
+		// Keep single-span parallel leaf builds on the primary leaf-page log
+		// (lane 0) rather than fanning out across worker lanes. Workers still
+		// build leaf pages and compact payloads in parallel before serializing
+		// appends to z.leafPageLog, preserving primary lane segment creation
+		// and dictionary-training sample collection.
+		leafLogOutput = newSpanNativeLeafLogOutputGate(1)
 	}
 
 	workerScratches := coordinatorScratch.acquireSpanWorkerScratchSlots(chunks)
@@ -1058,19 +1060,6 @@ func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.En
 		var localRetired []uint64
 
 		var leafPagePersister leafPagePersistSink = leafLogOutput
-		if leafLogOutput != nil && scheduledWorkers > 1 {
-			laneIndex := workerID + 1
-			if laneLog, ok := leafLogOutput.selectedLeafPageLogForWorker(z, laneIndex); ok {
-				localMetrics.ZipperLeafLogOutputLaneTaskTotal++
-				if laneIndex >= 0 && laneIndex <= adaptive.ZipperLeafLogOutputLaneStatsMax {
-					localMetrics.ZipperLeafLogOutputLaneTasks[laneIndex]++
-				} else {
-					localMetrics.ZipperLeafLogOutputLaneTaskOverflow++
-				}
-				leafPagePersister = &spanNativeLeafLogOutputLane{gate: leafLogOutput, log: laneLog}
-			}
-		}
-
 		workerApplyCfg := applyRunConfig{maxParallelWorkers: 1, leafPagePersister: leafPagePersister}
 		chunkOps := ops[chunkStarts[job]:chunkStarts[job+1]]
 		var bytesInChunk int
@@ -1127,13 +1116,7 @@ func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.En
 	}
 
 	if workerPool != nil {
-		var runErr error
-		if leafLogOutput != nil && scheduledWorkers > 1 {
-			runErr = workerPool.RunSeeded(scheduledWorkers, chunks, runChunk)
-		} else {
-			runErr = workerPool.Run(scheduledWorkers, chunks, runChunk)
-		}
-		if runErr != nil {
+		if runErr := workerPool.Run(scheduledWorkers, chunks, runChunk); runErr != nil {
 			finishScheduleStats()
 			metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
 			return ApplyResult{Metrics: metrics}, true, runErr
