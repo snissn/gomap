@@ -928,6 +928,11 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 	docs := make([]wire.Document, 0, initCap)
 	var docArena []byte
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
+	var evalPredsBuf [8]findPredicate
+	evalPredicates := plan.predicates
+	if !hasBoolBranches && len(evalPredicates) > 1 {
+		evalPredicates = orderPredicatesForFastEval(evalPredicates, evalPredsBuf[:0])
+	}
 	activeDecoder := decoder
 	var refreshedDecoder *findDocumentDecoder
 	defer func() {
@@ -952,7 +957,7 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 			var match, ok bool
 			var err error
 			if !hasBoolBranches {
-				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, evalPredicates)
 				if err != nil {
 					return false, err
 				}
@@ -1042,6 +1047,11 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 	}
 	docs := make([]wire.Document, 0, initCap)
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
+	var evalPredsBuf [8]findPredicate
+	evalPredicates := plan.predicates
+	if !hasBoolBranches && len(evalPredicates) > 1 {
+		evalPredicates = orderPredicatesForFastEval(evalPredicates, evalPredsBuf[:0])
+	}
 	var savedStats findExecutionStats
 	if plan.stats != nil {
 		savedStats = *plan.stats
@@ -1073,7 +1083,7 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 			var match, ok bool
 			var err error
 			if !hasBoolBranches {
-				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, evalPredicates)
 				if err != nil {
 					return false, err
 				}
@@ -2858,7 +2868,7 @@ func appendOperatorDocumentPredicates(dst []findPredicate, valBuf []bson.RawValu
 			dst = append(dst, findPredicate{
 				field: field,
 				op:    findPredicateAll,
-				tier2: &findTier2Spec{allItems: allItems},
+				tier2: &findTier2Spec{allItems: allItems, allPureStrings: allItemsArePureStrings(allItems)},
 			})
 		case "$mod":
 			if seenOps&findOpBitMod != 0 {
@@ -3034,13 +3044,142 @@ func classifyPredicateField(field string) uint8 {
 	return 2
 }
 
+func findPredicateEvalCost(op findPredicateOp) uint8 {
+	switch op {
+	case findPredicateAll, findPredicateElemMatch:
+		return 2
+	case findPredicateSize, findPredicateRegex:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// orderPredicatesForFastEval reorders safe, simple top-level predicates so
+// cheap scalar field groups evaluate before expensive array/regex field groups
+// while keeping predicates for the same field contiguous (enabling single-pass
+// BSON field lookup reuse). Returns predicates unchanged with zero copies when
+// already optimally ordered or when any predicate is dotted or rejects array
+// traversal (preserving exact error precedence).
+func orderPredicatesForFastEval(predicates []findPredicate, dst []findPredicate) []findPredicate {
+	n := len(predicates)
+	if n <= 1 || n > 16 {
+		return predicates
+	}
+	for i := range predicates {
+		p := &predicates[i]
+		isSimple := p.fieldKind == 1 || (p.fieldKind == 0 && p.field != "" && strings.IndexByte(p.field, '.') < 0)
+		if !isSimple || predicateRejectsArrayTraversal(*p) {
+			return predicates
+		}
+	}
+	type fieldGroup struct {
+		field   string
+		maxCost uint8
+	}
+	var groups [16]fieldGroup
+	nGroups := 0
+	for i := range predicates {
+		f := predicates[i].field
+		c := findPredicateEvalCost(predicates[i].op)
+		found := -1
+		for g := 0; g < nGroups; g++ {
+			if groups[g].field == f {
+				found = g
+				break
+			}
+		}
+		if found >= 0 {
+			if c > groups[found].maxCost {
+				groups[found].maxCost = c
+			}
+		} else {
+			groups[nGroups] = fieldGroup{field: f, maxCost: c}
+			nGroups++
+		}
+	}
+	alreadyOrdered := true
+	for g := 1; g < nGroups; g++ {
+		if groups[g].maxCost < groups[g-1].maxCost {
+			alreadyOrdered = false
+			break
+		}
+	}
+	if alreadyOrdered {
+		for i := 1; i < n; i++ {
+			if predicates[i].field == predicates[i-1].field {
+				if findPredicateEvalCost(predicates[i].op) < findPredicateEvalCost(predicates[i-1].op) {
+					alreadyOrdered = false
+					break
+				}
+			} else {
+				for j := 0; j < i-1; j++ {
+					if predicates[j].field == predicates[i].field {
+						alreadyOrdered = false
+						break
+					}
+				}
+				if !alreadyOrdered {
+					break
+				}
+			}
+		}
+	}
+	if alreadyOrdered {
+		return predicates
+	}
+	for g := 1; g < nGroups; g++ {
+		cur := groups[g]
+		j := g - 1
+		for j >= 0 && groups[j].maxCost > cur.maxCost {
+			groups[j+1] = groups[j]
+			j--
+		}
+		groups[j+1] = cur
+	}
+	out := dst[:0]
+	if cap(out) < n {
+		out = make([]findPredicate, 0, n)
+	}
+	for g := 0; g < nGroups; g++ {
+		f := groups[g].field
+		start := len(out)
+		for i := range predicates {
+			if predicates[i].field == f {
+				out = append(out, predicates[i])
+			}
+		}
+		for i := start + 1; i < len(out); i++ {
+			cur := out[i]
+			curCost := findPredicateEvalCost(cur.op)
+			j := i - 1
+			for j >= start && findPredicateEvalCost(out[j].op) > curCost {
+				out[j+1] = out[j]
+				j--
+			}
+			out[j+1] = cur
+		}
+	}
+	return out
+}
+
 func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
 	rawDoc := bson.Raw(doc)
+	var lastField string
+	var lastVal bson.RawValue
+	var lastFound bool
 	for i := range predicates {
 		pred := &predicates[i]
 		isSimple := pred.fieldKind == 1 || (pred.fieldKind == 0 && pred.field != "" && strings.IndexByte(pred.field, '.') < 0)
 		if isSimple {
-			val, ok := lookupTopLevelRawValue(rawDoc, pred.field)
+			var val bson.RawValue
+			var ok bool
+			if i > 0 && pred.field == lastField {
+				val, ok = lastVal, lastFound
+			} else {
+				val, ok = lookupTopLevelRawValue(rawDoc, pred.field)
+				lastField, lastVal, lastFound = pred.field, val, ok
+			}
 			if !ok {
 				if missingValueMatchesPredicate(*pred) != pred.negate {
 					continue
@@ -3154,10 +3293,7 @@ func documentMatchesDottedPredicateWithBudget(doc wire.Document, pred findPredic
 
 func topLevelValueMatchesPredicateWithBudget(val bson.RawValue, pred findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
 	if pred.op == findPredicateAll {
-		if pred.tier2 == nil {
-			return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
-		}
-		return valueMatchesAll(val, pred.tier2.allItems, remainingDecimal128Normalizations)
+		return valueMatchesAllSpec(val, pred.tier2, remainingDecimal128Normalizations)
 	}
 	if pred.op == findPredicateNIN {
 		if len(pred.values) == 0 {
