@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
@@ -54,6 +55,20 @@ func columnBlockPartKeyForRef(rootDir string, ref ColumnAssetRef) (columnBlockPa
 	}
 	return columnBlockPartKey{
 		rootDir:          filepath.Clean(rootDir),
+		namespace:        ref.Namespace,
+		fileID:           ref.FileID,
+		offset:           ref.Offset,
+		length:           ref.Length,
+		verifiedChecksum: ref.Checksum,
+	}, true
+}
+
+func columnBlockPartKeyForCleanRoot(cleanRootDir string, ref ColumnAssetRef) (columnBlockPartKey, bool) {
+	if cleanRootDir == "" || ref.Namespace == "" || ref.FileID == 0 || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
+		return columnBlockPartKey{}, false
+	}
+	return columnBlockPartKey{
+		rootDir:          cleanRootDir,
 		namespace:        ref.Namespace,
 		fileID:           ref.FileID,
 		offset:           ref.Offset,
@@ -223,14 +238,19 @@ type columnBlockCompactKey struct {
 	dictMode   uint8
 }
 
-func hashColumnBlockCompactKey(k columnBlockCompactKey) uint64 {
-	h := uint64(k.part.rootID)<<32 | uint64(k.part.namespaceID)
-	h ^= uint64(k.part.fileID)<<32 | uint64(k.part.verifiedChecksum)
+func hashColumnBlockPartPrefix(part columnBlockCompactPartKey) uint64 {
+	h := uint64(part.rootID)<<32 | uint64(part.namespaceID)
+	h ^= uint64(part.fileID)<<32 | uint64(part.verifiedChecksum)
 	h *= 0x9e3779b97f4a7c15
-	h ^= uint64(k.part.offset)
+	h ^= uint64(part.offset)
 	h *= 0xbf58476d1ce4e5b9
-	h ^= uint64(k.part.length)
+	h ^= uint64(part.length)
 	h *= 0x94d049bb133111eb
+	return h
+}
+
+func hashColumnBlockCompactKeyWithPartPrefix(partHash uint64, k columnBlockCompactKey) uint64 {
+	h := partHash
 	h ^= uint64(k.colID)<<32 | uint64(uint32(k.granuleIdx))
 	h *= 0x9e3779b97f4a7c15
 	h ^= uint64(k.kind)<<8 | uint64(k.dictMode)
@@ -240,6 +260,10 @@ func hashColumnBlockCompactKey(k columnBlockCompactKey) uint64 {
 	h *= 0x94d049bb133111eb
 	h ^= h >> 31
 	return h
+}
+
+func hashColumnBlockCompactKey(k columnBlockCompactKey) uint64 {
+	return hashColumnBlockCompactKeyWithPartPrefix(hashColumnBlockPartPrefix(k.part), k)
 }
 
 // columnBlockCachedDict holds immutable, strictly read-only decoded per-column
@@ -256,6 +280,7 @@ type columnBlockCachedDict struct {
 	forward       map[string]int64
 	reverse       map[int64]string
 	approxBytes   int64
+	allASCII      bool
 }
 
 func (d *columnBlockCachedDict) count() int {
@@ -355,8 +380,11 @@ func (d *columnBlockCachedDict) materializeProjectedSlices(
 			return dict, dictBytes, arena, d.dictOffsets
 		}
 		offsets := d.dictOffsets[:n+1]
+		_ = dict[n-1]
+		_ = dictBytes[n-1]
+		_ = offsets[n]
 		start := offsets[0]
-		for code := range dictBytes {
+		for code := 0; code < n; code++ {
 			end := offsets[code+1]
 			if start < end {
 				dictBytes[code] = arena[start:end:end]
@@ -430,8 +458,10 @@ func (d *columnBlockCachedDict) materializeProjectedBytesSlice(
 			return dictBytes, arena, d.dictOffsets
 		}
 		offsets := d.dictOffsets[:n+1]
+		_ = dictBytes[n-1]
+		_ = offsets[n]
 		start := offsets[0]
-		for code := range dictBytes {
+		for code := 0; code < n; code++ {
 			end := offsets[code+1]
 			if start < end {
 				dictBytes[code] = arena[start:end:end]
@@ -519,12 +549,57 @@ func (d *columnBlockCachedDict) buildForwardMap() map[string]int64 {
 	return fwd
 }
 
+// columnBlockBytesAllASCII reports whether every byte in data is 7-bit ASCII
+// (< 0x80) using an 8-byte SWAR scan (unrolled 4x to 32 bytes per iteration).
+func columnBlockBytesAllASCII(data []byte) bool {
+	const hiBitMask = uint64(0x8080808080808080)
+	i := 0
+	for ; i+32 <= len(data); i += 32 {
+		w := binary.LittleEndian.Uint64(data[i:i+8]) |
+			binary.LittleEndian.Uint64(data[i+8:i+16]) |
+			binary.LittleEndian.Uint64(data[i+16:i+24]) |
+			binary.LittleEndian.Uint64(data[i+24:i+32])
+		if w&hiBitMask != 0 {
+			return false
+		}
+	}
+	for ; i+8 <= len(data); i += 8 {
+		if binary.LittleEndian.Uint64(data[i:i+8])&hiBitMask != 0 {
+			return false
+		}
+	}
+	for ; i < len(data); i++ {
+		if data[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 // newColumnBlockCachedDictFromFlat admits an already-decoded immutable flat
 // dictionary into the block cache with zero byte copying and zero per-entry
 // GC pointers (when forward and reverse are nil).
 func newColumnBlockCachedDictFromFlat(
 	arena []byte,
 	offsets []uint32,
+	fallbackValuesByCode []string,
+	forward map[string]int64,
+	reverse map[int64]string,
+) *columnBlockCachedDict {
+	return newColumnBlockCachedDictFromFlatWithASCII(
+		arena,
+		offsets,
+		len(offsets) > 1 && columnBlockBytesAllASCII(arena),
+		fallbackValuesByCode,
+		forward,
+		reverse,
+	)
+}
+
+func newColumnBlockCachedDictFromFlatWithASCII(
+	arena []byte,
+	offsets []uint32,
+	allASCII bool,
 	fallbackValuesByCode []string,
 	forward map[string]int64,
 	reverse map[int64]string,
@@ -542,6 +617,7 @@ func newColumnBlockCachedDictFromFlat(
 			d.dictArena = arena[:len(arena):len(arena)]
 		}
 		d.dictOffsets = offsets[:len(offsets):len(offsets)]
+		d.allASCII = allASCII
 		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
 	} else if len(fallbackValuesByCode) > 0 {
 		hasByCode = true
@@ -569,6 +645,7 @@ func newColumnBlockCachedDictFromFlat(
 				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
 			}
 			d.dictOffsets = flatOffsets[:len(flatOffsets):len(flatOffsets)]
+			d.allASCII = columnBlockBytesAllASCII(d.dictArena)
 			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
 		} else {
 			flatOffsets := make([]uint64, n+1)
@@ -585,6 +662,7 @@ func newColumnBlockCachedDictFromFlat(
 				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
 			}
 			d.dictOffsets64 = flatOffsets[:len(flatOffsets):len(flatOffsets)]
+			d.allASCII = columnBlockBytesAllASCII(d.dictArena)
 			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
 		}
 	}
@@ -623,13 +701,14 @@ func newColumnBlockCachedDictFromExisting(
 		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
 	}
 	if len(base.dictOffsets) > 1 {
-		return newColumnBlockCachedDictFromFlat(base.dictArena, base.dictOffsets, nil, forward, reverse)
+		return newColumnBlockCachedDictFromFlatWithASCII(base.dictArena, base.dictOffsets, base.allASCII, nil, forward, reverse)
 	}
 	d := &columnBlockCachedDict{
 		dictArena:     base.dictArena,
 		dictOffsets64: base.dictOffsets64,
 		forward:       forward,
 		reverse:       reverse,
+		allASCII:      base.allASCII,
 	}
 	approx := columnBlockCacheEntryOverheadBytes
 	hasByCode := len(d.dictOffsets64) > 1
@@ -1032,11 +1111,15 @@ func (c *columnBlockCache) lookupDictCompact(key columnBlockCompactKey, recordHi
 	return dict, true
 }
 
-func (c *columnBlockCache) getGranuleCompact(key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
-	if !c.enabled() || key.granuleIdx < 0 {
-		return nil, false
+func (c *columnBlockCache) shardIndexCompactWithPartHash(partHash uint64, key columnBlockCompactKey) int {
+	if len(c.shards) == 1 {
+		return 0
 	}
-	shard := &c.shards[c.shardIndexCompact(key)]
+	return int(hashColumnBlockCompactKeyWithPartPrefix(partHash, key) & c.shardMask)
+}
+
+func (c *columnBlockCache) getGranuleCompactWithPartHash(partHash uint64, key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
+	shard := &c.shards[c.shardIndexCompactWithPartHash(partHash, key)]
 	shard.mu.Lock()
 	idx, ok := shard.entries[key]
 	if ok {
@@ -1051,6 +1134,13 @@ func (c *columnBlockCache) getGranuleCompact(key columnBlockCompactKey) (*column
 	shard.granuleMisses++
 	shard.mu.Unlock()
 	return nil, false
+}
+
+func (c *columnBlockCache) getGranuleCompact(key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
+	if !c.enabled() || key.granuleIdx < 0 {
+		return nil, false
+	}
+	return c.getGranuleCompactWithPartHash(hashColumnBlockPartPrefix(key.part), key)
 }
 
 func (c *columnBlockCache) getDict(part columnBlockPartKey, colName string, mode uint8) (*columnBlockCachedDict, bool) {

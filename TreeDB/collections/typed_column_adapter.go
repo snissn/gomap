@@ -7549,12 +7549,20 @@ func (p *typedColumnAdapterPart) scanRows() ([]typedColumnAdapterRow, error) {
 }
 
 func (p *typedColumnAdapterPart) columnByName(name string) (typedColumnAdapterColumn, bool) {
-	for _, column := range p.Columns {
-		if column.Field.Name == name || column.Field.Path == name || column.Definition.Name == name {
-			return column, true
-		}
+	if col := p.columnPtrByName(name); col != nil {
+		return *col, true
 	}
 	return typedColumnAdapterColumn{}, false
+}
+
+func (p *typedColumnAdapterPart) columnPtrByName(name string) *typedColumnAdapterColumn {
+	for i := range p.Columns {
+		column := &p.Columns[i]
+		if column.Field.Name == name || column.Field.Path == name || column.Definition.Name == name {
+			return column
+		}
+	}
+	return nil
 }
 
 func encodeTypedColumnAdapterScalarValue(column typedColumnAdapterColumn, value columnDeclaredValue) (int64, bool, bool, error) {
@@ -8362,14 +8370,21 @@ func validateTypedColumnAdapterStringDictionaryFlat(column typedColumnAdapterCol
 	if uint64(n) != uint64(cardinality) {
 		return fmt.Errorf("collections: typed-column adapter image dictionary cardinality mismatch for %q: got %d want %d", column.Definition.Name, n, cardinality)
 	}
+	if n <= 1 {
+		return nil
+	}
 	arena := flat.Arena
-	offsets := flat.Offsets
-	prev := arena[offsets[0]:offsets[1]]
+	offsets := flat.Offsets[:n+1]
+	_ = offsets[n]
+	prevEnd := offsets[1]
+	prev := arena[offsets[0]:prevEnd]
 	for code := 1; code < n; code++ {
-		cur := arena[offsets[code]:offsets[code+1]]
+		nextEnd := offsets[code+1]
+		cur := arena[prevEnd:nextEnd]
 		if bytes.Compare(prev, cur) >= 0 {
 			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q >= %q)", column.Definition.Name, code, string(prev), string(cur))
 		}
+		prevEnd = nextEnd
 		prev = cur
 	}
 	return nil
@@ -8407,6 +8422,24 @@ func typedColumnAdapterMetadataEntryKey(column typedColumnAdapterColumn, mark, v
 	return column.Definition.Name + "\x00" + mark + "\x00" + value
 }
 
+func typedColumnAdapterMetadataHasEntry(metadata map[string]int64, colName, mark, value string) bool {
+	need := len(colName) + len(mark) + len(value) + 2
+	var stackBuf [256]byte
+	if need <= len(stackBuf) {
+		n := copy(stackBuf[:], colName)
+		stackBuf[n] = 0
+		n++
+		n += copy(stackBuf[n:], mark)
+		stackBuf[n] = 0
+		n++
+		n += copy(stackBuf[n:], value)
+		_, ok := metadata[string(stackBuf[:n])]
+		return ok
+	}
+	_, ok := metadata[colName+"\x00"+mark+"\x00"+value]
+	return ok
+}
+
 func validateTypedColumnAdapterMetadata(dictionaries map[string]map[string]int64, columns []typedColumnAdapterColumn) error {
 	if len(columns) == 0 {
 		return nil
@@ -8415,18 +8448,19 @@ func validateTypedColumnAdapterMetadata(dictionaries map[string]map[string]int64
 	if len(metadata) == 0 {
 		return fmt.Errorf("collections: typed-column adapter image missing metadata dictionary %q", typedColumnAdapterMetadataDictionary)
 	}
-	for _, column := range columns {
-		if _, ok := metadata[typedColumnAdapterMetadataKey(column)]; !ok {
+	for i := range columns {
+		column := &columns[i]
+		if !typedColumnAdapterMetadataHasEntry(metadata, column.Definition.Name, typedColumnAdapterMetadataValueTypeMark, string(column.Field.ValueType)) {
 			return fmt.Errorf("collections: typed-column adapter image value type metadata mismatch for column %q", column.Definition.Name)
 		}
 		if column.Field.ValueType == ColumnStoreValueString {
-			if !typedColumnAdapterMetadataEntryExists(metadata, column, typedColumnAdapterMetadataDictionaryIdentityMark, typedColumnAdapterStringDictionaryIdentity) {
+			if !typedColumnAdapterMetadataEntryExists(metadata, *column, typedColumnAdapterMetadataDictionaryIdentityMark, typedColumnAdapterStringDictionaryIdentity) {
 				return fmt.Errorf("collections: typed-column adapter image dictionary identity metadata mismatch for column %q", column.Definition.Name)
 			}
-			if !typedColumnAdapterMetadataEntryExists(metadata, column, typedColumnAdapterMetadataDictionaryOrderMark, typedColumnAdapterStringDictionaryOrder, typedColumnAdapterStringDictionaryLegacyOrder) {
+			if !typedColumnAdapterMetadataEntryExists(metadata, *column, typedColumnAdapterMetadataDictionaryOrderMark, typedColumnAdapterStringDictionaryOrder, typedColumnAdapterStringDictionaryLegacyOrder) {
 				return fmt.Errorf("collections: typed-column adapter image dictionary order metadata mismatch for column %q", column.Definition.Name)
 			}
-			if !typedColumnAdapterMetadataEntryExists(metadata, column, typedColumnAdapterMetadataDictionaryCollationMark, typedColumnAdapterStringDictionaryCollation, typedColumnAdapterStringDictionaryLegacyCollation) {
+			if !typedColumnAdapterMetadataEntryExists(metadata, *column, typedColumnAdapterMetadataDictionaryCollationMark, typedColumnAdapterStringDictionaryCollation, typedColumnAdapterStringDictionaryLegacyCollation) {
 				return fmt.Errorf("collections: typed-column adapter image dictionary collation metadata mismatch for column %q", column.Definition.Name)
 			}
 		}
@@ -8436,7 +8470,7 @@ func validateTypedColumnAdapterMetadata(dictionaries map[string]map[string]int64
 
 func typedColumnAdapterMetadataEntryExists(metadata map[string]int64, column typedColumnAdapterColumn, mark string, values ...string) bool {
 	for _, value := range values {
-		if _, ok := metadata[typedColumnAdapterMetadataEntryKey(column, mark, value)]; ok {
+		if typedColumnAdapterMetadataHasEntry(metadata, column.Definition.Name, mark, value) {
 			return true
 		}
 	}
@@ -10799,7 +10833,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		}
 
-		cached := newColumnBlockCachedDictFromFlat(flat.Arena, flat.Offsets, valuesByCode, fwd, rev)
+		cached := newColumnBlockCachedDictFromFlatWithASCII(flat.Arena, flat.Offsets, flat.AllASCII, valuesByCode, fwd, rev)
 		cache.putDictCompact(compactPart, colID, mask, cached)
 		columns[i].cachedProjectedDict = cached
 		if mode.Forward {
@@ -10987,26 +11021,45 @@ func populateProjectedDictSlices(
 	col typedColumnAdapterColumn,
 	prev ProjectedColumnSlice,
 ) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, ok bool) {
+	dict, dictBytes, dictArena, dictOffsets, _, ok = populateProjectedDictSlicesWithOptions(col, prev, false, false)
+	return dict, dictBytes, dictArena, dictOffsets, ok
+}
+
+func populateProjectedDictSlicesWithOptions(
+	col typedColumnAdapterColumn,
+	prev ProjectedColumnSlice,
+	skipStringDict bool,
+	skipDictBytes bool,
+) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, allASCII bool, ok bool) {
 	if col.cachedProjectedDict.count() > 0 {
+		allASCII = col.cachedProjectedDict.allASCII
+		if skipStringDict && skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
+			return nil, nil, col.cachedProjectedDict.dictArena, col.cachedProjectedDict.dictOffsets, allASCII, true
+		}
+		if skipStringDict {
+			dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedBytesSlice(prev.DictBytes)
+			return nil, dictBytes, dictArena, dictOffsets, allASCII, true
+		}
 		dict, dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedSlices(prev.Dict, prev.DictBytes)
-		return dict, dictBytes, dictArena, dictOffsets, true
+		return dict, dictBytes, dictArena, dictOffsets, allASCII, true
 	}
+	var srcStrings []string
 	need := 0
 	totalBytes := 0
 	if len(col.DictionaryValuesByCode) > 0 {
 		ok = true
 		need = len(col.DictionaryValuesByCode)
-		dict = prev.Dict
-		dictBytes = prev.DictBytes
-		if cap(dict) < need {
-			dict = make([]string, need)
-			dictBytes = make([][]byte, need)
-		} else {
-			dict = dict[:need]
-			dictBytes = dictBytes[:need]
+		srcStrings = col.DictionaryValuesByCode
+		if !skipStringDict {
+			dict = prev.Dict
+			if cap(dict) < need {
+				dict = make([]string, need)
+			} else {
+				dict = dict[:need]
+			}
+			copy(dict, srcStrings)
 		}
-		copy(dict, col.DictionaryValuesByCode)
-		for _, s := range dict {
+		for _, s := range srcStrings {
 			totalBytes += len(s)
 		}
 	} else if len(col.Dictionary) > 0 {
@@ -11018,17 +11071,13 @@ func populateProjectedDictSlices(
 		}
 		if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
 			ok = true
-			dict = prev.Dict
-			dictBytes = prev.DictBytes
 			need = int(maxCode + 1)
+			dict = prev.Dict
 			if cap(dict) < need {
 				dict = make([]string, need)
-				dictBytes = make([][]byte, need)
 			} else {
 				dict = dict[:need]
-				dictBytes = dictBytes[:need]
 				clear(dict)
-				clear(dictBytes)
 			}
 			for s, code := range col.Dictionary {
 				if code >= 0 && code <= maxCode {
@@ -11036,10 +11085,11 @@ func populateProjectedDictSlices(
 					totalBytes += len(s)
 				}
 			}
+			srcStrings = dict
 		}
 	}
 	if !ok {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, false, false
 	}
 	// Pack all dictionary entries into one worker-reused contiguous byte arena
 	// (zero per-entry []byte heap allocations) and record DictOffsets for
@@ -11057,27 +11107,62 @@ func populateProjectedDictSlices(
 		} else {
 			dictOffsets = dictOffsets[:need+1]
 		}
+		if skipDictBytes {
+			for code := 0; code < need; code++ {
+				start := len(dictArena)
+				dictOffsets[code] = uint32(start)
+				if s := srcStrings[code]; len(s) > 0 {
+					dictArena = append(dictArena, s...)
+				}
+			}
+			dictOffsets[need] = uint32(len(dictArena))
+		} else {
+			dictBytes = prev.DictBytes
+			if cap(dictBytes) < need {
+				dictBytes = make([][]byte, need)
+			} else {
+				dictBytes = dictBytes[:need]
+			}
+			for code := 0; code < need; code++ {
+				start := len(dictArena)
+				dictOffsets[code] = uint32(start)
+				if s := srcStrings[code]; len(s) > 0 {
+					dictArena = append(dictArena, s...)
+					dictBytes[code] = dictArena[start:len(dictArena)]
+				} else {
+					dictBytes[code] = nil
+				}
+			}
+			dictOffsets[need] = uint32(len(dictArena))
+		}
+		allASCII = typedcolumn.BytesAllASCII(dictArena)
+		if skipStringDict {
+			dict = nil
+		}
+	} else {
+		dictBytes = prev.DictBytes
+		if cap(dictBytes) < need {
+			dictBytes = make([][]byte, need)
+		} else {
+			dictBytes = dictBytes[:need]
+		}
+		allASCII = true
 		for code := 0; code < need; code++ {
-			start := len(dictArena)
-			dictOffsets[code] = uint32(start)
-			if s := dict[code]; len(s) > 0 {
-				dictArena = append(dictArena, s...)
-				dictBytes[code] = dictArena[start:len(dictArena)]
+			if s := srcStrings[code]; len(s) > 0 {
+				b := []byte(s)
+				if allASCII && !typedcolumn.BytesAllASCII(b) {
+					allASCII = false
+				}
+				dictBytes[code] = b
 			} else {
 				dictBytes[code] = nil
 			}
 		}
-		dictOffsets[need] = uint32(len(dictArena))
-	} else {
-		for code := 0; code < need; code++ {
-			if s := dict[code]; len(s) > 0 {
-				dictBytes[code] = []byte(s)
-			} else {
-				dictBytes[code] = nil
-			}
+		if skipStringDict {
+			dict = nil
 		}
 	}
-	return dict, dictBytes, dictArena, dictOffsets, true
+	return dict, dictBytes, dictArena, dictOffsets, allASCII, true
 }
 
 func typedColumnAdapterDecodeProjectedBatch(
@@ -11100,6 +11185,20 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 	scanColNames *[]string,
 	keepBlock []bool,
 	batch *ProjectedColumnBatch,
+) (int, bool, error) {
+	return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, false, false)
+}
+
+func typedColumnAdapterDecodeProjectedBatchWithMaskOptions(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	scanDst map[string][]int64,
+	scanColNames *[]string,
+	keepBlock []bool,
+	batch *ProjectedColumnBatch,
+	skipStringDict bool,
+	skipDictBytes bool,
 ) (int, bool, error) {
 	scanner := part.Part.NewScanner()
 	rowCount := batch.Rows
@@ -11286,11 +11385,12 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 
 			case ColumnStoreValueString:
 				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					if dict, dictBytes, dictArena, dictOffsets, haveDict := populateProjectedDictSlices(col, prev); haveDict {
+					if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes); haveDict {
 						dst.Dict = dict
 						dst.DictBytes = dictBytes
 						dst.DictArena = dictArena
 						dst.DictOffsets = dictOffsets
+						dst.DictAllASCII = dictAllASCII
 						dst.DictCodes = scanned.Columns[col.Definition.Name]
 						batch.Columns[i] = dst
 						continue
@@ -11484,7 +11584,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 
 				case ColumnStoreValueString:
 					if field.Dictionary {
-						if dict, dictBytes, dictArena, dictOffsets, haveDict := populateProjectedDictSlices(col, prev); haveDict {
+						if dict, dictBytes, dictArena, dictOffsets, dictAllASCII, haveDict := populateProjectedDictSlicesWithOptions(col, prev, skipStringDict, skipDictBytes); haveDict {
 							codes := prev.DictCodes
 							if cap(codes) < rowCount {
 								codes = make([]int64, rowCount)
@@ -11522,6 +11622,7 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 							dst.DictBytes = dictBytes
 							dst.DictArena = dictArena
 							dst.DictOffsets = dictOffsets
+							dst.DictAllASCII = dictAllASCII
 							dst.DictCodes = codes
 							handled = true
 						}
@@ -11703,6 +11804,7 @@ type typedColumnProjectedBatchScratch struct {
 	nullScratch    []bool
 	defScratch     []bool
 	skipStringDict bool
+	skipDictBytes  bool
 }
 
 func (s *typedColumnProjectedBatchScratch) ensureCols(n int) {
@@ -11773,19 +11875,15 @@ func typedColumnAdapterCanPruneBlocksForProjectedScan(
 	return true, keptRows, keptBlocks, decodedGranules
 }
 
-func typedColumnAdapterDecodeGranuleCached(
+func typedColumnAdapterDecodeGranuleMiss(
 	cache *columnBlockCache,
 	granuleKey columnBlockCompactKey,
-	col typedColumnAdapterColumn,
-	partCol typedcolumn.ColumnPartColumn,
+	col *typedColumnAdapterColumn,
+	partCol *typedcolumn.ColumnPartColumn,
 	blockIdx int,
-	block typedcolumn.ColumnBlock,
+	block *typedcolumn.ColumnBlock,
 	scratch *typedColumnProjectedBatchScratch,
 ) (*columnBlockCachedGranule, error) {
-	if cached, ok := cache.getGranuleCompact(granuleKey); ok {
-		return cached, nil
-	}
-
 	colName := col.Definition.Name
 	field := col.Field
 	var entry *columnBlockCachedGranule
@@ -11809,12 +11907,24 @@ func typedColumnAdapterDecodeGranuleCached(
 				return nil, err
 			}
 			scratch.u32Scratch = codes
-			if len(codes) != block.Descriptor.RowCount {
-				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, len(codes))
+			n := len(codes)
+			if n != block.Descriptor.RowCount {
+				return nil, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, n)
 			}
-			owned := make([]int64, len(codes))
-			for j, code := range codes {
-				owned[j] = int64(code)
+			owned := make([]int64, n)
+			if n > 0 {
+				_ = owned[n-1]
+				_ = codes[n-1]
+				j := 0
+				for ; j+3 < n; j += 4 {
+					owned[j] = int64(codes[j])
+					owned[j+1] = int64(codes[j+1])
+					owned[j+2] = int64(codes[j+2])
+					owned[j+3] = int64(codes[j+3])
+				}
+				for ; j < n; j++ {
+					owned[j] = int64(codes[j])
+				}
 			}
 			entry = newColumnBlockCachedInt64Granule(owned, nil, nil)
 
@@ -11980,7 +12090,9 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 	scratch *typedColumnProjectedBatchScratch,
 ) (int, bool, error) {
 	if !cacheable || cache == nil || !cache.enabled() || scratch == nil {
-		return typedColumnAdapterDecodeProjectedBatchWithMask(part, names, fields, scanDst, scanColNames, keepBlock, batch)
+		skipStr := scratch != nil && scratch.skipStringDict
+		skipBytes := scratch != nil && scratch.skipDictBytes
+		return typedColumnAdapterDecodeProjectedBatchWithMaskOptions(part, names, fields, scanDst, scanColNames, keepBlock, batch, skipStr, skipBytes)
 	}
 
 	scratch.ensureCols(len(names))
@@ -11990,6 +12102,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 		cache.maybePruneUnusedInterners()
 	}()
 	compactPart := cache.internPartKey(partKey)
+	partHash := hashColumnBlockPartPrefix(compactPart)
 	rowCount := batch.Rows
 	prunedUsed, keptRows, keptBlocks, decodedGranules := typedColumnAdapterCanPruneBlocksForProjectedScan(part, names, fields, keepBlock)
 	if prunedUsed {
@@ -11999,8 +12112,8 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 
 	for i, name := range names {
 		field := fields[i]
-		col, ok := part.columnByName(name)
-		if !ok {
+		col := part.columnPtrByName(name)
+		if col == nil {
 			return 0, false, fmt.Errorf("collections: columnar scan missing column %q", name)
 		}
 		colScratch := &scratch.cols[i]
@@ -12041,7 +12154,11 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 			// Populate dictionary slices for dictionary-encoded string columns.
 			if field.ValueType == ColumnStoreValueString {
 				if col.cachedProjectedDict.count() > 0 {
-					if scratch.skipStringDict {
+					dst.DictAllASCII = col.cachedProjectedDict.allASCII
+					if scratch.skipStringDict && scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
+						dst.DictArena = col.cachedProjectedDict.dictArena
+						dst.DictOffsets = col.cachedProjectedDict.dictOffsets
+					} else if scratch.skipStringDict {
 						dictBytes, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedBytesSlice(colScratch.dictBytes)
 						colScratch.dictBytes = dictBytes
 						dst.DictBytes = dictBytes
@@ -12063,7 +12180,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 						DictArena:   colScratch.dictArena,
 						DictOffsets: colScratch.dictOffsets,
 					}
-					dict, dictBytes, dictArena, dictOffsets, haveDict := populateProjectedDictSlices(col, prevDict)
+					dict, dictBytes, dictArena, dictOffsets, dictAllASCII, haveDict := populateProjectedDictSlicesWithOptions(*col, prevDict, scratch.skipStringDict, scratch.skipDictBytes)
 					if !haveDict {
 						canCacheGranules = false
 					} else {
@@ -12075,6 +12192,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 						dst.DictBytes = dictBytes
 						dst.DictArena = dictArena
 						dst.DictOffsets = dictOffsets
+						dst.DictAllASCII = dictAllASCII
 					}
 				}
 			}
@@ -12104,14 +12222,18 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 
 			// Fast zero-copy path when a single granule supplies the entire batch column.
 			if activeBlocks == 1 && singleBlockIdx >= 0 {
-				block := partCol.Blocks[singleBlockIdx]
+				block := &partCol.Blocks[singleBlockIdx]
 				if !prunedUsed && (block.Descriptor.FirstRow != 0 || block.Descriptor.RowCount != rowCount) {
 					return 0, false, fmt.Errorf("collections: typed-column adapter column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, singleBlockIdx, block.Descriptor.FirstRow, block.Descriptor.FirstRow+block.Descriptor.RowCount, rowCount)
 				}
 				granuleKey.granuleIdx = int32(singleBlockIdx)
-				entry, err := typedColumnAdapterDecodeGranuleCached(cache, granuleKey, col, partCol, singleBlockIdx, block, scratch)
-				if err != nil {
-					return 0, false, err
+				entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+				if !ok {
+					var err error
+					entry, err = typedColumnAdapterDecodeGranuleMiss(cache, granuleKey, col, &partCol, singleBlockIdx, block, scratch)
+					if err != nil {
+						return 0, false, err
+					}
 				}
 				switch field.ValueType {
 				case ColumnStoreValueInt64:
@@ -12166,15 +12288,94 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 				colScratch.bools = bools
 			}
 
+			// Specialized non-nullable, unpruned hot loops: zero per-granule
+			// type switch, nullable check, or prune check.
+			if !field.Nullable && !prunedUsed {
+				switch field.ValueType {
+				case ColumnStoreValueInt64, ColumnStoreValueString:
+					for bi := range partCol.Blocks {
+						block := &partCol.Blocks[bi]
+						granuleKey.granuleIdx = int32(bi)
+						entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+						if !ok {
+							var err error
+							entry, err = typedColumnAdapterDecodeGranuleMiss(cache, granuleKey, col, &partCol, bi, block, scratch)
+							if err != nil {
+								return 0, false, err
+							}
+						}
+						start := block.Descriptor.FirstRow
+						if start < 0 || start+entry.rows > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, bi, start, start+entry.rows, rowCount)
+						}
+						copy(ints[start:], entry.int64s)
+					}
+					if field.ValueType == ColumnStoreValueInt64 {
+						dst.Int64s = ints
+					} else {
+						dst.DictCodes = ints
+					}
+					batch.Columns[i] = dst
+					continue
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					for bi := range partCol.Blocks {
+						block := &partCol.Blocks[bi]
+						granuleKey.granuleIdx = int32(bi)
+						entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+						if !ok {
+							var err error
+							entry, err = typedColumnAdapterDecodeGranuleMiss(cache, granuleKey, col, &partCol, bi, block, scratch)
+							if err != nil {
+								return 0, false, err
+							}
+						}
+						start := block.Descriptor.FirstRow
+						if start < 0 || start+entry.rows > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, bi, start, start+entry.rows, rowCount)
+						}
+						copy(flts[start:], entry.float64s)
+					}
+					dst.Float64s = flts
+					batch.Columns[i] = dst
+					continue
+				case ColumnStoreValueBool:
+					for bi := range partCol.Blocks {
+						block := &partCol.Blocks[bi]
+						granuleKey.granuleIdx = int32(bi)
+						entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+						if !ok {
+							var err error
+							entry, err = typedColumnAdapterDecodeGranuleMiss(cache, granuleKey, col, &partCol, bi, block, scratch)
+							if err != nil {
+								return 0, false, err
+							}
+						}
+						start := block.Descriptor.FirstRow
+						if start < 0 || start+entry.rows > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, bi, start, start+entry.rows, rowCount)
+						}
+						copy(bools[start:], entry.bools)
+					}
+					dst.Bools = bools
+					batch.Columns[i] = dst
+					continue
+				}
+			}
+
 			dstOff := 0
-			for bi, block := range partCol.Blocks {
+			for bi := range partCol.Blocks {
 				if prunedUsed && !keepBlock[bi] {
 					continue
 				}
+				block := &partCol.Blocks[bi]
 				granuleKey.granuleIdx = int32(bi)
-				entry, err := typedColumnAdapterDecodeGranuleCached(cache, granuleKey, col, partCol, bi, block, scratch)
-				if err != nil {
-					return 0, false, err
+				entry, ok := cache.getGranuleCompactWithPartHash(partHash, granuleKey)
+				if !ok {
+					var err error
+					entry, err = typedColumnAdapterDecodeGranuleMiss(cache, granuleKey, col, &partCol, bi, block, scratch)
+					if err != nil {
+						return 0, false, err
+					}
 				}
 				start := dstOff
 				if !prunedUsed {

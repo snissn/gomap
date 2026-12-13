@@ -174,3 +174,124 @@ func BenchmarkDecodeIndexedDenseColumnBlock(b *testing.B) {
 		}
 	})
 }
+
+func TestBytesAllASCII(t *testing.T) {
+	if !BytesAllASCII(nil) {
+		t.Fatal("nil slice must be AllASCII")
+	}
+	if !BytesAllASCII([]byte{}) {
+		t.Fatal("empty slice must be AllASCII")
+	}
+	for n := 1; n <= 72; n++ {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(i & 0x7f)
+		}
+		if !BytesAllASCII(buf) {
+			t.Fatalf("len=%d pure ASCII returned false", n)
+		}
+		for pos := 0; pos < n; pos++ {
+			for _, bad := range []byte{0x80, 0xc3, 0xe6, 0xf0, 0xff} {
+				buf[pos] = bad
+				if BytesAllASCII(buf) {
+					t.Fatalf("len=%d pos=%d byte=0x%02x returned true", n, pos, bad)
+				}
+				buf[pos] = byte(pos & 0x7f)
+			}
+		}
+	}
+}
+
+func TestFlatDictionaryAllASCII_V1AndV2(t *testing.T) {
+	cases := []struct {
+		name    string
+		values  []string
+		wantAll bool
+	}{
+		{name: "empty_only", values: []string{""}, wantAll: true},
+		{name: "pure_ascii", values: []string{"", "alpha", "https://example.org/path?a=1&b=2", "zeta-099"}, wantAll: true},
+		{name: "utf8_2byte", values: []string{"alpha", "café", "zeta"}, wantAll: false},
+		{name: "utf8_3byte", values: []string{"alpha", "日本語", "zeta"}, wantAll: false},
+		{name: "utf8_4byte", values: []string{"alpha", "rocket-🚀", "zeta"}, wantAll: false},
+	}
+
+	for _, perCol := range []bool{false, true} {
+		verLabel := "v1"
+		if perCol {
+			verLabel = "v2"
+		}
+		for _, tc := range cases {
+			t.Run(verLabel+"/"+tc.name, func(t *testing.T) {
+				rows := len(tc.values)
+				ids := make([]int64, rows)
+				codes := make([]int64, rows)
+				dict := make(map[string]int64, rows)
+				for i, v := range tc.values {
+					ids[i] = int64(i + 1)
+					codes[i] = int64(i)
+					dict[v] = int64(i)
+				}
+				opts := Options{
+					SchemaVersion: 1,
+					SchemaMode:    ColumnSchemaFixed,
+					Columns: []ColumnDefinition{
+						{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64},
+						{Name: "s", Type: ColumnTypeLowCardinalityCode, Cardinality: uint32(rows)},
+					},
+					LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+					SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+					PartPolicy:        ColumnPartPolicy{RowsPerGranule: rows, DefaultCodecBlockRows: rows},
+				}
+				part, err := BuildColumnPart(7508, opts, Batch{
+					Rows:    rows,
+					Columns: map[string][]int64{"id": ids, "s": codes},
+				})
+				if err != nil {
+					t.Fatalf("BuildColumnPart: %v", err)
+				}
+				img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+					Dictionaries:              map[string]map[string]int64{"s": dict},
+					PerColumnDictionaryBlocks: perCol,
+				})
+				if err != nil {
+					t.Fatalf("BuildColumnPartImage: %v", err)
+				}
+				parsed, err := ParseColumnPartImage(img.Bytes)
+				if err != nil {
+					t.Fatalf("ParseColumnPartImage: %v", err)
+				}
+				decoded, err := parsed.DictionariesForModes(map[string]DictionaryDecodeMode{
+					"s": {FlatValuesByCode: true},
+				})
+				if err != nil {
+					t.Fatalf("DictionariesForModes: %v", err)
+				}
+				flat, ok := decoded.FlatValuesByCode["s"]
+				if !ok {
+					t.Fatalf("missing FlatValuesByCode[s]")
+				}
+				if flat.AllASCII != tc.wantAll {
+					t.Fatalf("FlatDictionary.AllASCII=%v want %v", flat.AllASCII, tc.wantAll)
+				}
+				if flat.Len() != len(tc.values) {
+					t.Fatalf("flat.Len()=%d want %d", flat.Len(), len(tc.values))
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkBytesAllASCII(b *testing.B) {
+	data := make([]byte, 1<<20)
+	for i := range data {
+		data[i] = byte('a' + (i % 26))
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !BytesAllASCII(data) {
+			b.Fatal("expected true")
+		}
+	}
+}

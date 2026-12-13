@@ -2571,12 +2571,57 @@ func decodeDenseDictionarySectionForColumnInto(dictionaryBytes []byte, target st
 	return nil, scratch, false, nil
 }
 
+// BytesAllASCII reports whether every byte in data is 7-bit ASCII (< 0x80)
+// using an 8-byte SWAR scan (unrolled 4x to 32 bytes per iteration).
+func BytesAllASCII(data []byte) bool {
+	const hiBitMask = uint64(0x8080808080808080)
+	i := 0
+	for ; i+32 <= len(data); i += 32 {
+		w := binary.LittleEndian.Uint64(data[i:i+8]) |
+			binary.LittleEndian.Uint64(data[i+8:i+16]) |
+			binary.LittleEndian.Uint64(data[i+16:i+24]) |
+			binary.LittleEndian.Uint64(data[i+24:i+32])
+		if w&hiBitMask != 0 {
+			return false
+		}
+	}
+	for ; i+8 <= len(data); i += 8 {
+		if binary.LittleEndian.Uint64(data[i:i+8])&hiBitMask != 0 {
+			return false
+		}
+	}
+	for ; i < len(data); i++ {
+		if data[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 // FlatDictionary stores an immutable, pointer-free dictionary as a single
 // contiguous byte arena plus N+1 uint32 offsets where entry j is
-// Arena[Offsets[j]:Offsets[j+1]].
+// Arena[Offsets[j]:Offsets[j+1]]. AllASCII is true when every byte in Arena
+// is 7-bit ASCII (< 0x80), computed once at decode time.
 type FlatDictionary struct {
-	Arena   []byte
-	Offsets []uint32
+	Arena    []byte
+	Offsets  []uint32
+	AllASCII bool
+}
+
+func newFlatDictionary(arena []byte, offsets []uint32) FlatDictionary {
+	var trimmedArena []byte
+	if len(arena) > 0 {
+		trimmedArena = arena[:len(arena):len(arena)]
+	}
+	var trimmedOffsets []uint32
+	if len(offsets) > 0 {
+		trimmedOffsets = offsets[:len(offsets):len(offsets)]
+	}
+	return FlatDictionary{
+		Arena:    trimmedArena,
+		Offsets:  trimmedOffsets,
+		AllASCII: BytesAllASCII(trimmedArena),
+	}
 }
 
 // Len returns the number of dictionary entries stored in f.
@@ -2590,7 +2635,7 @@ func (f FlatDictionary) Len() int {
 func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
 	n := len(vals)
 	if n == 0 {
-		return FlatDictionary{}, true
+		return FlatDictionary{AllASCII: true}, true
 	}
 	totalBytes := 0
 	for _, s := range vals {
@@ -2613,10 +2658,7 @@ func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
 		}
 	}
 	offsets[n] = uint32(pos)
-	return FlatDictionary{
-		Arena:   arena[:totalBytes:totalBytes],
-		Offsets: offsets[: n+1 : n+1],
-	}, true
+	return newFlatDictionary(arena[:totalBytes], offsets[:n+1]), true
 }
 
 type DictionaryDecodeMode struct {
@@ -3068,10 +3110,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 				for j := entries; j <= targetCard; j++ {
 					offsets[j] = uint32(pos)
 				}
-				out.FlatValuesByCode[name] = FlatDictionary{
-					Arena:   arena[:totalStrBytes:totalStrBytes],
-					Offsets: offsets[: targetCard+1 : targetCard+1],
-				}
+				out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:targetCard+1])
 				continue
 			}
 			valuesByCode := make([]string, targetCard)
@@ -3373,10 +3412,7 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 		}
 		if wantFlat {
 			offsets[entries] = uint32(pos)
-			out.FlatValuesByCode[name] = FlatDictionary{
-				Arena:   arena[:totalStrBytes:totalStrBytes],
-				Offsets: offsets[: entries+1 : entries+1],
-			}
+			out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:entries+1])
 		}
 		if mode.Forward {
 			out.Forward[name] = values
@@ -3932,10 +3968,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 			return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
 		}
 		offsets[entries] = uint32(pos)
-		out.FlatValuesByCode[name] = FlatDictionary{
-			Arena:   arena[:totalStrBytes:totalStrBytes],
-			Offsets: offsets[: entries+1 : entries+1],
-		}
+		out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:entries+1])
 		return nil
 	}
 
@@ -3995,10 +4028,7 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 	}
 	if wantFlat {
 		offsets[entries] = uint32(pos)
-		out.FlatValuesByCode[name] = FlatDictionary{
-			Arena:   arena[:totalStrBytes:totalStrBytes],
-			Offsets: offsets[: entries+1 : entries+1],
-		}
+		out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:entries+1])
 	}
 	if mode.Forward {
 		out.Forward[name] = values
@@ -4062,10 +4092,7 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 			for j := entries; j <= targetCard; j++ {
 				offsets[j] = uint32(pos)
 			}
-			out.FlatValuesByCode[name] = FlatDictionary{
-				Arena:   arena[:totalStrBytes:totalStrBytes],
-				Offsets: offsets[: targetCard+1 : targetCard+1],
-			}
+			out.FlatValuesByCode[name] = newFlatDictionary(arena[:totalStrBytes], offsets[:targetCard+1])
 			return nil
 		}
 		valuesByCode := make([]string, targetCard)
