@@ -1215,6 +1215,79 @@ func TestColumnBlockCache_PointerFreeTypesAndIntrusiveArena(t *testing.T) {
 	}
 }
 
+func TestColumnBlockCache_LookupDictCode64BitOffsets(t *testing.T) {
+	// Construct a sorted flat dictionary using dictOffsets64 (as used for >4 GiB
+	// dictionaries) and verify binary-search lookup and zone predicate evaluation.
+	arena := []byte("alpha" + "beta" + "gamma")
+	offsets64 := []uint64{0, 5, 9, 14}
+	cd := &columnBlockCachedDict{
+		dictArena:     arena,
+		dictOffsets64: offsets64,
+		approxBytes:   columnBlockCacheEntryOverheadBytes + int64(len(arena)) + int64(len(offsets64))*8,
+	}
+	col := typedColumnAdapterColumn{
+		cachedProjectedDict: cd,
+	}
+	for wantCode, wantVal := range []string{"alpha", "beta", "gamma"} {
+		code, ok := typedColumnAdapterLookupDictCode(col, wantVal)
+		if !ok || code != int64(wantCode) {
+			t.Fatalf("lookup(%q)=(%d,%v) want (%d,true)", wantVal, code, ok, wantCode)
+		}
+	}
+	if _, ok := typedColumnAdapterLookupDictCode(col, "missing"); ok {
+		t.Fatalf("lookup(missing) unexpectedly succeeded")
+	}
+	if !evalStringColumnZonePredicate(col, ColumnZonePredicate{Op: ColumnZoneOpEq, IsString: true, StrVal: "beta"}) {
+		t.Fatalf("expected Eq(beta) to match")
+	}
+	if evalStringColumnZonePredicate(col, ColumnZonePredicate{Op: ColumnZoneOpEq, IsString: true, StrVal: "delta"}) {
+		t.Fatalf("expected Eq(delta) to prune")
+	}
+	if !evalStringColumnZonePredicate(col, ColumnZonePredicate{Op: ColumnZoneOpIn, IsString: true, StrSet: []string{"delta", "gamma"}}) {
+		t.Fatalf("expected In(delta,gamma) to match")
+	}
+}
+
+func TestColumnBlockCache_InternerReclamation(t *testing.T) {
+	cache := newColumnBlockCache(4 << 20)
+	pkA := i5BlockCachePartKey("/tmp/reclaimA", "nsA", 1, 0)
+	pkB := i5BlockCachePartKey("/tmp/reclaimB", "nsB", 1, 0)
+	g := newColumnBlockCachedInt64Granule([]int64{1, 2, 3}, nil, nil)
+
+	if !cache.putGranule(pkA, "colA", 0, g) || !cache.putGranule(pkB, "colB", 0, g) {
+		t.Fatalf("putGranule failed")
+	}
+	if cache.roots.len() != 2 || cache.namespaces.len() != 2 || cache.cols.len() != 2 {
+		t.Fatalf("unexpected interner counts: roots=%d ns=%d cols=%d", cache.roots.len(), cache.namespaces.len(), cache.cols.len())
+	}
+
+	// InvalidateNamespace reclaims nsA when no other root uses it.
+	if removed := cache.InvalidateNamespace("/tmp/reclaimA", "nsA"); removed != 1 {
+		t.Fatalf("InvalidateNamespace removed=%d want 1", removed)
+	}
+	if cache.namespaces.len() != 1 {
+		t.Fatalf("expected nsA to be reclaimed, namespaces.len()=%d", cache.namespaces.len())
+	}
+
+	// InvalidateRoot reclaims /tmp/reclaimA.
+	cache.InvalidateRoot("/tmp/reclaimA")
+	if cache.roots.len() != 1 {
+		t.Fatalf("expected /tmp/reclaimA to be reclaimed, roots.len()=%d", cache.roots.len())
+	}
+
+	// pruneUnusedInterners reclaims colA (no longer referenced by any active entry).
+	cache.pruneUnusedInterners()
+	if cache.cols.len() != 1 {
+		t.Fatalf("expected colA to be pruned, cols.len()=%d", cache.cols.len())
+	}
+
+	// Clear reclaims all remaining interned metadata.
+	cache.Clear()
+	if cache.roots.len() != 0 || cache.namespaces.len() != 0 || cache.cols.len() != 0 {
+		t.Fatalf("expected Clear to reclaim all interners, got roots=%d ns=%d cols=%d", cache.roots.len(), cache.namespaces.len(), cache.cols.len())
+	}
+}
+
 func BenchmarkColumnBlockCache_GCScanLargeCache(b *testing.B) {
 	const numEntries = 50000
 	cache := newColumnBlockCache(256 << 20)

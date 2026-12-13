@@ -20,7 +20,8 @@ const (
 	columnBlockCacheEntryOverheadBytes int64 = 128
 	columnBlockCacheMapEntryBytes      int64 = 48
 
-	columnBlockCacheNoIdx int32 = -1
+	columnBlockCacheNoIdx             int32 = -1
+	columnBlockCacheInternPruneThresh int32 = 4096
 )
 
 const (
@@ -76,12 +77,19 @@ func columnBlockDictModeMask(mode typedColumnAdapterDictionaryMode) uint8 {
 }
 
 // columnBlockStringInterner maps small cardinality metadata strings (rootDir,
-// namespace, column name) to dense uint32 IDs so cache keys and shard index
-// maps remain 100% pointer-free (noscan for Go's GC). Reads are lock-free.
+// namespace, column name) to dense monotonic uint32 IDs so cache keys and shard
+// index maps remain 100% pointer-free (noscan for Go's GC). Reads are lock-free
+// and unreferenced strings are reclaimed on invalidation, Clear, and eviction
+// pruning.
 type columnBlockStringInterner struct {
-	mu   sync.Mutex
-	m    atomic.Pointer[map[string]uint32]
-	byID []string // guarded by mu; index 0 is reserved (invalid)
+	mu     sync.Mutex
+	m      atomic.Pointer[map[string]uint32]
+	count  atomic.Int32
+	nextID uint32 // guarded by mu; monotonic, 0 is reserved (invalid)
+}
+
+func (in *columnBlockStringInterner) len() int {
+	return int(in.count.Load())
 }
 
 func (in *columnBlockStringInterner) lookup(s string) (uint32, bool) {
@@ -107,21 +115,90 @@ func (in *columnBlockStringInterner) intern(s string) uint32 {
 			return id
 		}
 	}
-	if len(in.byID) == 0 {
-		in.byID = append(in.byID, "")
+	n := 0
+	if cur != nil {
+		n = len(*cur)
 	}
-	next := make(map[string]uint32, len(in.byID)+1)
+	next := make(map[string]uint32, n+1)
 	if cur != nil {
 		for k, v := range *cur {
 			next[k] = v
 		}
 	}
+	in.nextID++
+	if in.nextID == 0 {
+		in.nextID = 1
+	}
 	owned := strings.Clone(s)
-	id := uint32(len(in.byID))
-	in.byID = append(in.byID, owned)
+	id := in.nextID
 	next[owned] = id
 	in.m.Store(&next)
+	in.count.Store(int32(len(next)))
 	return id
+}
+
+func (in *columnBlockStringInterner) delete(s string, expectedID uint32) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	cur := in.m.Load()
+	if cur == nil {
+		return
+	}
+	id, ok := (*cur)[s]
+	if !ok || id != expectedID {
+		return
+	}
+	if len(*cur) == 1 {
+		in.m.Store(nil)
+		in.count.Store(0)
+		return
+	}
+	next := make(map[string]uint32, len(*cur)-1)
+	for k, v := range *cur {
+		if k != s {
+			next[k] = v
+		}
+	}
+	in.m.Store(&next)
+	in.count.Store(int32(len(next)))
+}
+
+func (in *columnBlockStringInterner) clear() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.m.Store(nil)
+	in.count.Store(0)
+}
+
+func (in *columnBlockStringInterner) prune(inUse map[uint32]struct{}) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	cur := in.m.Load()
+	if cur == nil || len(*cur) == 0 {
+		return
+	}
+	kept := 0
+	for _, id := range *cur {
+		if _, ok := inUse[id]; ok {
+			kept++
+		}
+	}
+	if kept == len(*cur) {
+		return
+	}
+	if kept == 0 {
+		in.m.Store(nil)
+		in.count.Store(0)
+		return
+	}
+	next := make(map[string]uint32, kept)
+	for k, id := range *cur {
+		if _, ok := inUse[id]; ok {
+			next[k] = id
+		}
+	}
+	in.m.Store(&next)
+	in.count.Store(int32(len(next)))
 }
 
 // columnBlockCompactPartKey is a pointer-free representation of
@@ -1248,7 +1325,37 @@ func (c *columnBlockCache) evictBytes(targetBytes int64, preferredShard int) int
 			totalFreed += shardFreed
 		}
 	}
+	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
+		c.namespaces.count.Load() > columnBlockCacheInternPruneThresh ||
+		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
+		c.pruneUnusedInterners()
+	}
 	return totalFreed
+}
+
+// pruneUnusedInterners removes interned metadata strings that are no longer
+// referenced by any active cache entry across all shards. Monotonic IDs ensure
+// newly interned strings never alias any historical ID.
+func (c *columnBlockCache) pruneUnusedInterners() {
+	if c == nil {
+		return
+	}
+	activeRoots := make(map[uint32]struct{})
+	activeNamespaces := make(map[uint32]struct{})
+	activeCols := make(map[uint32]struct{})
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.mu.Lock()
+		for k := range shard.entries {
+			activeRoots[k.part.rootID] = struct{}{}
+			activeNamespaces[k.part.namespaceID] = struct{}{}
+			activeCols[k.colID] = struct{}{}
+		}
+		shard.mu.Unlock()
+	}
+	c.roots.prune(activeRoots)
+	c.namespaces.prune(activeNamespaces)
+	c.cols.prune(activeCols)
 }
 
 func (c *columnBlockCache) InvalidateSegment(rootDir, namespace string, fileID uint32) int {
@@ -1280,22 +1387,36 @@ func (c *columnBlockCache) InvalidateNamespace(rootDir, namespace string) int {
 	if !ok {
 		return 0
 	}
-	return c.invalidateMatching(func(k columnBlockCompactKey) bool {
-		return k.part.rootID == rootID && k.part.namespaceID == nsID
+	nsStillUsed := false
+	removed := c.invalidateMatching(func(k columnBlockCompactKey) bool {
+		if k.part.rootID == rootID && k.part.namespaceID == nsID {
+			return true
+		}
+		if k.part.namespaceID == nsID {
+			nsStillUsed = true
+		}
+		return false
 	})
+	if !nsStillUsed {
+		c.namespaces.delete(namespace, nsID)
+	}
+	return removed
 }
 
 func (c *columnBlockCache) InvalidateRoot(rootDir string) int {
 	if c == nil || rootDir == "" {
 		return 0
 	}
-	rootID, ok := c.roots.lookup(filepath.Clean(rootDir))
+	cleanRoot := filepath.Clean(rootDir)
+	rootID, ok := c.roots.lookup(cleanRoot)
 	if !ok {
 		return 0
 	}
-	return c.invalidateMatching(func(k columnBlockCompactKey) bool {
+	removed := c.invalidateMatching(func(k columnBlockCompactKey) bool {
 		return k.part.rootID == rootID
 	})
+	c.roots.delete(cleanRoot, rootID)
+	return removed
 }
 
 func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) bool) int {
@@ -1352,6 +1473,9 @@ func (c *columnBlockCache) Clear() {
 			c.invalidations.Add(uint64(removed))
 		}
 	}
+	c.roots.clear()
+	c.namespaces.clear()
+	c.cols.clear()
 }
 
 func (c *columnBlockCache) Close() {

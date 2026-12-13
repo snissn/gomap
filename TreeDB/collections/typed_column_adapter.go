@@ -14253,8 +14253,8 @@ func typedColumnAdapterLookupDictCode(col typedColumnAdapterColumn, target strin
 		code, ok := col.Dictionary[target]
 		return code, ok
 	}
-	if cd := col.cachedProjectedDict; cd != nil && len(cd.dictOffsets) > 1 {
-		n := len(cd.dictOffsets) - 1
+	if cd := col.cachedProjectedDict; cd != nil && cd.count() > 0 {
+		n := cd.count()
 		lo, hi := 0, n
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)
