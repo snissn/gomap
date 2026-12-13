@@ -493,3 +493,149 @@ func TestBatchEvictLeaseClosedAfterRecordCleared(t *testing.T) {
 		t.Fatalf("expected batched eviction to close at least one lease")
 	}
 }
+
+func TestNamespaceTableBoundedZeroAllocInstall(t *testing.T) {
+	nsFor := func(c uint64) Namespace {
+		return Namespace{Kind: CollectionNamespace, Collection: c, Domain: 1, Interpretation: 1}
+	}
+	key := []byte("short-key")
+
+	t.Run("inline-8-slot", func(t *testing.T) {
+		j, err := New(8, 64<<20, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.Close()
+
+		if j.nsIndex != nil {
+			t.Fatalf("expected nil nsIndex for 8-slot ring, got len=%d", len(j.nsIndex))
+		}
+		if len(j.nsTable) != 8 {
+			t.Fatalf("len(nsTable)=%d want 8", len(j.nsTable))
+		}
+
+		var eff [1]Effect
+		eff[0] = Effect{Kind: PointEffect, Key: key}
+		seq := uint64(0)
+		for i := 0; i < 1000; i++ {
+			seq++
+			eff[0].Namespace = nsFor(seq)
+			p, err := j.PrepareEffects(nil, nil, false, eff[:])
+			if err != nil || !j.Install(p, seq) {
+				t.Fatalf("install seq=%d failed: %v", seq, err)
+			}
+			if j.nsLen > 8 {
+				t.Fatalf("seq=%d nsLen=%d exceeds ring capacity 8", seq, j.nsLen)
+			}
+		}
+		verifyHistoryInvariants(t, j)
+		if j.nsCompactions == 0 {
+			t.Fatalf("expected inline namespace compaction to run")
+		}
+		_, _, floor := j.State()
+		for c := floor + 1; c <= seq; c++ {
+			if !j.PointChangedIn(floor, nsFor(c), key) {
+				t.Fatalf("retained write c=%d lost at start=floor(%d)", c, floor)
+			}
+		}
+
+		eff[0].Key = nil
+		allocs := testing.AllocsPerRun(200, func() {
+			seq++
+			eff[0].Namespace = nsFor(seq)
+			p, err := j.PrepareEffects(nil, nil, false, eff[:])
+			if err != nil || !j.Install(p, seq) {
+				t.Fatalf("install seq=%d failed: %v", seq, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("8-slot distinct-namespace Prepare+Install allocs=%.1f want 0", allocs)
+		}
+	})
+
+	t.Run("preallocated-64-slot", func(t *testing.T) {
+		j, err := New(64, 64<<20, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.Close()
+
+		if len(j.nsTable) != 64 || len(j.nsIndex) != 128 {
+			t.Fatalf("unexpected preallocated namespace backing: table=%d index=%d", len(j.nsTable), len(j.nsIndex))
+		}
+
+		var eff [1]Effect
+		eff[0] = Effect{Kind: PointEffect, Key: key}
+		seq := uint64(0)
+		for i := 0; i < 500; i++ {
+			seq++
+			eff[0].Namespace = nsFor(seq)
+			p, err := j.PrepareEffects(nil, nil, false, eff[:])
+			if err != nil || !j.Install(p, seq) {
+				t.Fatalf("install seq=%d failed: %v", seq, err)
+			}
+			if j.nsLen > 64 {
+				t.Fatalf("seq=%d nsLen=%d exceeds ring capacity 64", seq, j.nsLen)
+			}
+		}
+		verifyHistoryInvariants(t, j)
+		if j.nsCompactions == 0 {
+			t.Fatalf("expected preallocated namespace compaction to run")
+		}
+		_, _, floor := j.State()
+		for c := floor + 1; c <= seq; c++ {
+			if !j.PointChangedIn(floor, nsFor(c), key) {
+				t.Fatalf("retained write c=%d lost at start=floor(%d)", c, floor)
+			}
+		}
+
+		eff[0].Key = nil
+		allocs := testing.AllocsPerRun(200, func() {
+			seq++
+			eff[0].Namespace = nsFor(seq)
+			p, err := j.PrepareEffects(nil, nil, false, eff[:])
+			if err != nil || !j.Install(p, seq) {
+				t.Fatalf("install seq=%d failed: %v", seq, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("64-slot distinct-namespace Prepare+Install allocs=%.1f want 0", allocs)
+		}
+	})
+}
+
+func TestControlAllocationSizesIncludesNamespaceBacking(t *testing.T) {
+	for _, n := range []int{8, 16} {
+		tbl, idx := nsTableAllocationSizes(n)
+		if tbl != 0 || idx != 0 {
+			t.Fatalf("n=%d expected zero external namespace backing, got table=%d index=%d", n, tbl, idx)
+		}
+		s := ControlAllocationSizes(n)
+		wantSlot4 := 2*uint64(unsafe.Sizeof(uintptr(0))) + uint64(bulkChunkCapacity(n))*uint64(unsafe.Sizeof(bulkPointChunk{}))
+		if s[4] != wantSlot4 {
+			t.Fatalf("n=%d s[4]=%d want %d", n, s[4], wantSlot4)
+		}
+	}
+
+	for _, n := range []int{32, 4096, 65536} {
+		tbl, idx := nsTableAllocationSizes(n)
+		if tbl == 0 || idx == 0 {
+			t.Fatalf("n=%d expected nonzero preallocated namespace backing, got table=%d index=%d", n, tbl, idx)
+		}
+		s := ControlAllocationSizes(n)
+		wantSlot4 := 2*uint64(unsafe.Sizeof(uintptr(0))) + uint64(bulkChunkCapacity(n))*uint64(unsafe.Sizeof(bulkPointChunk{})) + tbl + idx
+		if s[4] != wantSlot4 {
+			t.Fatalf("n=%d s[4]=%d want %d", n, s[4], wantSlot4)
+		}
+		// Pre-PR baseline had a 64B latest struct (2*n*64B index) with no nsInline
+		// array in History; verify total control charge stays strictly smaller for
+		// large rings despite preallocating and charging the namespace table.
+		total := s[0] + s[1] + s[2] + s[3] + s[4]
+		prePRIndexDelta := uint64(2*n) * (64 - uint64(unsafe.Sizeof(latest{})))
+		prePRHistoryDelta := uint64(unsafe.Sizeof(History{}.nsInline)) + uint64(unsafe.Sizeof(History{}.nsTable)) + uint64(unsafe.Sizeof(History{}.nsIndex)) + 2*8
+		prePRBaseline := total + prePRIndexDelta - prePRHistoryDelta - tbl - idx
+		if n >= 4096 && total >= prePRBaseline {
+			t.Fatalf("n=%d total=%d should remain strictly below pre-PR baseline=%d", n, total, prePRBaseline)
+		}
+	}
+}

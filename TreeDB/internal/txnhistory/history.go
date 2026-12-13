@@ -605,10 +605,36 @@ type History struct {
 	admit                                        Admit
 	barriers                                     BarrierStats
 	nsInline                                     [16]nsEntry
-	nsOverflow                                   []nsEntry
-	nsMap                                        map[Namespace]uint16
+	nsTable                                      []nsEntry
+	nsIndex                                      []uint16
 	nsLen                                        int
 	nsCompactions                                uint64
+}
+
+func nsTableCap(n int) int {
+	if n > latestNSMask {
+		return latestNSMask
+	}
+	return n
+}
+
+func nsIndexCap(nsCap int) int {
+	if nsCap <= len(History{}.nsInline) {
+		return 0
+	}
+	capSize := 1
+	for capSize < 2*nsCap {
+		capSize <<= 1
+	}
+	return capSize
+}
+
+func nsTableAllocationSizes(n int) (tableBytes, indexBytes uint64) {
+	nsCap := nsTableCap(n)
+	if nsCap <= len(History{}.nsInline) {
+		return 0, 0
+	}
+	return uint64(nsCap) * uint64(unsafe.Sizeof(nsEntry{})), uint64(nsIndexCap(nsCap)) * uint64(unsafe.Sizeof(uint16(0)))
 }
 
 // ControlAllocationSizes reports the same concrete original arrays that New
@@ -616,7 +642,14 @@ type History struct {
 // after record layouts change; n must satisfy New's ring-size contract.
 func ControlAllocationSizes(n int) [5]uint64 {
 	bulkBytes := uint64(bulkChunkCapacity(n)) * uint64(unsafe.Sizeof(bulkPointChunk{}))
-	return [5]uint64{uint64(unsafe.Sizeof(History{})), uint64(n) * uint64(unsafe.Sizeof(mutation{})), uint64(2*n) * uint64(unsafe.Sizeof(latest{})), uint64(n) * uint64(unsafe.Sizeof(effect{})), 2*uint64(unsafe.Sizeof(uintptr(0))) + bulkBytes}
+	nsTableBytes, nsIndexBytes := nsTableAllocationSizes(n)
+	return [5]uint64{
+		uint64(unsafe.Sizeof(History{})),
+		uint64(n) * uint64(unsafe.Sizeof(mutation{})),
+		uint64(2*n) * uint64(unsafe.Sizeof(latest{})),
+		uint64(n) * uint64(unsafe.Sizeof(effect{})),
+		2*uint64(unsafe.Sizeof(uintptr(0))) + bulkBytes + nsTableBytes + nsIndexBytes,
+	}
 }
 
 func New(n int, maxBytes uint64, admit Admit) (*History, error) {
@@ -636,7 +669,24 @@ func New(n int, maxBytes uint64, admit Admit) (*History, error) {
 	if bulkCap := bulkChunkCapacity(n); bulkCap > 0 {
 		bulkChunks = make([]bulkPointChunk, bulkCap)
 	}
-	return &History{records: make([]mutation, n), index: make([]latest, 2*n), staging: make([]effect, n), bulkChunks: bulkChunks, seed: maphash.MakeSeed(), lease: lease, admit: admit, maxBytes: maxBytes}, nil
+	h := &History{
+		records:    make([]mutation, n),
+		index:      make([]latest, 2*n),
+		staging:    make([]effect, n),
+		bulkChunks: bulkChunks,
+		seed:       maphash.MakeSeed(),
+		lease:      lease,
+		admit:      admit,
+		maxBytes:   maxBytes,
+	}
+	nsCap := nsTableCap(n)
+	if nsCap <= len(h.nsInline) {
+		h.nsTable = h.nsInline[:nsCap]
+	} else {
+		h.nsTable = make([]nsEntry, nsCap)
+		h.nsIndex = make([]uint16, nsIndexCap(nsCap))
+	}
+	return h, nil
 }
 func (j *History) clearPending(closeLease bool) {
 	if !j.pending.borrowed {
@@ -670,90 +720,128 @@ func (j *History) namespaceForID(id uint16) Namespace {
 	if id == 0 {
 		return Namespace{}
 	}
-	idx := int(id) - 1
-	if idx < len(j.nsInline) {
-		return j.nsInline[idx].ns
-	}
-	return j.nsOverflow[idx-len(j.nsInline)].ns
+	return j.nsTable[id-1].ns
 }
 
 func (j *History) nsEntryForID(id uint16) nsEntry {
 	if id == 0 {
 		return nsEntry{}
 	}
-	idx := int(id) - 1
-	if idx < len(j.nsInline) {
-		return j.nsInline[idx]
-	}
-	return j.nsOverflow[idx-len(j.nsInline)]
+	return j.nsTable[id-1]
 }
 
 func (j *History) lookupNamespace(ns Namespace) (uint16, uint64, bool) {
 	if ns == (Namespace{}) {
 		return 0, 0, true
 	}
-	if j.nsMap != nil {
-		id, ok := j.nsMap[ns]
-		if !ok {
+	if j.nsIndex == nil || j.nsLen <= 8 {
+		for i := 0; i < j.nsLen; i++ {
+			if j.nsTable[i].ns == ns {
+				return uint16(i + 1), j.nsTable[i].hash, true
+			}
+		}
+		return 0, 0, false
+	}
+	hash := j.hashNamespace(ns)
+	nsMask := uint64(len(j.nsIndex) - 1)
+	slot := int(hash & nsMask)
+	for {
+		id := j.nsIndex[slot]
+		if id == 0 {
 			return 0, 0, false
 		}
-		return id, j.nsEntryForID(id).hash, true
-	}
-	for i := 0; i < j.nsLen; i++ {
-		if j.nsInline[i].ns == ns {
-			return uint16(i + 1), j.nsInline[i].hash, true
+		ent := j.nsTable[id-1]
+		if ent.hash == hash && ent.ns == ns {
+			return id, ent.hash, true
 		}
+		slot = (slot + 1) & int(nsMask)
 	}
-	return 0, 0, false
 }
 
 func (j *History) compactNamespaces() {
 	j.nsCompactions++
-	oldInline := j.nsInline
-	oldOverflow := j.nsOverflow
-	oldEntry := func(id uint16) nsEntry {
-		idx := int(id) - 1
-		if idx < len(oldInline) {
-			return oldInline[idx]
-		}
-		return oldOverflow[idx-len(oldInline)]
+	oldLen := j.nsLen
+	if oldLen == 0 {
+		return
 	}
-	remap := make(map[uint16]uint16)
-	j.nsInline = [16]nsEntry{}
-	j.nsOverflow = nil
-	j.nsMap = nil
-	j.nsLen = 0
+	if j.nsIndex == nil {
+		// Inline mode (n <= len(j.nsInline)): use a stack-allocated remap table
+		// and compact j.nsTable (backed by j.nsInline[:n]) in place with zero
+		// heap allocations.
+		var remap [len(History{}.nsInline) + 1]uint16
+		for i := range j.index {
+			ent := &j.index[i]
+			if ent.seq == 0 {
+				continue
+			}
+			if oldID := ent.nsID(); oldID != 0 {
+				remap[oldID] = 1
+			}
+		}
+		newLen := 0
+		for oldID := 1; oldID <= oldLen; oldID++ {
+			if remap[oldID] != 0 {
+				j.nsTable[newLen] = j.nsTable[oldID-1]
+				newLen++
+				remap[oldID] = uint16(newLen)
+			}
+		}
+		clear(j.nsTable[newLen:oldLen])
+		for i := range j.index {
+			ent := &j.index[i]
+			if ent.seq == 0 {
+				continue
+			}
+			if oldID := ent.nsID(); oldID != 0 {
+				newID := remap[oldID]
+				ent.meta = (ent.meta &^ (uint64(latestNSMask) << latestNSShift)) | (uint64(newID) << latestNSShift)
+			}
+		}
+		j.nsLen = newLen
+		return
+	}
+
+	// Preallocated table mode (n > len(j.nsInline)): reuse j.nsIndex as a
+	// zero-allocation remap table (len(j.nsIndex) >= 2*len(j.nsTable) > oldLen),
+	// compact j.nsTable in place, rewrite j.index nsIDs, and rebuild j.nsIndex.
+	clear(j.nsIndex)
 	for i := range j.index {
 		ent := &j.index[i]
 		if ent.seq == 0 {
 			continue
 		}
-		oldID := ent.nsID()
-		if oldID == 0 {
+		if oldID := ent.nsID(); oldID != 0 {
+			j.nsIndex[oldID] = 1
+		}
+	}
+	newLen := 0
+	for oldID := 1; oldID <= oldLen; oldID++ {
+		if j.nsIndex[oldID] != 0 {
+			j.nsTable[newLen] = j.nsTable[oldID-1]
+			newLen++
+			j.nsIndex[oldID] = uint16(newLen)
+		}
+	}
+	clear(j.nsTable[newLen:oldLen])
+	for i := range j.index {
+		ent := &j.index[i]
+		if ent.seq == 0 {
 			continue
 		}
-		newID, ok := remap[oldID]
-		if !ok {
-			e := oldEntry(oldID)
-			if j.nsLen < len(j.nsInline) {
-				j.nsInline[j.nsLen] = e
-			} else {
-				if j.nsMap == nil {
-					j.nsMap = make(map[Namespace]uint16, 32)
-					for k := 0; k < len(j.nsInline); k++ {
-						j.nsMap[j.nsInline[k].ns] = uint16(k + 1)
-					}
-				}
-				j.nsOverflow = append(j.nsOverflow, e)
-			}
-			j.nsLen++
-			newID = uint16(j.nsLen)
-			if j.nsMap != nil {
-				j.nsMap[e.ns] = newID
-			}
-			remap[oldID] = newID
+		if oldID := ent.nsID(); oldID != 0 {
+			newID := j.nsIndex[oldID]
+			ent.meta = (ent.meta &^ (uint64(latestNSMask) << latestNSShift)) | (uint64(newID) << latestNSShift)
 		}
-		ent.meta = (ent.meta &^ (uint64(latestNSMask) << latestNSShift)) | (uint64(newID) << latestNSShift)
+	}
+	clear(j.nsIndex[:oldLen+1])
+	j.nsLen = newLen
+	nsMask := uint64(len(j.nsIndex) - 1)
+	for i := 0; i < newLen; i++ {
+		slot := int(j.nsTable[i].hash & nsMask)
+		for j.nsIndex[slot] != 0 {
+			slot = (slot + 1) & int(nsMask)
+		}
+		j.nsIndex[slot] = uint16(i + 1)
 	}
 }
 
@@ -764,53 +852,52 @@ func (j *History) internNamespace(ns Namespace) (uint16, uint64) {
 	if id, hash, ok := j.lookupNamespace(ns); ok {
 		return id, hash
 	}
-	if j.nsLen >= latestNSMask {
+	nsCap := len(j.nsTable)
+	if j.nsLen >= nsCap {
 		j.compactNamespaces()
 		// Keep bounded headroom when distinct live namespaces saturate the
-		// 15-bit nsID space: retire oldest history in chunks (advancing floor
-		// conservatively) and re-compact so a nonzero namespace is never
-		// truncated to ID 0 and subsequent installs do not thrash compaction.
-		targetMaxNS := latestNSMask - minFreeNSIDs
-		if j.nsLen > targetMaxNS && j.count > 0 {
-			evictChunk := len(j.records) / 16
-			if evictChunk < minFreeNSIDs {
-				evictChunk = minFreeNSIDs
-			}
-			for j.nsLen > targetMaxNS && j.count > 0 {
-				remaining := evictChunk
-				if remaining > j.count {
-					remaining = j.count
+		// 15-bit nsID space (rings with n > latestNSMask): retire oldest
+		// history in chunks (advancing floor conservatively) and re-compact
+		// so a nonzero namespace is never truncated to ID 0 and subsequent
+		// installs do not thrash compaction.
+		if nsCap == latestNSMask {
+			targetMaxNS := latestNSMask - minFreeNSIDs
+			if j.nsLen > targetMaxNS && j.count > 0 {
+				evictChunk := len(j.records) / 16
+				if evictChunk < minFreeNSIDs {
+					evictChunk = minFreeNSIDs
 				}
-				for remaining > 0 && j.count > 0 {
-					before := j.count
-					if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
-						j.evictBulkPointsHead()
-					} else {
-						j.evictRegularBatch(remaining)
+				for j.nsLen > targetMaxNS && j.count > 0 {
+					remaining := evictChunk
+					if remaining > j.count {
+						remaining = j.count
 					}
-					remaining -= before - j.count
+					for remaining > 0 && j.count > 0 {
+						before := j.count
+						if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
+							j.evictBulkPointsHead()
+						} else {
+							j.evictRegularBatch(remaining)
+						}
+						remaining -= before - j.count
+					}
+					j.compactNamespaces()
 				}
-				j.compactNamespaces()
 			}
 		}
 	}
 	hash := j.hashNamespace(ns)
-	e := nsEntry{ns: ns, hash: hash}
-	if j.nsLen < len(j.nsInline) {
-		j.nsInline[j.nsLen] = e
-		j.nsLen++
-		return uint16(j.nsLen), hash
-	}
-	if j.nsMap == nil {
-		j.nsMap = make(map[Namespace]uint16, 32)
-		for i := 0; i < len(j.nsInline); i++ {
-			j.nsMap[j.nsInline[i].ns] = uint16(i + 1)
-		}
-	}
-	j.nsOverflow = append(j.nsOverflow, e)
+	j.nsTable[j.nsLen] = nsEntry{ns: ns, hash: hash}
 	j.nsLen++
 	id := uint16(j.nsLen)
-	j.nsMap[ns] = id
+	if j.nsIndex != nil {
+		nsMask := uint64(len(j.nsIndex) - 1)
+		slot := int(hash & nsMask)
+		for j.nsIndex[slot] != 0 {
+			slot = (slot + 1) & int(nsMask)
+		}
+		j.nsIndex[slot] = id
+	}
 	return id, hash
 }
 
@@ -1946,8 +2033,8 @@ func (j *History) Close() {
 	j.bulkMaxSeq = 0
 	j.nsLen = 0
 	j.nsInline = [16]nsEntry{}
-	j.nsOverflow = nil
-	j.nsMap = nil
+	j.nsTable = nil
+	j.nsIndex = nil
 	j.admit = nil
 	if j.lease != nil {
 		j.lease.Close()
