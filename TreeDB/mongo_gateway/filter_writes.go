@@ -1808,6 +1808,187 @@ func validateFindSortDocument(doc wire.Document, sortSpec findSort) error {
 	return nil
 }
 
+type simpleSortCandidate struct {
+	typ      bson.Type
+	inline   bool
+	intVal   int64
+	floatVal float64
+	bytesVal []byte
+}
+
+func (c *simpleSortCandidate) set(v bson.RawValue) {
+	c.typ = v.Type
+	switch v.Type {
+	case bson.TypeInt32:
+		if len(v.Value) == 4 {
+			c.inline = true
+			c.intVal = int64(int32(binary.LittleEndian.Uint32(v.Value)))
+			return
+		}
+	case bson.TypeInt64, bson.TypeDateTime:
+		if len(v.Value) == 8 {
+			c.inline = true
+			c.intVal = int64(binary.LittleEndian.Uint64(v.Value))
+			return
+		}
+	case bson.TypeDouble:
+		if len(v.Value) == 8 {
+			c.inline = true
+			c.floatVal = math.Float64frombits(binary.LittleEndian.Uint64(v.Value))
+			return
+		}
+	case bson.TypeBoolean:
+		if len(v.Value) == 1 {
+			c.inline = true
+			c.intVal = int64(v.Value[0])
+			return
+		}
+	case bson.TypeNull:
+		c.inline = true
+		return
+	}
+	c.inline = false
+	c.bytesVal = append(c.bytesVal[:0], v.Value...)
+}
+
+func (c *simpleSortCandidate) rawValue(scratch *[8]byte) bson.RawValue {
+	if c.inline {
+		switch c.typ {
+		case bson.TypeInt32:
+			binary.LittleEndian.PutUint32(scratch[:4], uint32(int32(c.intVal)))
+			return bson.RawValue{Type: bson.TypeInt32, Value: scratch[:4]}
+		case bson.TypeInt64, bson.TypeDateTime:
+			binary.LittleEndian.PutUint64(scratch[:8], uint64(c.intVal))
+			return bson.RawValue{Type: c.typ, Value: scratch[:8]}
+		case bson.TypeDouble:
+			binary.LittleEndian.PutUint64(scratch[:8], math.Float64bits(c.floatVal))
+			return bson.RawValue{Type: bson.TypeDouble, Value: scratch[:8]}
+		case bson.TypeBoolean:
+			scratch[0] = byte(c.intVal)
+			return bson.RawValue{Type: bson.TypeBoolean, Value: scratch[:1]}
+		case bson.TypeNull:
+			return bson.RawValue{Type: bson.TypeNull}
+		}
+	}
+	return bson.RawValue{Type: c.typ, Value: c.bytesVal}
+}
+
+func compareSimpleSortValue(v bson.RawValue, best *simpleSortCandidate) int {
+	vt := v.Type
+	bt := best.typ
+	if (vt == bson.TypeInt32 || vt == bson.TypeInt64) && (bt == bson.TypeInt32 || bt == bson.TypeInt64) && best.inline {
+		var lv int64
+		if vt == bson.TypeInt32 {
+			if len(v.Value) != 4 {
+				goto slow
+			}
+			lv = int64(int32(binary.LittleEndian.Uint32(v.Value)))
+		} else {
+			if len(v.Value) != 8 {
+				goto slow
+			}
+			lv = int64(binary.LittleEndian.Uint64(v.Value))
+		}
+		if lv < best.intVal {
+			return -1
+		}
+		if lv > best.intVal {
+			return 1
+		}
+		return 0
+	}
+	if vt == bson.TypeDouble && bt == bson.TypeDouble && best.inline && len(v.Value) == 8 {
+		lf := math.Float64frombits(binary.LittleEndian.Uint64(v.Value))
+		rf := best.floatVal
+		if !math.IsNaN(lf) && !math.IsNaN(rf) {
+			if lf < rf {
+				return -1
+			}
+			if lf > rf {
+				return 1
+			}
+			return 0
+		}
+	}
+	if (vt == bson.TypeInt32 || vt == bson.TypeInt64) && bt == bson.TypeDouble && best.inline {
+		var lv int64
+		if vt == bson.TypeInt32 {
+			if len(v.Value) != 4 {
+				goto slow
+			}
+			lv = int64(int32(binary.LittleEndian.Uint32(v.Value)))
+		} else {
+			if len(v.Value) != 8 {
+				goto slow
+			}
+			lv = int64(binary.LittleEndian.Uint64(v.Value))
+		}
+		if !math.IsNaN(best.floatVal) {
+			var scratch [8]byte
+			return rawBSONCompareInt64Float64(lv, best.floatVal, v, best.rawValue(&scratch))
+		}
+	}
+	if vt == bson.TypeDouble && (bt == bson.TypeInt32 || bt == bson.TypeInt64) && best.inline && len(v.Value) == 8 {
+		lf := math.Float64frombits(binary.LittleEndian.Uint64(v.Value))
+		if !math.IsNaN(lf) {
+			var scratch [8]byte
+			return -rawBSONCompareInt64Float64(best.intVal, lf, best.rawValue(&scratch), v)
+		}
+	}
+	if vt == bson.TypeString && bt == bson.TypeString {
+		if lb, lok := rawValueStringBytes(v); lok {
+			if rb, rok := rawValueStringBytes(bson.RawValue{Type: bson.TypeString, Value: best.bytesVal}); rok {
+				return bytes.Compare(lb, rb)
+			}
+		}
+	}
+	if vt == bson.TypeDateTime && bt == bson.TypeDateTime && best.inline && len(v.Value) == 8 {
+		lv := int64(binary.LittleEndian.Uint64(v.Value))
+		if lv < best.intVal {
+			return -1
+		}
+		if lv > best.intVal {
+			return 1
+		}
+		return 0
+	}
+	if vt == bson.TypeBoolean && bt == bson.TypeBoolean && best.inline && len(v.Value) == 1 {
+		lv := int64(v.Value[0])
+		if lv < best.intVal {
+			return -1
+		}
+		if lv > best.intVal {
+			return 1
+		}
+		return 0
+	}
+	if vt == bson.TypeNull && bt == bson.TypeNull {
+		return 0
+	}
+slow:
+	var scratch [8]byte
+	return compareRawValues(v, best.rawValue(&scratch))
+}
+
+func compareCandidateRecordID(recordID, doc, bestID []byte, bestIDVal bson.RawValue) int {
+	var leftID, rightID bson.RawValue
+	if len(recordID) >= 2 && recordID[0] == primaryKeyPrefixBSONValue {
+		leftID = bson.RawValue{Type: bson.Type(recordID[1]), Value: recordID[2:]}
+	} else if v, ok := lookupTopLevelRawValue(doc, "_id"); ok {
+		leftID = v
+	} else {
+		leftID = bson.RawValue{Type: bson.TypeNull}
+	}
+	if len(bestID) >= 2 && bestID[0] == primaryKeyPrefixBSONValue {
+		rightID = bson.RawValue{Type: bson.Type(bestID[1]), Value: bestID[2:]}
+	} else if !bestIDVal.IsZero() {
+		rightID = bestIDVal
+	} else {
+		rightID = bson.RawValue{Type: bson.TypeNull}
+	}
+	return compareRawValues(leftID, rightID)
+}
+
 // selectFindAndModifyCandidateKey returns the primary key of the single winning
 // document for findAndModify (update or remove), avoiding full-collection slice
 // allocation and sorting when no secondary filter index forces a fallback.
@@ -1854,7 +2035,7 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 	// satisfies the filter (and sort order, when sorted) with no residual
 	// filters, fetch only the single winning primary key directly from the
 	// index.
-	if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
+	if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 && len(meta.Indexes) > 0 {
 		if candidate, ok := compoundIndexPlanFor(meta, plan); ok && compoundPlanPaginationSafe(candidate, plan) && len(candidate.prefixChoices) <= 1 {
 			ids, _, used, err := s.compoundIndexPlanIDsForCandidate(col, plan, candidate)
 			if err != nil {
@@ -1893,7 +2074,7 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 	// executeFind(limit: 1) so selective indexes are preserved for both sorted
 	// and unsorted findAndModify commands (including when the matching document
 	// lies beyond MaxFindScanDocuments in collection order).
-	useIndexedExecuteFind := findPlanHasDirectCandidate(meta, plan.predicates)
+	useIndexedExecuteFind := len(plan.predicates) > 0 && findPlanHasDirectCandidate(meta, plan.predicates)
 	if !useIndexedExecuteFind && len(plan.orBranches) > 0 {
 		if _, ok, err := planOrUnion(meta, plan); err == nil && ok {
 			useIndexedExecuteFind = true
@@ -1925,35 +2106,117 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 	// Unindexed streaming top-1 borrowed scan: avoids cloning all documents into
 	// a slice and avoids O(N log N) sorting.
 	maxDocuments := s.maxFindScanDocuments()
+	unconditional := isUnconditionalFindPlan(plan)
+	isBSON := format == collections.DocumentFormatBSON
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
 	hasDottedSort := sortHasDottedTerm(plan.sort)
 	simpleSingleSort := !hasDottedSort && len(plan.sort.terms) <= 1 && plan.sort.field != ""
 	simpleSortField := plan.sort.field
 	simpleSortDesc := plan.sort.desc
 
-	decoder, err := newFindDocumentDecoder(col, format)
-	if err != nil {
-		return nil, false, err
-	}
-	defer func() { _ = decoder.Close() }()
-	activeDecoder := decoder
-	var refreshedDecoder *findDocumentDecoder
-	defer func() {
-		if refreshedDecoder != nil {
-			_ = refreshedDecoder.Close()
+	if isBSON && unconditional && simpleSingleSort {
+		var (
+			bestIDArr [32]byte
+			bestID    = bestIDArr[:0]
+			bestIDVal bson.RawValue
+			bestIDBuf []byte
+			bestSort  simpleSortCandidate
+			hasBest   bool
+		)
+		truncated, scanErr := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			v, ok := lookupTopLevelRawValue(record.Document, simpleSortField)
+			if !ok {
+				v = bson.RawValue{Type: bson.TypeNull}
+			}
+			if !hasBest {
+				bestID = append(bestID[:0], record.ID...)
+				if len(record.ID) < 2 || record.ID[0] != primaryKeyPrefixBSONValue {
+					if idVal, idOK := lookupTopLevelRawValue(record.Document, "_id"); idOK {
+						bestIDBuf = append(bestIDBuf[:0], idVal.Value...)
+						bestIDVal = bson.RawValue{Type: idVal.Type, Value: bestIDBuf}
+					} else {
+						bestIDVal = bson.RawValue{}
+					}
+				}
+				bestSort.set(v)
+				hasBest = true
+				return true, nil
+			}
+			cmp := compareSimpleSortValue(v, &bestSort)
+			if simpleSortDesc {
+				cmp = -cmp
+			}
+			if cmp == 0 {
+				cmp = compareCandidateRecordID(record.ID, record.Document, bestID, bestIDVal)
+			}
+			if cmp < 0 {
+				bestID = append(bestID[:0], record.ID...)
+				if len(record.ID) < 2 || record.ID[0] != primaryKeyPrefixBSONValue {
+					if idVal, idOK := lookupTopLevelRawValue(record.Document, "_id"); idOK {
+						bestIDBuf = append(bestIDBuf[:0], idVal.Value...)
+						bestIDVal = bson.RawValue{Type: idVal.Type, Value: bestIDBuf}
+					} else {
+						bestIDVal = bson.RawValue{}
+					}
+				}
+				bestSort.set(v)
+			}
+			return true, nil
+		})
+		if scanErr != nil {
+			return nil, false, scanErr
 		}
-	}()
+		if truncated {
+			return nil, false, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
+		}
+		if !hasBest {
+			return nil, false, nil
+		}
+		if len(bestID) == 0 {
+			if bestIDVal.IsZero() {
+				return nil, false, errors.New("Mongo gateway selected document has no _id")
+			}
+			key, err := encodePrimaryKey(bestIDVal)
+			if err != nil {
+				return nil, false, err
+			}
+			return key, true, nil
+		}
+		return bytes.Clone(bestID), true, nil
+	}
 
 	var (
-		bestID      []byte
-		bestDoc     wire.Document
-		bestSortVal bson.RawValue
-		hasBest     bool
+		activeDecoder    findDocumentDecoder
+		refreshedDecoder *findDocumentDecoder
+	)
+	if !isBSON {
+		decoder, err := newFindDocumentDecoder(col, format)
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = decoder.Close() }()
+		activeDecoder = decoder
+		defer func() {
+			if refreshedDecoder != nil {
+				_ = refreshedDecoder.Close()
+			}
+		}()
+	}
+
+	var (
+		bestID    []byte
+		bestIDVal bson.RawValue
+		bestIDBuf []byte
+		bestDoc   wire.Document
+		bestSort  simpleSortCandidate
+		hasBest   bool
 	)
 	for attempt := 0; ; attempt++ {
 		bestID = bestID[:0]
+		bestIDVal = bson.RawValue{}
+		bestIDBuf = bestIDBuf[:0]
 		bestDoc = bestDoc[:0]
-		bestSortVal = bson.RawValue{}
+		bestSort = simpleSortCandidate{}
 		hasBest = false
 		decodeFailed := false
 		truncated, scanErr := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
@@ -1963,30 +2226,48 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 				ok    bool
 				err   error
 			)
-			if !hasBoolBranches {
-				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
-				if err != nil {
-					return false, err
-				}
-				if ok && !match {
-					return true, nil
-				}
-			}
-			if !ok || hasBoolBranches {
-				doc, err = activeDecoder.decodeBorrowed(record.Document)
-				if err != nil {
-					decodeFailed = true
-					return false, err
-				}
-				match, err = documentMatchesPlan(doc, plan)
-				if err != nil || !match {
-					return err == nil, err
+			if unconditional {
+				if isBSON {
+					doc = wire.Document(record.Document)
+				} else {
+					doc, err = activeDecoder.decodeBorrowed(record.Document)
+					if err != nil {
+						decodeFailed = true
+						return false, err
+					}
 				}
 			} else {
-				doc, err = activeDecoder.decodeBorrowed(record.Document)
-				if err != nil {
-					decodeFailed = true
-					return false, err
+				if !hasBoolBranches {
+					match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+					if err != nil {
+						return false, err
+					}
+					if ok && !match {
+						return true, nil
+					}
+				}
+				if !ok || hasBoolBranches {
+					if isBSON {
+						doc = wire.Document(record.Document)
+					} else {
+						doc, err = activeDecoder.decodeBorrowed(record.Document)
+						if err != nil {
+							decodeFailed = true
+							return false, err
+						}
+					}
+					match, err = documentMatchesPlan(doc, plan)
+					if err != nil || !match {
+						return err == nil, err
+					}
+				} else if isBSON {
+					doc = wire.Document(record.Document)
+				} else {
+					doc, err = activeDecoder.decodeBorrowed(record.Document)
+					if err != nil {
+						decodeFailed = true
+						return false, err
+					}
 				}
 			}
 			if hasDottedSort {
@@ -1994,46 +2275,55 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 					return false, err
 				}
 			}
-			if !hasBest {
-				bestDoc = append(bestDoc[:0], doc...)
-				bestID = append(bestID[:0], record.ID...)
-				if simpleSingleSort {
-					v := bson.Raw(bestDoc).Lookup(simpleSortField)
-					if v.IsZero() {
-						v = bson.RawValue{Type: bson.TypeNull}
-					}
-					bestSortVal = v
-				}
-				hasBest = true
-				return true, nil
-			}
-			better := false
 			if simpleSingleSort {
-				v := bson.Raw(doc).Lookup(simpleSortField)
-				if v.IsZero() {
+				v, vOK := lookupTopLevelRawValue(doc, simpleSortField)
+				if !vOK {
 					v = bson.RawValue{Type: bson.TypeNull}
 				}
-				cmp := compareRawValues(v, bestSortVal)
+				if !hasBest {
+					bestID = append(bestID[:0], record.ID...)
+					if len(record.ID) < 2 || record.ID[0] != primaryKeyPrefixBSONValue {
+						if idVal, idOK := lookupTopLevelRawValue(doc, "_id"); idOK {
+							bestIDBuf = append(bestIDBuf[:0], idVal.Value...)
+							bestIDVal = bson.RawValue{Type: idVal.Type, Value: bestIDBuf}
+						} else {
+							bestIDVal = bson.RawValue{}
+						}
+					}
+					bestSort.set(v)
+					hasBest = true
+					return true, nil
+				}
+				cmp := compareSimpleSortValue(v, &bestSort)
 				if simpleSortDesc {
 					cmp = -cmp
 				}
 				if cmp == 0 {
-					cmp = compareDocumentField(doc, bestDoc, "_id")
+					cmp = compareCandidateRecordID(record.ID, doc, bestID, bestIDVal)
 				}
-				better = cmp < 0
-			} else {
-				better = compareDocumentsForFindSort(doc, bestDoc, plan.sort) < 0
+				if cmp < 0 {
+					bestID = append(bestID[:0], record.ID...)
+					if len(record.ID) < 2 || record.ID[0] != primaryKeyPrefixBSONValue {
+						if idVal, idOK := lookupTopLevelRawValue(doc, "_id"); idOK {
+							bestIDBuf = append(bestIDBuf[:0], idVal.Value...)
+							bestIDVal = bson.RawValue{Type: idVal.Type, Value: bestIDBuf}
+						} else {
+							bestIDVal = bson.RawValue{}
+						}
+					}
+					bestSort.set(v)
+				}
+				return true, nil
 			}
-			if better {
+			if !hasBest {
 				bestDoc = append(bestDoc[:0], doc...)
 				bestID = append(bestID[:0], record.ID...)
-				if simpleSingleSort {
-					v := bson.Raw(bestDoc).Lookup(simpleSortField)
-					if v.IsZero() {
-						v = bson.RawValue{Type: bson.TypeNull}
-					}
-					bestSortVal = v
-				}
+				hasBest = true
+				return true, nil
+			}
+			if compareDocumentsForFindSort(doc, bestDoc, plan.sort) < 0 {
+				bestDoc = append(bestDoc[:0], doc...)
+				bestID = append(bestID[:0], record.ID...)
 			}
 			return true, nil
 		})
@@ -2058,7 +2348,12 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 			return nil, false, nil
 		}
 		if len(bestID) == 0 {
-			id := bson.Raw(bestDoc).Lookup("_id")
+			var id bson.RawValue
+			if simpleSingleSort {
+				id = bestIDVal
+			} else {
+				id = bson.Raw(bestDoc).Lookup("_id")
+			}
 			if id.IsZero() {
 				return nil, false, errors.New("Mongo gateway selected document has no _id")
 			}
