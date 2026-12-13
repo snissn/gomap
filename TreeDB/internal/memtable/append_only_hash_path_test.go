@@ -175,18 +175,34 @@ func TestAppendOnlyHashIndexCollisionsWithPrecomputedHash(t *testing.T) {
 	}
 
 	entries := make([]appendOnlyEntry, 0, len(distinctKeys)*2)
+	extKeys := make([][]byte, 0, len(distinctKeys)*2)
+	addExt := func(k []byte) int {
+		pos := len(entries)
+		var ent appendOnlyEntry
+		if len(k) > 0 {
+			extIdx := uint32(len(extKeys))
+			extKeys = append(extKeys, k)
+			ent.keyLoc = appendOnlyKeyLocExtBit | extIdx
+			ent.keyLen = uint32(len(k))
+		}
+		entries = append(entries, ent)
+		return pos
+	}
 	var idx appendOnlyHashIndex
 
 	for i, k := range distinctKeys {
-		entries = append(entries, appendOnlyEntry{key: k})
-		idx.setWithHash(entries, k, forcedHash, i, len(distinctKeys))
+		pos := addExt(k)
+		idx.setWithHash(entries, nil, extKeys, k, forcedHash, pos, len(distinctKeys))
+		if pos != i {
+			t.Fatalf("unexpected entry pos=%d want=%d", pos, i)
+		}
 	}
 	if idx.len() != len(distinctKeys) {
 		t.Fatalf("len=%d want=%d", idx.len(), len(distinctKeys))
 	}
 
 	for i, k := range distinctKeys {
-		got, ok := idx.getWithHash(entries, k, forcedHash)
+		got, ok := idx.getWithHash(entries, nil, extKeys, k, forcedHash)
 		if !ok || got != i {
 			t.Fatalf("getWithHash(%q)=(%d,%v) want=(%d,true)", k, got, ok, i)
 		}
@@ -194,18 +210,17 @@ func TestAppendOnlyHashIndexCollisionsWithPrecomputedHash(t *testing.T) {
 
 	// Overwrite an existing colliding key in place.
 	overwriteKey := distinctKeys[2]
-	newPos := len(entries)
-	entries = append(entries, appendOnlyEntry{key: overwriteKey})
-	idx.setWithHash(entries, overwriteKey, forcedHash, newPos, len(distinctKeys))
+	newPos := addExt(overwriteKey)
+	idx.setWithHash(entries, nil, extKeys, overwriteKey, forcedHash, newPos, len(distinctKeys))
 	if idx.len() != len(distinctKeys) {
 		t.Fatalf("after overwrite len=%d want=%d", idx.len(), len(distinctKeys))
 	}
-	if got, ok := idx.getWithHash(entries, overwriteKey, forcedHash); !ok || got != newPos {
+	if got, ok := idx.getWithHash(entries, nil, extKeys, overwriteKey, forcedHash); !ok || got != newPos {
 		t.Fatalf("after overwrite getWithHash=(%d,%v) want=(%d,true)", got, ok, newPos)
 	}
 
 	// Lookup a non-existent key with the same colliding hash.
-	if _, ok := idx.getWithHash(entries, []byte("absent-colliding-key"), forcedHash); ok {
+	if _, ok := idx.getWithHash(entries, nil, extKeys, []byte("absent-colliding-key"), forcedHash); ok {
 		t.Fatalf("expected miss for absent colliding key")
 	}
 }

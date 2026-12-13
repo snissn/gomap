@@ -120,14 +120,14 @@ func (t *appendOnlyHashIndex) grow(newCap int) {
 	t.slots = newSlots
 }
 
-func (t *appendOnlyHashIndex) get(entries []appendOnlyEntry, key []byte) (int, bool) {
+func (t *appendOnlyHashIndex) get(entries []appendOnlyEntry, keyChunks, extKeys [][]byte, key []byte) (int, bool) {
 	if t.count == 0 || len(t.slots) == 0 {
 		return 0, false
 	}
-	return t.getWithHash(entries, key, xxhash.Sum64(key))
+	return t.getWithHash(entries, keyChunks, extKeys, key, xxhash.Sum64(key))
 }
 
-func (t *appendOnlyHashIndex) getWithHash(entries []appendOnlyEntry, key []byte, h uint64) (int, bool) {
+func (t *appendOnlyHashIndex) getWithHash(entries []appendOnlyEntry, keyChunks, extKeys [][]byte, key []byte, h uint64) (int, bool) {
 	slots := t.slots
 	n := len(slots)
 	if t.count == 0 || n == 0 {
@@ -142,19 +142,22 @@ func (t *appendOnlyHashIndex) getWithHash(entries []appendOnlyEntry, key []byte,
 		}
 		if slot.hash == h {
 			idx := slot.entryPlus1 - 1
-			if idx >= 0 && idx < len(entries) && bytes.Equal(appendOnlyEntryKey(&entries[idx]), key) {
-				return idx, true
+			if idx >= 0 && idx < len(entries) {
+				ent := &entries[idx]
+				if int(ent.keyLen) == len(key) && bytes.Equal(appendOnlyEntryKeyView(ent, keyChunks, extKeys), key) {
+					return idx, true
+				}
 			}
 		}
 		pos = int(uint64(pos+1) & mask)
 	}
 }
 
-func (t *appendOnlyHashIndex) set(entries []appendOnlyEntry, key []byte, idx int, reserveHint int) {
-	t.setWithHash(entries, key, xxhash.Sum64(key), idx, reserveHint)
+func (t *appendOnlyHashIndex) set(entries []appendOnlyEntry, keyChunks, extKeys [][]byte, key []byte, idx int, reserveHint int) {
+	t.setWithHash(entries, keyChunks, extKeys, key, xxhash.Sum64(key), idx, reserveHint)
 }
 
-func (t *appendOnlyHashIndex) setWithHash(entries []appendOnlyEntry, key []byte, h uint64, idx int, reserveHint int) {
+func (t *appendOnlyHashIndex) setWithHash(entries []appendOnlyEntry, keyChunks, extKeys [][]byte, key []byte, h uint64, idx int, reserveHint int) {
 	if len(t.slots) == 0 {
 		hint := reserveHint
 		if hint < 1 {
@@ -180,9 +183,12 @@ func (t *appendOnlyHashIndex) setWithHash(entries []appendOnlyEntry, key []byte,
 		}
 		if slot.hash == h {
 			existingIdx := slot.entryPlus1 - 1
-			if existingIdx >= 0 && existingIdx < len(entries) && bytes.Equal(appendOnlyEntryKey(&entries[existingIdx]), key) {
-				slots[pos].entryPlus1 = idx + 1
-				return
+			if existingIdx >= 0 && existingIdx < len(entries) {
+				ent := &entries[existingIdx]
+				if int(ent.keyLen) == len(key) && bytes.Equal(appendOnlyEntryKeyView(ent, keyChunks, extKeys), key) {
+					slots[pos].entryPlus1 = idx + 1
+					return
+				}
 			}
 		}
 		pos = int(uint64(pos+1) & mask)

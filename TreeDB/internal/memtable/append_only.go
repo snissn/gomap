@@ -61,7 +61,23 @@ const (
 	// headroom so append-heavy commit paths do not repeatedly grow and copy the
 	// entry slice while filling a large mutable memtable.
 	appendOnlyReserveHeadroomDivisor = 1
+
+	// keyLoc bit layout (uint32):
+	//   bit 31:     1 = external slice in AppendOnly.extKeys, 0 = AppendOnly.keyArena.chunks
+	//   bits 0..30: chunk or external slice index
+	appendOnlyKeyLocExtBit  = uint32(1 << 31)
+	appendOnlyKeyLocIdxMask = appendOnlyKeyLocExtBit - 1
+
+	// valLoc bit layout (uint32):
+	//   bits 24..31: entry flags byte (node.FlagInline / FlagTombstone / FlagPointer)
+	//   bit 23:      1 = external slice in AppendOnly.extVals, 0 = AppendOnly.valueArena.chunks
+	//   bits 0..22:  chunk or external slice index (up to 8,388,607)
+	appendOnlyValLocFlagsShift = 24
+	appendOnlyValLocExtBit     = uint32(1 << 23)
+	appendOnlyValLocIdxMask    = appendOnlyValLocExtBit - 1
 )
+
+var appendOnlyEmptyKey = []byte{}
 
 var appendOnlyEntryPoolRetainBudgetBytes = uint64(256 << 20)
 var appendOnlyValueArenaPoolRetainBudgetBytes = uint64(64 << 20)
@@ -132,17 +148,86 @@ func putAppendOnlySortItems(p *[]appendOnlySortItem, items []appendOnlySortItem)
 	appendOnlySortItemPool.Put(p)
 }
 
+// appendOnlyEntry is a compact (48 B), 100% pointer-free (noscan) record so
+// Go's GC completely skips scanning AppendOnly.entries regardless of table size.
 type appendOnlyEntry struct {
-	key         []byte
-	value       []byte
-	ptr         page.ValuePtr
-	revision    page.EntryRevision
-	inlineKey   [appendOnlyInlineKeyLen]byte
-	flags       byte
-	keyInline   bool
-	keyArena    bool
-	keyReusable bool
-	valueOwned  bool
+	ptr      page.ValuePtr
+	revision page.EntryRevision
+	keyLoc   uint32
+	keyOff   uint32
+	keyLen   uint32
+	valLoc   uint32
+	valOff   uint32
+	valLen   uint32
+}
+
+func (e *appendOnlyEntry) flags() byte {
+	return byte(e.valLoc >> appendOnlyValLocFlagsShift)
+}
+
+type appendOnlyDataView struct {
+	keyChunks [][]byte
+	extKeys   [][]byte
+	valChunks [][]byte
+	extVals   [][]byte
+}
+
+// appendOnlyEntryKeyView returns a read-only view of ent's key bytes for
+// internal comparisons (hash probes, binary search, sorting). Callers must not
+// append to the returned slice; use appendOnlyEntryKeyFrom for slices exposed
+// outside AppendOnly.
+func appendOnlyEntryKeyView(ent *appendOnlyEntry, keyChunks, extKeys [][]byte) []byte {
+	n := ent.keyLen
+	if n == 0 {
+		return appendOnlyEmptyKey
+	}
+	loc := ent.keyLoc
+	if loc&appendOnlyKeyLocExtBit != 0 {
+		return extKeys[loc&appendOnlyKeyLocIdxMask]
+	}
+	off := ent.keyOff
+	return keyChunks[loc][off : off+n]
+}
+
+func appendOnlyEntryKeyFrom(ent *appendOnlyEntry, keyChunks, extKeys [][]byte) []byte {
+	n := ent.keyLen
+	if n == 0 {
+		return appendOnlyEmptyKey
+	}
+	loc := ent.keyLoc
+	if loc&appendOnlyKeyLocExtBit != 0 {
+		return extKeys[loc&appendOnlyKeyLocIdxMask]
+	}
+	off := ent.keyOff
+	return keyChunks[loc][off : off+n : off+n]
+}
+
+func appendOnlyEntryValueFrom(ent *appendOnlyEntry, valChunks, extVals [][]byte) []byte {
+	n := ent.valLen
+	if n == 0 {
+		return nil
+	}
+	loc := ent.valLoc
+	idx := loc & appendOnlyValLocIdxMask
+	if loc&appendOnlyValLocExtBit != 0 {
+		return extVals[idx]
+	}
+	off := ent.valOff
+	return valChunks[idx][off : off+n : off+n]
+}
+
+func (v appendOnlyDataView) entryKey(ent *appendOnlyEntry) []byte {
+	if ent == nil {
+		return nil
+	}
+	return appendOnlyEntryKeyFrom(ent, v.keyChunks, v.extKeys)
+}
+
+func (v appendOnlyDataView) entryValue(ent *appendOnlyEntry) []byte {
+	if ent == nil {
+		return nil
+	}
+	return appendOnlyEntryValueFrom(ent, v.valChunks, v.extVals)
 }
 
 type appendOnlyValueArena struct {
@@ -222,7 +307,10 @@ type AppendOnly struct {
 	indexBuf       []int
 	keyArena       appendOnlyKeyArena
 	valueArena     appendOnlyValueArena
+	extKeys        [][]byte
+	extVals        [][]byte
 	count          int
+	reserveHint    int
 	snapCount      int
 	sizeBytes      int64
 
@@ -233,6 +321,7 @@ type AppendOnly struct {
 	hasPointers atomic.Bool
 	hasLast     bool
 	lastIdx     int
+	lastKey     []byte
 
 	iteratorLeaseMu   sync.Mutex
 	iteratorLeaseCond *sync.Cond
@@ -712,7 +801,6 @@ func putAppendOnlyEntries(entries []appendOnlyEntry) {
 		return
 	}
 	full := entries[:cap(entries)]
-	clear(full)
 	class, ok := appendOnlyEntryPoolClassForReusableCapacity(cap(entries))
 	if !ok {
 		recordAppendOnlyEntryPoolAdmissionDrop(appendOnlyEntryPoolBytes(cap(entries)))
@@ -743,9 +831,7 @@ func getAppendOnlyIteratorEntries(length int) []appendOnlyEntry {
 	}
 	if v := appendOnlyIteratorPool.Get(); v != nil {
 		if entries, ok := v.([]appendOnlyEntry); ok && cap(entries) >= length {
-			out := entries[:length]
-			clear(out)
-			return out
+			return entries[:length]
 		}
 	}
 	return make([]appendOnlyEntry, length)
@@ -755,7 +841,6 @@ func putAppendOnlyIteratorEntries(entries []appendOnlyEntry) {
 	if entries == nil || cap(entries) == 0 || cap(entries) > appendOnlyIteratorPoolMaxCap {
 		return
 	}
-	clear(entries)
 	appendOnlyIteratorPool.Put(entries[:0])
 }
 
@@ -853,24 +938,27 @@ func newAppendOnlyWithInitialEntriesHint(n int) *AppendOnly {
 	}
 }
 
-func appendOnlyEntryKey(ent *appendOnlyEntry) []byte {
+func (m *AppendOnly) dataViewLocked() appendOnlyDataView {
+	return appendOnlyDataView{
+		keyChunks: m.keyArena.chunks,
+		extKeys:   m.extKeys,
+		valChunks: m.valueArena.chunks,
+		extVals:   m.extVals,
+	}
+}
+
+func (m *AppendOnly) entryKeyLocked(ent *appendOnlyEntry) []byte {
 	if ent == nil {
 		return nil
 	}
-	if ent.keyInline {
-		return ent.inlineKey[:]
-	}
-	if ent.key == nil {
-		return []byte{}
-	}
-	return ent.key
+	return appendOnlyEntryKeyFrom(ent, m.keyArena.chunks, m.extKeys)
 }
 
-func appendOnlyEntryInlineKeyU64(ent *appendOnlyEntry) (uint64, bool) {
-	if ent == nil || !ent.keyInline {
-		return 0, false
+func (m *AppendOnly) entryValueLocked(ent *appendOnlyEntry) []byte {
+	if ent == nil {
+		return nil
 	}
-	return binary.BigEndian.Uint64(ent.inlineKey[:]), true
+	return appendOnlyEntryValueFrom(ent, m.valueArena.chunks, m.extVals)
 }
 
 func cloneBytes(src []byte) []byte {
@@ -880,23 +968,6 @@ func cloneBytes(src []byte) []byte {
 	dst := make([]byte, len(src))
 	copy(dst, src)
 	return dst
-}
-
-func cloneOrReuseBytes(dst, src []byte, maxCap int) []byte {
-	if len(src) == 0 {
-		return nil
-	}
-	if maxCap <= 0 {
-		maxCap = len(src)
-	}
-	if cap(dst) >= len(src) && cap(dst) <= maxCap {
-		out := dst[:len(src)]
-		copy(out, src)
-		return out
-	}
-	out := make([]byte, len(src))
-	copy(out, src)
-	return out
 }
 
 func appendOnlyValueArenaClassForLen(length int) (idx int, classCap int, ok bool) {
@@ -1019,22 +1090,30 @@ func (a *appendOnlyValueArena) retainChunk(chunk []byte) bool {
 	return true
 }
 
-func (a *appendOnlyValueArena) alloc(length int) []byte {
+func (a *appendOnlyValueArena) allocLoc(length int) (chunkIdx uint32, off uint32, dst []byte) {
 	if length <= 0 {
-		return nil
+		return 0, 0, nil
 	}
 	if a.cur == nil || cap(a.cur)-a.curPos < length {
 		chunk := a.popRetained(length)
 		if chunk == nil {
 			chunk = getAppendOnlyValueArenaChunk(length)
 		}
-		a.chunks = append(a.chunks, chunk)
-		a.cur = chunk[:cap(chunk)]
+		full := chunk[:cap(chunk)]
+		a.chunks = append(a.chunks, full)
+		a.cur = full
 		a.curPos = 0
 	}
-	out := a.cur[a.curPos : a.curPos+length : a.curPos+length]
+	chunkIdx = uint32(len(a.chunks) - 1)
+	off = uint32(a.curPos)
+	dst = a.cur[a.curPos : a.curPos+length : a.curPos+length]
 	a.curPos += length
-	return out
+	return chunkIdx, off, dst
+}
+
+func (a *appendOnlyValueArena) alloc(length int) []byte {
+	_, _, dst := a.allocLoc(length)
+	return dst
 }
 
 func appendOnlyValueArenaChunksBytes(chunks [][]byte) int64 {
@@ -1124,9 +1203,9 @@ func (a *appendOnlyKeyArena) retainChunk(chunk []byte) bool {
 	return true
 }
 
-func (a *appendOnlyKeyArena) alloc(length int) []byte {
+func (a *appendOnlyKeyArena) allocLoc(length int) (chunkIdx uint32, off uint32, dst []byte) {
 	if length <= 0 {
-		return nil
+		return 0, 0, nil
 	}
 	if a.cur == nil || cap(a.cur)-a.curPos < length {
 		chunkCap := a.nextChunkCap
@@ -1145,13 +1224,21 @@ func (a *appendOnlyKeyArena) alloc(length int) []byte {
 		} else {
 			a.nextChunkCap = appendOnlyKeyArenaMaxChunk
 		}
-		a.chunks = append(a.chunks, chunk)
-		a.cur = chunk
+		full := chunk[:cap(chunk)]
+		a.chunks = append(a.chunks, full)
+		a.cur = full
 		a.curPos = 0
 	}
-	out := a.cur[a.curPos : a.curPos+length : a.curPos+length]
+	chunkIdx = uint32(len(a.chunks) - 1)
+	off = uint32(a.curPos)
+	dst = a.cur[a.curPos : a.curPos+length : a.curPos+length]
 	a.curPos += length
-	return out
+	return chunkIdx, off, dst
+}
+
+func (a *appendOnlyKeyArena) alloc(length int) []byte {
+	_, _, dst := a.allocLoc(length)
+	return dst
 }
 
 func (a *appendOnlyKeyArena) reset() {
@@ -1240,9 +1327,7 @@ func (m *AppendOnly) growEntriesLocked(length int, poolPrev bool) bool {
 		return false
 	}
 	if length <= cap(m.entries) {
-		oldLen := len(m.entries)
 		m.entries = m.entries[:length]
-		clear(m.entries[oldLen:])
 		return false
 	}
 	prev := m.entries
@@ -1255,6 +1340,37 @@ func (m *AppendOnly) growEntriesLocked(length int, poolPrev bool) bool {
 	return true
 }
 
+func (m *AppendOnly) reserveLatestHashLocked(additional int) {
+	if additional <= 0 || m.ordered || len(m.sortedRuns) > 0 || m.latestDirty || m.latest.len() == 0 {
+		return
+	}
+	hashNeed := m.latest.len() + additional
+	if hashNeed < m.latest.len() {
+		hashNeed = int(^uint(0) >> 1)
+	}
+	if m.latest.cap() > 0 && hashNeed <= appendOnlyHashMaxLoad(m.latest.cap()) {
+		return
+	}
+	m.latest.reserve(hashNeed)
+}
+
+func reserveByteSliceTable(dst [][]byte, additional int) [][]byte {
+	if len(dst) == 0 || additional <= 0 {
+		return dst
+	}
+	needed := len(dst) + additional
+	if needed < len(dst) || needed <= cap(dst) {
+		return dst
+	}
+	newCap := cap(dst) * 2
+	if newCap < needed {
+		newCap = needed
+	}
+	grown := make([][]byte, len(dst), newCap)
+	copy(grown, dst)
+	return grown
+}
+
 func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	if additional <= 0 {
 		return false
@@ -1263,7 +1379,13 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	if needed < m.count {
 		needed = int(^uint(0) >> 1)
 	}
+	if needed > m.reserveHint {
+		m.reserveHint = needed
+	}
+	m.extKeys = reserveByteSliceTable(m.extKeys, additional)
+	m.extVals = reserveByteSliceTable(m.extVals, additional)
 	if needed <= len(m.entries) {
+		m.reserveLatestHashLocked(additional)
 		return false
 	}
 	current := len(m.entries)
@@ -1274,6 +1396,7 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 	}
 	target, skippedGrowthAllocs, skippedGrowthBytes := appendOnlyReserveTargetCapacity(current, needed)
 	if target <= len(m.entries) {
+		m.reserveLatestHashLocked(additional)
 		return false
 	}
 	appendOnlyEntryReserveCallsTotal.Add(1)
@@ -1286,6 +1409,7 @@ func (m *AppendOnly) reserveAdditionalEntriesLocked(additional int) bool {
 		appendOnlyEntryReserveGrowCallsTotal.Add(1)
 		appendOnlyEntryReserveGrowBytesTotal.Add(appendOnlyEntryPoolBytes(target))
 	}
+	m.reserveLatestHashLocked(additional)
 	return true
 }
 
@@ -1309,24 +1433,24 @@ func appendOnlySortedRunValid(run appendOnlySortedRun, count int) bool {
 	return run.start >= 0 && run.start < run.end && run.end <= count
 }
 
-func appendOnlySortedRunCursorLess(active []appendOnlyEntry, cursors []appendOnlySortedRunCursor, i, j int) bool {
+func appendOnlySortedRunCursorLess(active []appendOnlyEntry, keyChunks, extKeys [][]byte, cursors []appendOnlySortedRunCursor, i, j int) bool {
 	return bytes.Compare(
-		appendOnlyEntryKey(&active[cursors[i].idx]),
-		appendOnlyEntryKey(&active[cursors[j].idx]),
+		appendOnlyEntryKeyFrom(&active[cursors[i].idx], keyChunks, extKeys),
+		appendOnlyEntryKeyFrom(&active[cursors[j].idx], keyChunks, extKeys),
 	) < 0
 }
 
-func appendOnlySortedRunCursorDown(active []appendOnlyEntry, cursors []appendOnlySortedRunCursor, i, n int) bool {
+func appendOnlySortedRunCursorDown(active []appendOnlyEntry, keyChunks, extKeys [][]byte, cursors []appendOnlySortedRunCursor, i, n int) bool {
 	orig := i
 	for {
 		child := 2*i + 1
 		if child >= n || child < 0 {
 			break
 		}
-		if right := child + 1; right < n && appendOnlySortedRunCursorLess(active, cursors, right, child) {
+		if right := child + 1; right < n && appendOnlySortedRunCursorLess(active, keyChunks, extKeys, cursors, right, child) {
 			child = right
 		}
-		if !appendOnlySortedRunCursorLess(active, cursors, child, i) {
+		if !appendOnlySortedRunCursorLess(active, keyChunks, extKeys, cursors, child, i) {
 			break
 		}
 		cursors[i], cursors[child] = cursors[child], cursors[i]
@@ -1335,10 +1459,10 @@ func appendOnlySortedRunCursorDown(active []appendOnlyEntry, cursors []appendOnl
 	return i > orig
 }
 
-func appendOnlySortedRunCursorUp(active []appendOnlyEntry, cursors []appendOnlySortedRunCursor, i int) {
+func appendOnlySortedRunCursorUp(active []appendOnlyEntry, keyChunks, extKeys [][]byte, cursors []appendOnlySortedRunCursor, i int) {
 	for i > 0 {
 		parent := (i - 1) / 2
-		if !appendOnlySortedRunCursorLess(active, cursors, i, parent) {
+		if !appendOnlySortedRunCursorLess(active, keyChunks, extKeys, cursors, i, parent) {
 			break
 		}
 		cursors[parent], cursors[i] = cursors[i], cursors[parent]
@@ -1346,35 +1470,35 @@ func appendOnlySortedRunCursorUp(active []appendOnlyEntry, cursors []appendOnlyS
 	}
 }
 
-func appendOnlySortedRunCursorHeapInit(active []appendOnlyEntry, cursors []appendOnlySortedRunCursor) {
+func appendOnlySortedRunCursorHeapInit(active []appendOnlyEntry, keyChunks, extKeys [][]byte, cursors []appendOnlySortedRunCursor) {
 	for i := len(cursors)/2 - 1; i >= 0; i-- {
-		appendOnlySortedRunCursorDown(active, cursors, i, len(cursors))
+		appendOnlySortedRunCursorDown(active, keyChunks, extKeys, cursors, i, len(cursors))
 	}
 }
 
-func appendOnlySortedRunCursorHeapPop(active []appendOnlyEntry, cursors []appendOnlySortedRunCursor) (appendOnlySortedRunCursor, []appendOnlySortedRunCursor) {
+func appendOnlySortedRunCursorHeapPop(active []appendOnlyEntry, keyChunks, extKeys [][]byte, cursors []appendOnlySortedRunCursor) (appendOnlySortedRunCursor, []appendOnlySortedRunCursor) {
 	n := len(cursors) - 1
 	cursors[0], cursors[n] = cursors[n], cursors[0]
-	appendOnlySortedRunCursorDown(active, cursors, 0, n)
+	appendOnlySortedRunCursorDown(active, keyChunks, extKeys, cursors, 0, n)
 	out := cursors[n]
 	cursors[n] = appendOnlySortedRunCursor{}
 	return out, cursors[:n]
 }
 
-func appendOnlySortedRunCursorHeapPush(active []appendOnlyEntry, cursors []appendOnlySortedRunCursor, cursor appendOnlySortedRunCursor) []appendOnlySortedRunCursor {
+func appendOnlySortedRunCursorHeapPush(active []appendOnlyEntry, keyChunks, extKeys [][]byte, cursors []appendOnlySortedRunCursor, cursor appendOnlySortedRunCursor) []appendOnlySortedRunCursor {
 	cursors = append(cursors, cursor)
-	appendOnlySortedRunCursorUp(active, cursors, len(cursors)-1)
+	appendOnlySortedRunCursorUp(active, keyChunks, extKeys, cursors, len(cursors)-1)
 	return cursors
 }
 
-func entryValueSize(flags byte, value []byte) int {
+func entryValueSizeLen(flags byte, valLen int) int {
 	if flags&node.FlagPointer != 0 {
-		return page.ValuePtrSize + len(value)
+		return page.ValuePtrSize + valLen
 	}
 	if flags&node.FlagTombstone != 0 {
 		return 0
 	}
-	return len(value)
+	return valLen
 }
 
 func (m *AppendOnly) clearSnapshotLocked() {
@@ -1412,7 +1536,7 @@ func (m *AppendOnly) extendSortedRunsLocked(idx int, key []byte) {
 	}
 	last := &m.sortedRuns[len(m.sortedRuns)-1]
 	if appendOnlySortedRunValid(*last, idx) {
-		prev := appendOnlyEntryKey(&m.entries[last.end-1])
+		prev := m.entryKeyLocked(&m.entries[last.end-1])
 		if bytes.Compare(key, prev) > 0 && last.end == idx {
 			last.end = idx + 1
 			m.latestDirty = false
@@ -1437,6 +1561,8 @@ func (m *AppendOnly) lookupSortedRunsEntryLocked(key []byte) *appendOnlyEntry {
 		return nil
 	}
 	active := m.entries[:m.count]
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	for runIdx := len(m.sortedRuns) - 1; runIdx >= 0; runIdx-- {
 		run := m.sortedRuns[runIdx]
 		if !appendOnlySortedRunValid(run, len(active)) {
@@ -1445,13 +1571,13 @@ func (m *AppendOnly) lookupSortedRunsEntryLocked(key []byte) *appendOnlyEntry {
 		base := run.start
 		n := run.end - run.start
 		pos := sort.Search(n, func(i int) bool {
-			return bytes.Compare(appendOnlyEntryKey(&active[base+i]), key) >= 0
+			return bytes.Compare(appendOnlyEntryKeyFrom(&active[base+i], keyChunks, extKeys), key) >= 0
 		})
 		if pos >= n {
 			continue
 		}
 		ent := &active[base+pos]
-		if bytes.Equal(appendOnlyEntryKey(ent), key) {
+		if bytes.Equal(appendOnlyEntryKeyFrom(ent, keyChunks, extKeys), key) {
 			return ent
 		}
 	}
@@ -1463,6 +1589,8 @@ func (m *AppendOnly) forEachSortedRunLatestLocked(visit func(*appendOnlyEntry)) 
 		return
 	}
 	active := m.entries[:m.count]
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	cursors := m.runCursorBuf[:0]
 	for runIdx, run := range m.sortedRuns {
 		if !appendOnlySortedRunValid(run, len(active)) {
@@ -1474,20 +1602,20 @@ func (m *AppendOnly) forEachSortedRunLatestLocked(visit func(*appendOnlyEntry)) 
 		m.runCursorBuf = cursors[:0]
 		return
 	}
-	appendOnlySortedRunCursorHeapInit(active, cursors)
+	appendOnlySortedRunCursorHeapInit(active, keyChunks, extKeys, cursors)
 	popped := m.runMergeBuf[:0]
 	for len(cursors) > 0 {
 		var first appendOnlySortedRunCursor
-		first, cursors = appendOnlySortedRunCursorHeapPop(active, cursors)
-		key := appendOnlyEntryKey(&active[first.idx])
+		first, cursors = appendOnlySortedRunCursorHeapPop(active, keyChunks, extKeys, cursors)
+		key := appendOnlyEntryKeyFrom(&active[first.idx], keyChunks, extKeys)
 		chosen := first
 		popped = append(popped[:0], first)
 		for len(cursors) > 0 {
 			next := cursors[0]
-			if !bytes.Equal(appendOnlyEntryKey(&active[next.idx]), key) {
+			if !bytes.Equal(appendOnlyEntryKeyFrom(&active[next.idx], keyChunks, extKeys), key) {
 				break
 			}
-			next, cursors = appendOnlySortedRunCursorHeapPop(active, cursors)
+			next, cursors = appendOnlySortedRunCursorHeapPop(active, keyChunks, extKeys, cursors)
 			if next.run > chosen.run {
 				chosen = next
 			}
@@ -1497,7 +1625,7 @@ func (m *AppendOnly) forEachSortedRunLatestLocked(visit func(*appendOnlyEntry)) 
 		for _, cursor := range popped {
 			cursor.idx++
 			if cursor.idx < cursor.end {
-				cursors = appendOnlySortedRunCursorHeapPush(active, cursors, cursor)
+				cursors = appendOnlySortedRunCursorHeapPush(active, keyChunks, extKeys, cursors, cursor)
 			}
 		}
 	}
@@ -1584,12 +1712,14 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 	}
 
 	itemsPtr, items := getAppendOnlySortItems(need)
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	for _, slot := range m.latest.slots {
 		if slot.entryPlus1 != 0 {
 			idx := slot.entryPlus1 - 1
 			if idx >= 0 && idx < len(active) {
 				items = append(items, appendOnlySortItem{
-					key: appendOnlyEntryKey(&active[idx]),
+					key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
 					idx: idx,
 				})
 			}
@@ -1598,7 +1728,7 @@ func (m *AppendOnly) buildSortedLatestIndicesLocked() []int {
 	for _, idx := range m.latest64 {
 		if idx >= 0 && idx < len(active) {
 			items = append(items, appendOnlySortItem{
-				key: appendOnlyEntryKey(&active[idx]),
+				key: appendOnlyEntryKeyFrom(&active[idx], keyChunks, extKeys),
 				idx: idx,
 			})
 		}
@@ -1642,9 +1772,20 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 		clear(m.latest64)
 	}
 	reserve := m.latestIndexReserveHintLocked(m.count)
+	if m.reserveHint > reserve {
+		hint := m.reserveHint
+		if hint > appendOnlyEntryPoolRetainMaxCap {
+			hint = appendOnlyEntryPoolRetainMaxCap
+		}
+		if hint > reserve {
+			reserve = hint
+		}
+	}
 	active := m.entries[:m.count]
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	for i := range active {
-		k := appendOnlyEntryKey(&active[i])
+		k := appendOnlyEntryKeyFrom(&active[i], keyChunks, extKeys)
 		if k64, ok := appendOnlyKeyU64(k); ok {
 			if m.latest64 == nil {
 				m.latest64 = make(map[uint64]int, reserve)
@@ -1652,7 +1793,7 @@ func (m *AppendOnly) rebuildLatestIndexLocked() {
 			m.latest64[k64] = i
 			continue
 		}
-		m.latest.set(active, k, i, reserve)
+		m.latest.set(active, keyChunks, extKeys, k, i, reserve)
 	}
 	m.latestDirty = false
 	m.clearSnapshotLocked()
@@ -1674,10 +1815,10 @@ func (m *AppendOnly) updateLatestIndexWithHashLocked(key []byte, keyHash uint64,
 		return
 	}
 	if hasHash {
-		m.latest.setWithHash(m.entries[:m.count], key, keyHash, idx, m.latestIndexReserveHintLocked(idx+1))
+		m.latest.setWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash, idx, m.latestIndexReserveHintLocked(idx+1))
 		return
 	}
-	m.latest.set(m.entries[:m.count], key, idx, m.latestIndexReserveHintLocked(idx+1))
+	m.latest.set(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, idx, m.latestIndexReserveHintLocked(idx+1))
 }
 
 func (m *AppendOnly) appendEntryCoreLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool) (idx int, ent *appendOnlyEntry, storedKey []byte) {
@@ -1691,73 +1832,122 @@ func (m *AppendOnly) appendEntryCoreLocked(key, value []byte, ptr page.ValuePtr,
 	idx = m.count
 	m.count++
 	ent = &m.entries[idx]
-	ent.ptr = ptr
-	ent.revision = revision
-	ent.flags = flags
+
+	var (
+		keyLoc uint32
+		keyOff uint32
+		keyLen uint32
+	)
+	if n := len(key); n > 0 {
+		keyLen = uint32(n)
+		if steal {
+			extIdx := uint32(len(m.extKeys))
+			m.extKeys = append(m.extKeys, key)
+			keyLoc = appendOnlyKeyLocExtBit | extIdx
+			storedKey = key
+		} else {
+			chunkIdx, off, dst := m.keyArena.allocLoc(n)
+			copy(dst, key)
+			keyLoc = chunkIdx
+			keyOff = off
+			storedKey = dst
+		}
+	} else {
+		storedKey = appendOnlyEmptyKey
+	}
+
+	var (
+		valLocLow uint32
+		valOff    uint32
+		valLen    uint32
+	)
+	if flags&node.FlagTombstone != 0 {
+		ptr = page.ValuePtr{}
+	} else if n := len(value); n > 0 {
+		valLen = uint32(n)
+		useExt := (steal || borrowValue) && len(m.extVals) < int(appendOnlyValLocIdxMask)
+		if useExt {
+			extIdx := uint32(len(m.extVals))
+			m.extVals = append(m.extVals, value)
+			valLocLow = appendOnlyValLocExtBit | extIdx
+		} else {
+			chunkIdx, off, dst := m.valueArena.allocLoc(n)
+			copy(dst, value)
+			valLocLow = chunkIdx
+			valOff = off
+		}
+	}
+
+	*ent = appendOnlyEntry{
+		ptr:      ptr,
+		revision: revision,
+		keyLoc:   keyLoc,
+		keyOff:   keyOff,
+		keyLen:   keyLen,
+		valLoc:   (uint32(flags) << appendOnlyValLocFlagsShift) | valLocLow,
+		valOff:   valOff,
+		valLen:   valLen,
+	}
 	if flags&node.FlagPointer != 0 {
 		m.hasPointers.Store(true)
 	}
-	ent.keyInline = false
-	ent.keyArena = false
-	ent.keyReusable = false
-	ent.valueOwned = false
-	if steal {
-		ent.key = key
-		ent.value = value
-	} else {
-		if len(key) == appendOnlyInlineKeyLen {
-			copy(ent.inlineKey[:], key)
-			ent.keyInline = true
-			ent.key = nil
-		} else {
-			if len(key) > 0 && len(key) <= appendOnlyReusableKeyMaxCap {
-				ent.key = m.keyArena.alloc(len(key))
-				copy(ent.key, key)
-				ent.keyArena = true
-			} else {
-				ent.key = cloneOrReuseBytes(ent.key, key, appendOnlyReusableKeyMaxCap)
-				ent.keyReusable = true
-			}
-		}
-		if len(value) > 0 {
-			if borrowValue {
-				ent.value = value
-			} else {
-				ent.value = m.valueArena.alloc(len(value))
-				copy(ent.value, value)
-				ent.valueOwned = true
-			}
-		} else {
-			ent.value = nil
-		}
-	}
-	if flags&node.FlagTombstone != 0 {
-		ent.value = nil
-		ent.valueOwned = false
-		ent.ptr = page.ValuePtr{}
-	}
-	storedKey = appendOnlyEntryKey(ent)
-	m.sizeBytes += int64(len(storedKey) + entryValueSize(flags, ent.value))
+	m.sizeBytes += int64(len(storedKey) + entryValueSizeLen(flags, int(valLen)))
 	return idx, ent, storedKey
 }
 
-func (m *AppendOnly) appendEntryLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool) *appendOnlyEntry {
-	return m.appendEntryWithHashLocked(key, value, ptr, flags, revision, steal, borrowValue, 0, false)
+func (m *AppendOnly) appendEntryKeyPartsLocked(first, second []byte, flags byte) *appendOnlyEntry {
+	if m.count == len(m.entries) {
+		nextCap := appendOnlyNextCapacity(len(m.entries))
+		if nextCap < m.baseEntriesLen {
+			nextCap = m.baseEntriesLen
+		}
+		m.growEntriesLocked(nextCap, true)
+	}
+	idx := m.count
+	m.count++
+	ent := &m.entries[idx]
+
+	var (
+		keyLoc    uint32
+		keyOff    uint32
+		keyLen    uint32
+		storedKey []byte
+	)
+	if total := len(first) + len(second); total > 0 {
+		chunkIdx, off, dst := m.keyArena.allocLoc(total)
+		n := copy(dst, first)
+		copy(dst[n:], second)
+		keyLoc = chunkIdx
+		keyOff = off
+		keyLen = uint32(total)
+		storedKey = dst
+	} else {
+		storedKey = appendOnlyEmptyKey
+	}
+
+	*ent = appendOnlyEntry{
+		revision: page.LegacyEntryRevision,
+		keyLoc:   keyLoc,
+		keyOff:   keyOff,
+		keyLen:   keyLen,
+		valLoc:   uint32(flags) << appendOnlyValLocFlagsShift,
+	}
+	m.sizeBytes += int64(len(storedKey) + entryValueSizeLen(flags, 0))
+	return m.finalizeAppendedEntryLocked(idx, ent, storedKey, 0, false)
 }
 
-func (m *AppendOnly) appendEntryWithHashLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool, keyHash uint64, hasHash bool) *appendOnlyEntry {
-	idx, ent, k := m.appendEntryCoreLocked(key, value, ptr, flags, revision, steal, borrowValue)
-
+func (m *AppendOnly) finalizeAppendedEntryLocked(idx int, ent *appendOnlyEntry, k []byte, keyHash uint64, hasHash bool) *appendOnlyEntry {
 	if !m.hasLast {
 		m.lastIdx = idx
+		m.lastKey = k
 		m.hasLast = true
 		return ent
 	}
 	if m.ordered {
-		prev := appendOnlyEntryKey(&m.entries[m.lastIdx])
-		cmp := bytes.Compare(k, prev)
+		cmp := bytes.Compare(k, m.lastKey)
 		if cmp > 0 {
 			m.lastIdx = idx
+			m.lastKey = k
 			return ent
 		}
 		m.ordered = false
@@ -1775,9 +1965,19 @@ func (m *AppendOnly) appendEntryWithHashLocked(key, value []byte, ptr page.Value
 	return ent
 }
 
+func (m *AppendOnly) appendEntryLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool) *appendOnlyEntry {
+	return m.appendEntryWithHashLocked(key, value, ptr, flags, revision, steal, borrowValue, 0, false)
+}
+
+func (m *AppendOnly) appendEntryWithHashLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool, keyHash uint64, hasHash bool) *appendOnlyEntry {
+	idx, ent, k := m.appendEntryCoreLocked(key, value, ptr, flags, revision, steal, borrowValue)
+	return m.finalizeAppendedEntryLocked(idx, ent, k, keyHash, hasHash)
+}
+
 func (m *AppendOnly) appendEntryTrustedOrderedLocked(key, value []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision, steal bool, borrowValue bool) *appendOnlyEntry {
-	idx, ent, _ := m.appendEntryCoreLocked(key, value, ptr, flags, revision, steal, borrowValue)
+	idx, ent, k := m.appendEntryCoreLocked(key, value, ptr, flags, revision, steal, borrowValue)
 	m.lastIdx = idx
+	m.lastKey = k
 	m.hasLast = true
 	return ent
 }
@@ -1827,25 +2027,12 @@ func (m *AppendOnly) SetEntryStealWithRevisionHash(key, value []byte, ptr page.V
 	m.mu.Unlock()
 }
 
-func (m *AppendOnly) copyKeyPartsLocked(first, second []byte) []byte {
-	total := len(first) + len(second)
-	if total <= 0 {
-		return nil
-	}
-	key := m.keyArena.alloc(total)
-	n := copy(key, first)
-	copy(key[n:], second)
-	return key
-}
-
 // SetInlineNilKeyParts stores an inline entry with a nil value and a key built
 // from first+second. The key is copied into table-owned storage so callers can
 // reuse or mutate both input slices after the call.
 func (m *AppendOnly) SetInlineNilKeyParts(first, second []byte) {
 	m.mu.Lock()
-	key := m.copyKeyPartsLocked(first, second)
-	ent := m.appendEntryLocked(key, nil, page.ValuePtr{}, node.FlagInline, page.LegacyEntryRevision, true, false)
-	ent.keyArena = true
+	m.appendEntryKeyPartsLocked(first, second, node.FlagInline)
 	m.mu.Unlock()
 }
 
@@ -1895,13 +2082,13 @@ func (m *AppendOnly) HasAnySortedLiveFunc(n int, keyAt func(int) []byte) bool {
 		m.mu.RUnlock()
 		return false
 	}
-	if m.ordered && m.hasLast && bytes.Compare(keyAt(0), appendOnlyEntryKey(&m.entries[m.lastIdx])) > 0 {
+	if m.ordered && m.hasLast && bytes.Compare(keyAt(0), m.lastKey) > 0 {
 		m.mu.RUnlock()
 		return false
 	}
 	if m.ordered || len(m.sortedRuns) > 0 || !m.latestDirty {
 		for i := 0; i < n; i++ {
-			if ent := m.lookupEntryLocked(keyAt(i)); ent != nil && ent.flags&node.FlagTombstone == 0 {
+			if ent := m.lookupEntryLocked(keyAt(i)); ent != nil && ent.flags()&node.FlagTombstone == 0 {
 				m.mu.RUnlock()
 				return true
 			}
@@ -1940,9 +2127,7 @@ func (m *AppendOnly) DeleteStealWithRevisionHash(key []byte, revision page.Entry
 // copied into table-owned storage.
 func (m *AppendOnly) DeleteKeyParts(first, second []byte) {
 	m.mu.Lock()
-	key := m.copyKeyPartsLocked(first, second)
-	ent := m.appendEntryLocked(key, nil, page.ValuePtr{}, node.FlagTombstone, page.LegacyEntryRevision, true, false)
-	ent.keyArena = true
+	m.appendEntryKeyPartsLocked(first, second, node.FlagTombstone)
 	m.mu.Unlock()
 }
 
@@ -1999,7 +2184,7 @@ func (m *AppendOnly) canAppendTrustedSortedFirstKeyLocked(firstKey []byte) bool 
 	if m.count == 0 || !m.hasLast {
 		return true
 	}
-	return bytes.Compare(firstKey, appendOnlyEntryKey(&m.entries[m.lastIdx])) > 0
+	return bytes.Compare(firstKey, m.lastKey) > 0
 }
 
 func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borrowValues bool, storeInlinePtrValues bool, onKey func(key []byte)) bool {
@@ -2206,45 +2391,25 @@ func (m *AppendOnly) orderedLookupEntryLocked(key []byte) *appendOnlyEntry {
 		return nil
 	}
 	active := m.entries[:m.count]
-	if key64, ok := appendOnlyKeyU64(key); ok {
-		if len(m.orderedKey64) == len(active) {
-			idx := sort.Search(len(m.orderedKey64), func(i int) bool {
-				return m.orderedKey64[i] >= key64
-			})
-			if idx >= len(active) || m.orderedKey64[idx] != key64 {
-				return nil
-			}
-			return &active[idx]
-		}
-		idx := sort.Search(len(active), func(i int) bool {
-			if entryKey64, ok := appendOnlyEntryInlineKeyU64(&active[i]); ok {
-				return entryKey64 >= key64
-			}
-			return bytes.Compare(appendOnlyEntryKey(&active[i]), key) >= 0
+	if key64, ok := appendOnlyKeyU64(key); ok && len(m.orderedKey64) == len(active) {
+		idx := sort.Search(len(m.orderedKey64), func(i int) bool {
+			return m.orderedKey64[i] >= key64
 		})
-		if idx >= len(active) {
+		if idx >= len(active) || m.orderedKey64[idx] != key64 {
 			return nil
 		}
-		ent := &active[idx]
-		if entryKey64, ok := appendOnlyEntryInlineKeyU64(ent); ok {
-			if entryKey64 != key64 {
-				return nil
-			}
-			return ent
-		}
-		if !bytes.Equal(appendOnlyEntryKey(ent), key) {
-			return nil
-		}
-		return ent
+		return &active[idx]
 	}
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	idx := sort.Search(len(active), func(i int) bool {
-		return bytes.Compare(appendOnlyEntryKey(&active[i]), key) >= 0
+		return bytes.Compare(appendOnlyEntryKeyView(&active[i], keyChunks, extKeys), key) >= 0
 	})
 	if idx >= len(active) {
 		return nil
 	}
 	ent := &active[idx]
-	if !bytes.Equal(appendOnlyEntryKey(ent), key) {
+	if int(ent.keyLen) != len(key) || !bytes.Equal(appendOnlyEntryKeyView(ent, keyChunks, extKeys), key) {
 		return nil
 	}
 	return ent
@@ -2263,14 +2428,14 @@ func (m *AppendOnly) getEntryFrozenWithHash(key []byte, keyHash uint64, hasHash 
 		if ent == nil {
 			return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, true
 		}
-		return ent.value, ent.ptr, ent.flags, ent.revision, true, true
+		return m.entryValueLocked(ent), ent.ptr, ent.flags(), ent.revision, true, true
 	}
 	if len(m.sortedRuns) > 0 {
 		ent := m.lookupSortedRunsEntryLocked(key)
 		if ent == nil {
 			return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, true
 		}
-		return ent.value, ent.ptr, ent.flags, ent.revision, true, true
+		return m.entryValueLocked(ent), ent.ptr, ent.flags(), ent.revision, true, true
 	}
 	if m.latestDirty {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, false
@@ -2278,8 +2443,8 @@ func (m *AppendOnly) getEntryFrozenWithHash(key []byte, keyHash uint64, hasHash 
 	if k64, ok := appendOnlyKeyU64(key); ok && m.latest64 != nil {
 		if idx, ok := m.latest64[k64]; ok && idx >= 0 && idx < m.count {
 			ent := &m.entries[idx]
-			if bytes.Equal(appendOnlyEntryKey(ent), key) {
-				return ent.value, ent.ptr, ent.flags, ent.revision, true, true
+			if bytes.Equal(m.entryKeyLocked(ent), key) {
+				return m.entryValueLocked(ent), ent.ptr, ent.flags(), ent.revision, true, true
 			}
 		}
 	}
@@ -2288,13 +2453,13 @@ func (m *AppendOnly) getEntryFrozenWithHash(key []byte, keyHash uint64, hasHash 
 		ok  bool
 	)
 	if hasHash {
-		idx, ok = m.latest.getWithHash(m.entries[:m.count], key, keyHash)
+		idx, ok = m.latest.getWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash)
 	} else {
-		idx, ok = m.latest.get(m.entries[:m.count], key)
+		idx, ok = m.latest.get(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key)
 	}
 	if ok {
 		ent := &m.entries[idx]
-		return ent.value, ent.ptr, ent.flags, ent.revision, true, true
+		return m.entryValueLocked(ent), ent.ptr, ent.flags(), ent.revision, true, true
 	}
 	return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, true
 }
@@ -2315,8 +2480,8 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 	for {
 		m.mu.RLock()
 		if ent := m.orderedLookupEntryLocked(key); ent != nil {
-			deleted := ent.flags&node.FlagTombstone != 0
-			val := ent.value
+			deleted := ent.flags()&node.FlagTombstone != 0
+			val := m.entryValueLocked(ent)
 			m.mu.RUnlock()
 			if deleted {
 				return nil, true, true
@@ -2330,8 +2495,8 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 
 		if len(m.sortedRuns) > 0 {
 			if ent := m.lookupSortedRunsEntryLocked(key); ent != nil {
-				deleted := ent.flags&node.FlagTombstone != 0
-				val := ent.value
+				deleted := ent.flags()&node.FlagTombstone != 0
+				val := m.entryValueLocked(ent)
 				m.mu.RUnlock()
 				if deleted {
 					return nil, true, true
@@ -2346,9 +2511,9 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 			if k64, ok := appendOnlyKeyU64(key); ok && m.latest64 != nil {
 				if idx, ok := m.latest64[k64]; ok && idx >= 0 && idx < m.count {
 					ent := &m.entries[idx]
-					if bytes.Equal(appendOnlyEntryKey(ent), key) {
-						deleted := ent.flags&node.FlagTombstone != 0
-						val := ent.value
+					if bytes.Equal(m.entryKeyLocked(ent), key) {
+						deleted := ent.flags()&node.FlagTombstone != 0
+						val := m.entryValueLocked(ent)
 						m.mu.RUnlock()
 						if deleted {
 							return nil, true, true
@@ -2357,10 +2522,10 @@ func (m *AppendOnly) Get(key []byte) ([]byte, bool, bool) {
 					}
 				}
 			}
-			if idx, ok := m.latest.get(m.entries[:m.count], key); ok {
+			if idx, ok := m.latest.get(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key); ok {
 				ent := &m.entries[idx]
-				deleted := ent.flags&node.FlagTombstone != 0
-				val := ent.value
+				deleted := ent.flags()&node.FlagTombstone != 0
+				val := m.entryValueLocked(ent)
 				m.mu.RUnlock()
 				if deleted {
 					return nil, true, true
@@ -2424,7 +2589,7 @@ func (m *AppendOnly) lookupEntryWithHashLocked(key []byte, keyHash uint64, hasHa
 	if k64, ok := appendOnlyKeyU64(key); ok && m.latest64 != nil {
 		if idx, ok := m.latest64[k64]; ok && idx >= 0 && idx < m.count {
 			ent := &m.entries[idx]
-			if bytes.Equal(appendOnlyEntryKey(ent), key) {
+			if bytes.Equal(m.entryKeyLocked(ent), key) {
 				return ent
 			}
 		}
@@ -2434,9 +2599,9 @@ func (m *AppendOnly) lookupEntryWithHashLocked(key []byte, keyHash uint64, hasHa
 		ok  bool
 	)
 	if hasHash {
-		idx, ok = m.latest.getWithHash(m.entries[:m.count], key, keyHash)
+		idx, ok = m.latest.getWithHash(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key, keyHash)
 	} else {
-		idx, ok = m.latest.get(m.entries[:m.count], key)
+		idx, ok = m.latest.get(m.entries[:m.count], m.keyArena.chunks, m.extKeys, key)
 	}
 	if ok {
 		return &m.entries[idx]
@@ -2465,9 +2630,9 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 	for {
 		m.mu.RLock()
 		if ent := m.lookupEntryWithHashLocked(key, keyHash, hasHash); ent != nil {
-			val := ent.value
+			val := m.entryValueLocked(ent)
 			ptr := ent.ptr
-			flags := ent.flags
+			flags := ent.flags()
 			revision := ent.revision
 			m.mu.RUnlock()
 			return val, ptr, flags, revision, true
@@ -2487,11 +2652,11 @@ func (m *AppendOnly) getEntryWithRevision(key []byte, keyHash uint64, hasHash bo
 	}
 }
 
-func appendOnlyEntryInRange(ent *appendOnlyEntry, start, end []byte) bool {
+func appendOnlyEntryInRange(ent *appendOnlyEntry, keyChunks, extKeys [][]byte, start, end []byte) bool {
 	if ent == nil {
 		return false
 	}
-	key := appendOnlyEntryKey(ent)
+	key := appendOnlyEntryKeyFrom(ent, keyChunks, extKeys)
 	return bytes.Compare(key, start) >= 0 && (end == nil || bytes.Compare(key, end) < 0)
 }
 
@@ -2500,11 +2665,13 @@ func (m *AppendOnly) seekGEEntryLocked(start, end []byte) *appendOnlyEntry {
 		return nil
 	}
 	active := m.entries[:m.count]
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	if m.ordered {
 		idx := sort.Search(len(active), func(i int) bool {
-			return bytes.Compare(appendOnlyEntryKey(&active[i]), start) >= 0
+			return bytes.Compare(appendOnlyEntryKeyFrom(&active[i], keyChunks, extKeys), start) >= 0
 		})
-		if idx < len(active) && appendOnlyEntryInRange(&active[idx], start, end) {
+		if idx < len(active) && appendOnlyEntryInRange(&active[idx], keyChunks, extKeys, start, end) {
 			return &active[idx]
 		}
 		return nil
@@ -2517,17 +2684,17 @@ func (m *AppendOnly) seekGEEntryLocked(start, end []byte) *appendOnlyEntry {
 				continue
 			}
 			pos := sort.Search(run.end-run.start, func(i int) bool {
-				return bytes.Compare(appendOnlyEntryKey(&active[run.start+i]), start) >= 0
+				return bytes.Compare(appendOnlyEntryKeyFrom(&active[run.start+i], keyChunks, extKeys), start) >= 0
 			})
 			if pos >= run.end-run.start {
 				continue
 			}
 			ent := &active[run.start+pos]
-			if !appendOnlyEntryInRange(ent, start, end) {
+			if !appendOnlyEntryInRange(ent, keyChunks, extKeys, start, end) {
 				continue
 			}
-			if best == nil || bytes.Compare(appendOnlyEntryKey(ent), appendOnlyEntryKey(best)) < 0 ||
-				(bytes.Equal(appendOnlyEntryKey(ent), appendOnlyEntryKey(best)) && runIdx > bestRun) {
+			if best == nil || bytes.Compare(appendOnlyEntryKeyFrom(ent, keyChunks, extKeys), appendOnlyEntryKeyFrom(best, keyChunks, extKeys)) < 0 ||
+				(bytes.Equal(appendOnlyEntryKeyFrom(ent, keyChunks, extKeys), appendOnlyEntryKeyFrom(best, keyChunks, extKeys)) && runIdx > bestRun) {
 				best, bestRun = ent, runIdx
 			}
 		}
@@ -2542,10 +2709,10 @@ func (m *AppendOnly) seekGEEntryLocked(start, end []byte) *appendOnlyEntry {
 			return
 		}
 		ent := &active[idx]
-		if !appendOnlyEntryInRange(ent, start, end) {
+		if !appendOnlyEntryInRange(ent, keyChunks, extKeys, start, end) {
 			return
 		}
-		if best == nil || bytes.Compare(appendOnlyEntryKey(ent), appendOnlyEntryKey(best)) < 0 {
+		if best == nil || bytes.Compare(appendOnlyEntryKeyFrom(ent, keyChunks, extKeys), appendOnlyEntryKeyFrom(best, keyChunks, extKeys)) < 0 {
 			best = ent
 		}
 	}
@@ -2584,7 +2751,7 @@ func (m *AppendOnly) SeekGE(start, end []byte) ([]byte, []byte, page.ValuePtr, b
 			m.mu.RUnlock()
 			return nil, nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false
 		}
-		key, val, ptr, flags, revision := appendOnlyEntryKey(ent), ent.value, ent.ptr, ent.flags, ent.revision
+		key, val, ptr, flags, revision := m.entryKeyLocked(ent), m.entryValueLocked(ent), ent.ptr, ent.flags(), ent.revision
 		m.mu.RUnlock()
 		if flags&node.FlagTombstone != 0 {
 			return key, nil, page.ValuePtr{}, flags, revision, true
@@ -2637,11 +2804,31 @@ func (m *AppendOnly) EntryBufferCapacityBytes() int64 {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	var bytes int64
+	var total int64
 	for i := 0; i < m.count; i++ {
-		bytes += int64(cap(m.entries[i].key)) + int64(cap(m.entries[i].value))
+		ent := &m.entries[i]
+		if ent.keyLen > 0 {
+			if ent.keyLoc&appendOnlyKeyLocExtBit != 0 {
+				idx := ent.keyLoc & appendOnlyKeyLocIdxMask
+				if int(idx) < len(m.extKeys) {
+					total += int64(cap(m.extKeys[idx]))
+				}
+			} else {
+				total += int64(ent.keyLen)
+			}
+		}
+		if ent.valLen > 0 {
+			if ent.valLoc&appendOnlyValLocExtBit != 0 {
+				idx := ent.valLoc & appendOnlyValLocIdxMask
+				if int(idx) < len(m.extVals) {
+					total += int64(cap(m.extVals[idx]))
+				}
+			} else {
+				total += int64(ent.valLen)
+			}
+		}
 	}
-	return bytes
+	return total
 }
 
 // TrimEntryCapacity shrinks retained entry-slot backing while preserving active
@@ -2699,7 +2886,7 @@ func (m *AppendOnly) buildOrderedKey64Locked() {
 		return
 	}
 	for i := 0; i < m.count; i++ {
-		if !m.entries[i].keyInline {
+		if m.entries[i].keyLen != appendOnlyInlineKeyLen {
 			m.orderedKey64 = m.orderedKey64[:0]
 			return
 		}
@@ -2709,8 +2896,10 @@ func (m *AppendOnly) buildOrderedKey64Locked() {
 	} else {
 		m.orderedKey64 = m.orderedKey64[:m.count]
 	}
+	keyChunks := m.keyArena.chunks
+	extKeys := m.extKeys
 	for i := 0; i < m.count; i++ {
-		m.orderedKey64[i] = binary.BigEndian.Uint64(m.entries[i].inlineKey[:])
+		m.orderedKey64[i] = binary.BigEndian.Uint64(appendOnlyEntryKeyFrom(&m.entries[i], keyChunks, extKeys))
 	}
 }
 
@@ -2789,7 +2978,12 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.keyArena.dropRetained()
 	m.valueArena.reset()
 	m.valueArena.dropRetained()
+	clear(m.extKeys)
+	m.extKeys = nil
+	clear(m.extVals)
+	m.extVals = nil
 	m.count = 0
+	m.reserveHint = 0
 	m.snapCount = 0
 	m.sizeBytes = 0
 	m.ordered = true
@@ -2799,6 +2993,7 @@ func (m *AppendOnly) release(poolEntries bool) {
 	m.hasPointers.Store(false)
 	m.hasLast = false
 	m.lastIdx = -1
+	m.lastKey = nil
 	if poolEntries {
 		putAppendOnlyEntries(entries)
 	}
@@ -2871,27 +3066,25 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 			retainedEntries = maxRetainedEntries
 		}
 	}
-	for i := 0; i < m.count; i++ {
-		ent := &m.entries[i]
-		ent.ptr = page.ValuePtr{}
-		ent.revision = page.LegacyEntryRevision
-		ent.flags = 0
-		if ent.keyArena {
-			ent.key = nil
+	if len(m.extKeys) > 0 {
+		clear(m.extKeys)
+		if !retainObserved || cap(m.extKeys) >= appendOnlyResetDropThresholdEntries {
+			m.extKeys = nil
+		} else {
+			m.extKeys = m.extKeys[:0]
 		}
-		ent.keyInline = false
-		ent.keyArena = false
-		if !ent.keyReusable {
-			ent.key = nil
+	} else if !retainObserved {
+		m.extKeys = nil
+	}
+	if len(m.extVals) > 0 {
+		clear(m.extVals)
+		if !retainObserved || cap(m.extVals) >= appendOnlyResetDropThresholdEntries {
+			m.extVals = nil
+		} else {
+			m.extVals = m.extVals[:0]
 		}
-		ent.keyReusable = false
-		ent.valueOwned = false
-		if cap(ent.key) > appendOnlyReusableKeyMaxCap {
-			ent.key = nil
-		} else if ent.key != nil {
-			ent.key = ent.key[:0]
-		}
-		ent.value = nil
+	} else if !retainObserved {
+		m.extVals = nil
 	}
 	m.keyArena.reset()
 	m.valueArena.reset()
@@ -2923,6 +3116,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 		m.indexBuf = m.indexBuf[:0]
 	}
 	m.count = 0
+	m.reserveHint = 0
 	m.sizeBytes = 0
 	m.orderedKey64 = m.orderedKey64[:0]
 	m.ordered = true
@@ -2932,6 +3126,7 @@ func (m *AppendOnly) resetLockedWithPolicy(capacity, estimatedBytesPerEntry int,
 	m.hasPointers.Store(false)
 	m.hasLast = false
 	m.lastIdx = -1
+	m.lastKey = nil
 
 	if !retainObserved {
 		if policy == appendOnlyResetLimitOnly {
@@ -3055,7 +3250,7 @@ func acquireAppendOnlyIterator(pooled bool) *appendOnlyIterator {
 	return &appendOnlyIterator{}
 }
 
-func findAppendOnlyEntryRangeStart(entries []appendOnlyEntry, start, end []byte, reverse bool) (int, bool) {
+func findAppendOnlyEntryRangeStart(view appendOnlyDataView, entries []appendOnlyEntry, start, end []byte, reverse bool) (int, bool) {
 	n := len(entries)
 	if n == 0 {
 		return -1, false
@@ -3069,7 +3264,7 @@ func findAppendOnlyEntryRangeStart(entries []appendOnlyEntry, start, end []byte,
 			lo, hi := 0, n
 			for lo < hi {
 				mid := int(uint(lo+hi) >> 1)
-				if bytes.Compare(appendOnlyEntryKey(&entries[mid]), start) >= 0 {
+				if bytes.Compare(view.entryKey(&entries[mid]), start) >= 0 {
 					hi = mid
 				} else {
 					lo = mid + 1
@@ -3080,7 +3275,7 @@ func findAppendOnlyEntryRangeStart(entries []appendOnlyEntry, start, end []byte,
 		if idx >= n {
 			return -1, false
 		}
-		if end != nil && bytes.Compare(appendOnlyEntryKey(&entries[idx]), end) >= 0 {
+		if end != nil && bytes.Compare(view.entryKey(&entries[idx]), end) >= 0 {
 			return -1, false
 		}
 		return idx, true
@@ -3090,7 +3285,7 @@ func findAppendOnlyEntryRangeStart(entries []appendOnlyEntry, start, end []byte,
 		lo, hi := 0, n
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)
-			if bytes.Compare(appendOnlyEntryKey(&entries[mid]), end) >= 0 {
+			if bytes.Compare(view.entryKey(&entries[mid]), end) >= 0 {
 				hi = mid
 			} else {
 				lo = mid + 1
@@ -3101,13 +3296,13 @@ func findAppendOnlyEntryRangeStart(entries []appendOnlyEntry, start, end []byte,
 	if idx < 0 {
 		return -1, false
 	}
-	if start != nil && bytes.Compare(appendOnlyEntryKey(&entries[idx]), start) < 0 {
+	if start != nil && bytes.Compare(view.entryKey(&entries[idx]), start) < 0 {
 		return -1, false
 	}
 	return idx, true
 }
 
-func findAppendOnlyPtrRangeStart(entryPtrs []*appendOnlyEntry, start, end []byte, reverse bool) (int, bool) {
+func findAppendOnlyPtrRangeStart(view appendOnlyDataView, entryPtrs []*appendOnlyEntry, start, end []byte, reverse bool) (int, bool) {
 	n := len(entryPtrs)
 	if n == 0 {
 		return -1, false
@@ -3122,7 +3317,7 @@ func findAppendOnlyPtrRangeStart(entryPtrs []*appendOnlyEntry, start, end []byte
 			for lo < hi {
 				mid := int(uint(lo+hi) >> 1)
 				ent := entryPtrs[mid]
-				if ent == nil || bytes.Compare(appendOnlyEntryKey(ent), start) >= 0 {
+				if ent == nil || bytes.Compare(view.entryKey(ent), start) >= 0 {
 					hi = mid
 				} else {
 					lo = mid + 1
@@ -3137,7 +3332,7 @@ func findAppendOnlyPtrRangeStart(entryPtrs []*appendOnlyEntry, start, end []byte
 		if ent == nil {
 			return -1, false
 		}
-		if end != nil && bytes.Compare(appendOnlyEntryKey(ent), end) >= 0 {
+		if end != nil && bytes.Compare(view.entryKey(ent), end) >= 0 {
 			return -1, false
 		}
 		return idx, true
@@ -3148,7 +3343,7 @@ func findAppendOnlyPtrRangeStart(entryPtrs []*appendOnlyEntry, start, end []byte
 		for lo < hi {
 			mid := int(uint(lo+hi) >> 1)
 			ent := entryPtrs[mid]
-			if ent == nil || bytes.Compare(appendOnlyEntryKey(ent), end) >= 0 {
+			if ent == nil || bytes.Compare(view.entryKey(ent), end) >= 0 {
 				hi = mid
 			} else {
 				lo = mid + 1
@@ -3163,7 +3358,7 @@ func findAppendOnlyPtrRangeStart(entryPtrs []*appendOnlyEntry, start, end []byte
 	if ent == nil {
 		return -1, false
 	}
-	if start != nil && bytes.Compare(appendOnlyEntryKey(ent), start) < 0 {
+	if start != nil && bytes.Compare(view.entryKey(ent), start) < 0 {
 		return -1, false
 	}
 	return idx, true
@@ -3207,18 +3402,20 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 	m.mu.RLock()
 	if m.ordered {
 		entries := m.entries[:m.count]
+		view := m.dataViewLocked()
 		if skipEmpty {
-			idx, ok := findAppendOnlyEntryRangeStart(entries, start, end, reverse)
+			idx, ok := findAppendOnlyEntryRangeStart(view, entries, start, end, reverse)
 			if !ok {
 				m.mu.RUnlock()
 				return nil
 			}
 			ent := &entries[idx]
 			it := acquireAppendOnlyIterator(pooled)
+			it.view = view
 			it.entries = entries
 			it.idx = idx
 			it.cur = ent
-			it.curKey = appendOnlyEntryKey(ent)
+			it.curKey = view.entryKey(ent)
 			it.start = start
 			it.end = end
 			it.mu = &m.mu
@@ -3226,6 +3423,7 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 			return it
 		}
 		it := acquireAppendOnlyIterator(pooled)
+		it.view = view
 		it.entries = entries
 		it.start = start
 		it.end = end
@@ -3257,8 +3455,9 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 		}
 		if m.snapshot != nil && m.snapCount == m.count {
 			snapshotPtrs := m.snapshot
+			view := m.dataViewLocked()
 			if skipEmpty {
-				idx, ok := findAppendOnlyPtrRangeStart(snapshotPtrs, start, end, reverse)
+				idx, ok := findAppendOnlyPtrRangeStart(view, snapshotPtrs, start, end, reverse)
 				if !ok {
 					m.mu.RUnlock()
 					return nil
@@ -3267,10 +3466,11 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 				m.mu.RUnlock()
 				ent := snapshotPtrs[idx]
 				it := acquireAppendOnlyIterator(pooled)
+				it.view = view
 				it.entryPtrs = snapshotPtrs
 				it.idx = idx
 				it.cur = ent
-				it.curKey = appendOnlyEntryKey(ent)
+				it.curKey = view.entryKey(ent)
 				it.start = start
 				it.end = end
 				it.leaseOwner = m
@@ -3281,6 +3481,7 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 			m.acquireIteratorLeaseLocked()
 			m.mu.RUnlock()
 			it := acquireAppendOnlyIterator(pooled)
+			it.view = view
 			it.entryPtrs = snapshotPtrs
 			it.start = start
 			it.end = end
@@ -3305,8 +3506,9 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 	m.mu.Lock()
 	if m.frozen {
 		snapshotPtrs := m.buildSortedLatestSnapshotLocked()
+		view := m.dataViewLocked()
 		if skipEmpty {
-			idx, ok := findAppendOnlyPtrRangeStart(snapshotPtrs, start, end, reverse)
+			idx, ok := findAppendOnlyPtrRangeStart(view, snapshotPtrs, start, end, reverse)
 			if !ok {
 				m.mu.Unlock()
 				return nil
@@ -3315,10 +3517,11 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 			m.mu.Unlock()
 			ent := snapshotPtrs[idx]
 			it := acquireAppendOnlyIterator(pooled)
+			it.view = view
 			it.entryPtrs = snapshotPtrs
 			it.idx = idx
 			it.cur = ent
-			it.curKey = appendOnlyEntryKey(ent)
+			it.curKey = view.entryKey(ent)
 			it.start = start
 			it.end = end
 			it.leaseOwner = m
@@ -3329,6 +3532,7 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 		m.acquireIteratorLeaseLocked()
 		m.mu.Unlock()
 		it := acquireAppendOnlyIterator(pooled)
+		it.view = view
 		it.entryPtrs = snapshotPtrs
 		it.start = start
 		it.end = end
@@ -3345,31 +3549,41 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 		return it
 	}
 	entries := m.buildMutableSortedIteratorEntriesLocked()
-	m.mu.Unlock()
-
+	view := m.dataViewLocked()
 	if skipEmpty {
-		idx, ok := findAppendOnlyEntryRangeStart(entries, start, end, reverse)
+		idx, ok := findAppendOnlyEntryRangeStart(view, entries, start, end, reverse)
 		if !ok {
+			m.mu.Unlock()
 			putAppendOnlyIteratorEntries(entries)
 			return nil
 		}
+		m.acquireIteratorLeaseLocked()
+		m.mu.Unlock()
 		ent := &entries[idx]
 		it := acquireAppendOnlyIterator(pooled)
+		it.view = view
 		it.entries = entries
 		it.idx = idx
 		it.cur = ent
-		it.curKey = appendOnlyEntryKey(ent)
+		it.curKey = view.entryKey(ent)
 		it.start = start
 		it.end = end
 		it.pooledEntries = true
+		it.leaseOwner = m
+		it.leaseHeld = true
 		it.reverse = reverse
 		return it
 	}
+	m.acquireIteratorLeaseLocked()
+	m.mu.Unlock()
 	it := acquireAppendOnlyIterator(pooled)
+	it.view = view
 	it.entries = entries
 	it.start = start
 	it.end = end
 	it.pooledEntries = true
+	it.leaseOwner = m
+	it.leaseHeld = true
 	it.reverse = reverse
 	if reverse {
 		it.seekToReverseEnd(end)
@@ -3382,6 +3596,7 @@ func (m *AppendOnly) newIterator(start, end []byte, reverse, skipEmpty, pooled b
 }
 
 type appendOnlyIterator struct {
+	view            appendOnlyDataView
 	entries         []appendOnlyEntry
 	entryPtrs       []*appendOnlyEntry
 	idx             int
@@ -3440,7 +3655,7 @@ func (it *appendOnlyIterator) refresh() {
 		it.curKey = nil
 		return
 	}
-	key := appendOnlyEntryKey(ent)
+	key := appendOnlyEntryKeyFrom(ent, it.view.keyChunks, it.view.extKeys)
 	if it.start != nil && bytes.Compare(key, it.start) < 0 {
 		it.cur = nil
 		it.curKey = nil
@@ -3478,7 +3693,7 @@ func (it *appendOnlyIterator) Seek(key []byte) {
 			if ent == nil {
 				return true
 			}
-			return bytes.Compare(appendOnlyEntryKey(ent), key) >= 0
+			return bytes.Compare(it.view.entryKey(ent), key) >= 0
 		})
 		it.refresh()
 		return
@@ -3496,7 +3711,7 @@ func (it *appendOnlyIterator) Seek(key []byte) {
 		if ent == nil {
 			return true
 		}
-		return bytes.Compare(appendOnlyEntryKey(ent), key) > 0
+		return bytes.Compare(it.view.entryKey(ent), key) > 0
 	})
 	it.idx = pos - 1
 	it.refresh()
@@ -3520,7 +3735,7 @@ func (it *appendOnlyIterator) seekToReverseEnd(end []byte) {
 		if ent == nil {
 			return true
 		}
-		return bytes.Compare(appendOnlyEntryKey(ent), end) >= 0
+		return bytes.Compare(it.view.entryKey(ent), end) >= 0
 	})
 	it.idx = pos - 1
 	it.refresh()
@@ -3537,10 +3752,10 @@ func (it *appendOnlyIterator) UnsafeValue() []byte {
 	if it.cur == nil {
 		return nil
 	}
-	if it.cur.flags&node.FlagTombstone != 0 {
+	if it.cur.flags()&node.FlagTombstone != 0 {
 		return nil
 	}
-	return it.cur.value
+	return appendOnlyEntryValueFrom(it.cur, it.view.valChunks, it.view.extVals)
 }
 
 func (it *appendOnlyIterator) UnsafeEntry() ([]byte, page.ValuePtr, byte) {
@@ -3552,14 +3767,14 @@ func (it *appendOnlyIterator) UnsafeEntryWithRevision() ([]byte, page.ValuePtr, 
 	if it.cur == nil {
 		return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision
 	}
-	return it.cur.value, it.cur.ptr, it.cur.flags, it.cur.revision
+	return appendOnlyEntryValueFrom(it.cur, it.view.valChunks, it.view.extVals), it.cur.ptr, it.cur.flags(), it.cur.revision
 }
 
 func (it *appendOnlyIterator) IsDeleted() bool {
 	if it.cur == nil {
 		return false
 	}
-	return it.cur.flags&node.FlagTombstone != 0
+	return it.cur.flags()&node.FlagTombstone != 0
 }
 
 func (it *appendOnlyIterator) Key() []byte {
@@ -3614,6 +3829,7 @@ func (it *appendOnlyIterator) Close() error {
 		appendOnlyIterStructPool.Put(it)
 		return nil
 	}
+	it.view = appendOnlyDataView{}
 	it.leaseOwner = nil
 	it.entries = nil
 	it.entryPtrs = nil

@@ -14,20 +14,12 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-func TestPutAppendOnlyEntriesClearsReferences(t *testing.T) {
+func TestPutAppendOnlyEntriesRetainsNoPointers(t *testing.T) {
 	entries := make([]appendOnlyEntry, 2)
-	entries[0].key = []byte("k0")
-	entries[0].value = []byte("v0")
-	entries[1].key = []byte("k1")
-	entries[1].value = []byte("v1")
+	entries[0] = appendOnlyEntry{keyLoc: 1, keyOff: 2, keyLen: 3, valLoc: 4, valOff: 5, valLen: 6}
+	entries[1] = appendOnlyEntry{keyLoc: 7, keyOff: 8, keyLen: 9, valLoc: 10, valOff: 11, valLen: 12}
 
 	putAppendOnlyEntries(entries)
-
-	for i := range entries {
-		if entries[i].key != nil || entries[i].value != nil {
-			t.Fatalf("entry %d still retains references after put: %+v", i, entries[i])
-		}
-	}
 }
 
 func TestAppendOnlyEntryPoolClassForLength(t *testing.T) {
@@ -420,12 +412,10 @@ func TestAppendOnlyReserveTargetCapacityBoundsOvershoot(t *testing.T) {
 	}
 }
 
-func TestAppendOnlyIteratorCloseClearsPooledEntries(t *testing.T) {
+func TestAppendOnlyIteratorCloseReleasesPooledEntries(t *testing.T) {
 	entries := make([]appendOnlyEntry, 2)
-	entries[0].key = []byte("k0")
-	entries[0].value = []byte("v0")
-	entries[1].key = []byte("k1")
-	entries[1].value = []byte("v1")
+	entries[0] = appendOnlyEntry{keyLoc: 1, keyLen: 2, valLoc: 1, valLen: 2}
+	entries[1] = appendOnlyEntry{keyLoc: 2, keyLen: 2, valLoc: 2, valLen: 2}
 
 	it := &appendOnlyIterator{
 		entries:       entries,
@@ -435,23 +425,21 @@ func TestAppendOnlyIteratorCloseClearsPooledEntries(t *testing.T) {
 		t.Fatalf("Close(): %v", err)
 	}
 
-	for i := range entries {
-		if entries[i].key != nil || entries[i].value != nil {
-			t.Fatalf("entry %d still retains references after close: %+v", i, entries[i])
-		}
-	}
 	if it.entries != nil {
 		t.Fatalf("iterator entries not cleared on close")
 	}
 	if it.pooledEntries {
 		t.Fatalf("pooledEntries flag not cleared on close")
 	}
+	if it.view.keyChunks != nil || it.view.extKeys != nil || it.view.valChunks != nil || it.view.extVals != nil {
+		t.Fatalf("iterator data view not cleared on close: %+v", it.view)
+	}
 }
 
 func TestAppendOnlyIteratorCloseClearsPooledPointerEntries(t *testing.T) {
 	entries := []*appendOnlyEntry{
-		{key: []byte("k0"), value: []byte("v0")},
-		{key: []byte("k1"), value: []byte("v1")},
+		{keyLoc: 1, keyLen: 2, valLoc: 1, valLen: 2},
+		{keyLoc: 2, keyLen: 2, valLoc: 2, valLen: 2},
 	}
 	it := &appendOnlyIterator{
 		entryPtrs:       entries,
@@ -590,9 +578,10 @@ func TestAppendOnlyResetReusesValueBuffersAndDropsArenaKeys(t *testing.T) {
 	if m.count != 1 {
 		t.Fatalf("count=%d want=1", m.count)
 	}
-	valBufPtr := &m.entries[0].value[0]
-	if !m.entries[0].keyArena {
-		t.Fatalf("expected small non-inline key to use key arena")
+	val1Stored := m.entryValueLocked(&m.entries[0])
+	valBufPtr := &val1Stored[0]
+	if m.entries[0].keyLoc&appendOnlyKeyLocExtBit != 0 {
+		t.Fatalf("expected non-steal key to use key arena")
 	}
 
 	m.Reset()
@@ -602,13 +591,16 @@ func TestAppendOnlyResetReusesValueBuffersAndDropsArenaKeys(t *testing.T) {
 	if m.count != 1 {
 		t.Fatalf("count after reset=%d want=1", m.count)
 	}
-	if !m.entries[0].keyArena {
-		t.Fatalf("expected small non-inline key to use key arena after reset")
+	if m.entries[0].keyLoc&appendOnlyKeyLocExtBit != 0 {
+		t.Fatalf("expected non-steal key to use key arena after reset")
 	}
-	if m.entries[0].value == nil || cap(m.entries[0].value) < len(val2) {
+	val2Stored := m.entryValueLocked(&m.entries[0])
+	if val2Stored == nil || len(val2Stored) < len(val2) {
 		t.Fatalf("expected value buffer capacity reuse across reset")
 	}
-	_ = valBufPtr
+	if &val2Stored[0] != valBufPtr {
+		t.Fatalf("expected value arena chunk reuse across reset")
+	}
 }
 
 func TestAppendOnlySetCopiesIntoArenaForNonSteal(t *testing.T) {
@@ -621,17 +613,18 @@ func TestAppendOnlySetCopiesIntoArenaForNonSteal(t *testing.T) {
 		t.Fatalf("count=%d want=1", m.count)
 	}
 	ent := &m.entries[0]
-	if !ent.keyArena {
-		t.Fatalf("expected non-inline key to be copied into key arena")
+	if ent.keyLoc&appendOnlyKeyLocExtBit != 0 {
+		t.Fatalf("expected non-steal key to be copied into key arena")
 	}
-	if !ent.valueOwned {
-		t.Fatalf("expected non-steal set to mark valueOwned")
+	if ent.valLoc&appendOnlyValLocExtBit != 0 {
+		t.Fatalf("expected non-steal set to store value in value arena")
 	}
-	if len(ent.value) != len(src) {
-		t.Fatalf("entry value len=%d want=%d", len(ent.value), len(src))
+	storedVal := m.entryValueLocked(ent)
+	if len(storedVal) != len(src) {
+		t.Fatalf("entry value len=%d want=%d", len(storedVal), len(src))
 	}
 	key[0] = 'X'
-	if &ent.value[0] == &src[0] {
+	if &storedVal[0] == &src[0] {
 		t.Fatalf("entry value unexpectedly aliases caller buffer")
 	}
 	src[0] = 'X'
@@ -645,7 +638,7 @@ func TestAppendOnlySetCopiesIntoArenaForNonSteal(t *testing.T) {
 	}
 }
 
-func TestAppendOnlyLargeNonInlineKeyUsesReusableSlice(t *testing.T) {
+func TestAppendOnlyLargeNonInlineKeyUsesKeyArenaAndDropsOnReset(t *testing.T) {
 	m := NewAppendOnlyWithCapacity(0)
 	key := bytes.Repeat([]byte("k"), appendOnlyReusableKeyMaxCap+1)
 
@@ -655,11 +648,16 @@ func TestAppendOnlyLargeNonInlineKeyUsesReusableSlice(t *testing.T) {
 		t.Fatalf("count=%d want=1", m.count)
 	}
 	ent := &m.entries[0]
-	if ent.keyArena {
-		t.Fatalf("large key unexpectedly used key arena")
+	if ent.keyLoc&appendOnlyKeyLocExtBit != 0 {
+		t.Fatalf("large non-steal key unexpectedly used extKeys")
 	}
-	if !ent.keyReusable {
-		t.Fatalf("large key should keep reusable slice metadata")
+	if int(ent.keyLen) != len(key) {
+		t.Fatalf("large key len=%d want=%d", ent.keyLen, len(key))
+	}
+	key[0] = 'X'
+	got, deleted, ok := m.Get(bytes.Repeat([]byte("k"), appendOnlyReusableKeyMaxCap+1))
+	if !ok || deleted || string(got) != "value" {
+		t.Fatalf("Get(large key) = (%q, %v, %v), want (value, false, true)", got, deleted, ok)
 	}
 }
 
@@ -715,10 +713,11 @@ func TestAppendOnlyResetRetainsArenaChunksForReuse(t *testing.T) {
 	}
 
 	m.Set([]byte("z"), make([]byte, 1024))
-	if m.count != 1 || len(m.entries[0].value) == 0 {
+	val0 := m.entryValueLocked(&m.entries[0])
+	if m.count != 1 || len(val0) == 0 {
 		t.Fatalf("expected first post-reset set to allocate value from arena")
 	}
-	ptr := uintptr(unsafe.Pointer(&m.entries[0].value[0]))
+	ptr := uintptr(unsafe.Pointer(&val0[0]))
 	if _, ok := seen[ptr]; !ok {
 		t.Fatalf("post-reset value buffer did not reuse retained arena chunk")
 	}
