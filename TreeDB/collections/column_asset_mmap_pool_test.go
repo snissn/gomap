@@ -599,3 +599,74 @@ func TestQueryColumnMetadataAggregatesWarmPersistentPoolAndPartCache(t *testing.
 		}
 	}
 }
+
+func TestColumnAssetMmapPoolCachedVerifyRefreshesIdentityOnSameReader(t *testing.T) {
+	if !i2MmapPoolPlatformSupportsMmap() {
+		t.Skip("mmap pooling requires unix platform")
+	}
+	resetColumnAssetVerifiedChecksumCacheForTest(t)
+	root := backenddb.ColumnAssetRootDirPath(t.TempDir())
+	const namespace = "i2_same_reader_refresh_ns"
+
+	payload := bytes.Repeat([]byte("cached-verify-pooled-same-reader-"), 256)
+	ref, segPath := i2MmapPoolCreateSegment(t, root, namespace, 1, payload)
+
+	pool := newColumnAssetMmapSegmentPool(8, 64<<20)
+	defer func() {
+		if err := pool.Close(); err != nil {
+			t.Fatalf("pool.Close: %v", err)
+		}
+		st := pool.stats()
+		if st.LiveMappings != 0 || st.ActiveRefs != 0 || st.Mmaps != st.Munmaps || st.OSOpens != st.OSCloses {
+			t.Fatalf("resource leak after Close: %+v", st)
+		}
+	}()
+
+	rc, err := newColumnPhysicalAssetReadCacheWithIntegrity(root, namespace, ColumnAssetReadIntegrityCachedVerify)
+	if err != nil {
+		t.Fatalf("new read cache: %v", err)
+	}
+	defer func() {
+		if err := rc.close(); err != nil {
+			t.Fatalf("read cache close: %v", err)
+		}
+	}()
+	rc.returnViews = true
+	rc.mmapPool = pool
+
+	raw, err := rc.read(ref, nil)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	if !bytes.Equal(raw, payload) {
+		t.Fatalf("first read payload mismatch")
+	}
+
+	// Corrupt a byte in-place and bump mtime while rc still holds the pooled reader.
+	f, err := os.OpenFile(segPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open for corrupt: %v", err)
+	}
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("read byte: %v", err)
+	}
+	b[0] ^= 0xff
+	if _, err := f.WriteAt(b[:], 0); err != nil {
+		_ = f.Close()
+		t.Fatalf("write corrupt byte: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close corrupt file: %v", err)
+	}
+	changedModTime := time.Now().Add(2 * time.Hour).Round(0)
+	if err := os.Chtimes(segPath, changedModTime, changedModTime); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	// Second read on the SAME non-prepared readCache must refresh identity and fail closed!
+	if _, err := rc.read(ref, nil); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("same-reader pooled cached-verify read after corruption err=%v want checksum failure", err)
+	}
+}

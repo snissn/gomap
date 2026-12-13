@@ -23,7 +23,6 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
-	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/internal/workstats"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -4039,9 +4038,18 @@ func (c *columnPhysicalAssetReadCache) verifyReadChecksum(raw []byte, ref Column
 	var fileIdentity columnAssetVerifiedChecksumFileIdentity
 	if reader != nil {
 		fileIdentity = reader.identity
-		if c.readIntegrity == ColumnAssetReadIntegrityCachedVerify && !c.trustCachedVerifyFileIdentity && reader.file != nil {
-			fileIdentity = columnAssetVerifiedChecksumFileIdentityFromFile(reader.file)
-			reader.identity = fileIdentity
+		if c.readIntegrity == ColumnAssetReadIntegrityCachedVerify && !c.trustCachedVerifyFileIdentity {
+			if reader.file != nil {
+				fileIdentity = columnAssetVerifiedChecksumFileIdentityFromFile(reader.file)
+				reader.identity = fileIdentity
+			} else if reader.poolLease != nil && reader.poolLease.entry != nil {
+				currentInfo, statErr := os.Stat(reader.poolLease.entry.key)
+				if statErr != nil || !columnAssetFileInfoMatches(reader.poolLease.entry.fileInfo, currentInfo) {
+					fileIdentity = columnAssetVerifiedChecksumFileIdentity{}
+					reader.identity = fileIdentity
+					_ = reader.poolLease.pool.InvalidateSegment(reader.poolLease.entry.key)
+				}
+			}
 		}
 	}
 	return c.verifyReadChecksumWithIdentity(raw, ref, fileIdentity)
@@ -5088,371 +5096,17 @@ func (c *columnPhysicalAssetReadCache) isVerifiedInPersistentPool(ref ColumnAsse
 	if reader == nil || reader.poolLease == nil || len(reader.mmap) == 0 || !reader.identity.valid {
 		return false, nil
 	}
+	if !c.trustCachedVerifyFileIdentity && reader.poolLease.entry != nil {
+		currentInfo, statErr := os.Stat(reader.poolLease.entry.key)
+		if statErr != nil || !columnAssetFileInfoMatches(reader.poolLease.entry.fileInfo, currentInfo) {
+			reader.identity = columnAssetVerifiedChecksumFileIdentity{}
+			_ = reader.poolLease.pool.InvalidateSegment(reader.poolLease.entry.key)
+			return false, nil
+		}
+	}
 	end := ref.Offset + ref.Length
 	if end < ref.Offset || end > int64(len(reader.mmap)) {
 		return false, nil
 	}
 	return columnAssetVerifiedChecksumCacheContains(c.rootDir, ref, reader.identity), nil
-}
-
-// =============================================================================
-// Bounded cross-query cache of parsed part headers & ColumnPartStats (I2)
-// =============================================================================
-
-type columnPartHeaderCacheKey struct {
-	rootDir          string
-	namespace        string
-	fileID           uint32
-	offset           int64
-	length           int64
-	verifiedChecksum uint32
-}
-
-type columnPartHeaderCacheSnapshot struct {
-	imageHeader typedcolumn.ColumnPartImage
-	statsParsed bool
-	hasIntStats bool
-	partStats   typedcolumn.ColumnPartStats
-	intMeta     map[string]typedColumnAdapterInt64MetaStat
-}
-
-type columnPartHeaderCacheEntry struct {
-	key         columnPartHeaderCacheKey
-	imageHeader typedcolumn.ColumnPartImage
-	statsParsed bool
-	hasIntStats bool
-	partStats   typedcolumn.ColumnPartStats
-	intMeta     map[string]typedColumnAdapterInt64MetaStat
-	lruElem     *list.Element
-}
-
-type columnPartHeaderCacheStats struct {
-	Hits          uint64
-	Misses        uint64
-	Evictions     uint64
-	Invalidations uint64
-	ActiveEntries int
-}
-
-type columnPartHeaderCache struct {
-	mu            sync.Mutex
-	maxEntries    int
-	entries       map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry
-	lru           *list.List
-	hits          uint64
-	misses        uint64
-	evictions     uint64
-	invalidations uint64
-}
-
-var globalColumnPartHeaderCache = newColumnPartHeaderCache(defaultColumnPartHeaderCacheEntries)
-
-func newColumnPartHeaderCache(maxEntries int) *columnPartHeaderCache {
-	if maxEntries <= 0 {
-		maxEntries = defaultColumnPartHeaderCacheEntries
-	}
-	return &columnPartHeaderCache{
-		maxEntries: maxEntries,
-		entries:    make(map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry, 128),
-		lru:        list.New(),
-	}
-}
-
-func columnPartHeaderCacheKeyForRef(rootDir string, ref ColumnAssetRef) (columnPartHeaderCacheKey, bool) {
-	if rootDir == "" || ref.Namespace == "" || ref.FileID == 0 || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
-		return columnPartHeaderCacheKey{}, false
-	}
-	return columnPartHeaderCacheKey{
-		rootDir:          filepath.Clean(rootDir),
-		namespace:        ref.Namespace,
-		fileID:           ref.FileID,
-		offset:           ref.Offset,
-		length:           ref.Length,
-		verifiedChecksum: ref.Checksum,
-	}, true
-}
-
-func (c *columnPartHeaderCache) get(key columnPartHeaderCacheKey) (columnPartHeaderCacheSnapshot, bool) {
-	if c == nil {
-		return columnPartHeaderCacheSnapshot{}, false
-	}
-	c.mu.Lock()
-	entry := c.entries[key]
-	if entry == nil {
-		c.misses++
-		c.mu.Unlock()
-		return columnPartHeaderCacheSnapshot{}, false
-	}
-	c.hits++
-	if entry.lruElem != nil {
-		c.lru.MoveToFront(entry.lruElem)
-	}
-	snap := columnPartHeaderCacheSnapshot{
-		imageHeader: entry.imageHeader,
-		statsParsed: entry.statsParsed,
-		hasIntStats: entry.hasIntStats,
-		partStats:   entry.partStats,
-		intMeta:     entry.intMeta,
-	}
-	c.mu.Unlock()
-	return snap, true
-}
-
-func (c *columnPartHeaderCache) putHeader(key columnPartHeaderCacheKey, imageHeader typedcolumn.ColumnPartImage) {
-	if c == nil {
-		return
-	}
-	// Never retain a slice pointing into mmap or scratch buffers.
-	imageHeader.Bytes = nil
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing := c.entries[key]; existing != nil {
-		existing.imageHeader = imageHeader
-		if existing.lruElem != nil {
-			c.lru.MoveToFront(existing.lruElem)
-		}
-		return
-	}
-	entry := &columnPartHeaderCacheEntry{
-		key:         key,
-		imageHeader: imageHeader,
-	}
-	entry.lruElem = c.lru.PushFront(entry)
-	c.entries[key] = entry
-	c.evictLocked()
-}
-
-func (c *columnPartHeaderCache) putHeaderAndStats(
-	key columnPartHeaderCacheKey,
-	imageHeader typedcolumn.ColumnPartImage,
-	hasIntStats bool,
-	partStats typedcolumn.ColumnPartStats,
-	intMeta map[string]typedColumnAdapterInt64MetaStat,
-) {
-	if c == nil {
-		return
-	}
-	imageHeader.Bytes = nil
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing := c.entries[key]; existing != nil {
-		existing.imageHeader = imageHeader
-		existing.statsParsed = true
-		existing.hasIntStats = hasIntStats
-		existing.partStats = partStats
-		existing.intMeta = intMeta
-		if existing.lruElem != nil {
-			c.lru.MoveToFront(existing.lruElem)
-		}
-		return
-	}
-	entry := &columnPartHeaderCacheEntry{
-		key:         key,
-		imageHeader: imageHeader,
-		statsParsed: true,
-		hasIntStats: hasIntStats,
-		partStats:   partStats,
-		intMeta:     intMeta,
-	}
-	entry.lruElem = c.lru.PushFront(entry)
-	c.entries[key] = entry
-	c.evictLocked()
-}
-
-func (c *columnPartHeaderCache) evictLocked() {
-	for c.maxEntries > 0 && len(c.entries) > c.maxEntries {
-		back := c.lru.Back()
-		if back == nil {
-			break
-		}
-		victim := back.Value.(*columnPartHeaderCacheEntry)
-		c.lru.Remove(back)
-		victim.lruElem = nil
-		delete(c.entries, victim.key)
-		c.evictions++
-	}
-}
-
-func (c *columnPartHeaderCache) invalidateSegment(rootDir, namespace string, fileID uint32) {
-	if c == nil {
-		return
-	}
-	cleanRoot := filepath.Clean(rootDir)
-	c.mu.Lock()
-	for k, entry := range c.entries {
-		if k.rootDir == cleanRoot && k.namespace == namespace && k.fileID == fileID {
-			if entry.lruElem != nil {
-				c.lru.Remove(entry.lruElem)
-				entry.lruElem = nil
-			}
-			delete(c.entries, k)
-			c.invalidations++
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *columnPartHeaderCache) invalidateNamespace(rootDir, namespace string) {
-	if c == nil {
-		return
-	}
-	cleanRoot := filepath.Clean(rootDir)
-	c.mu.Lock()
-	for k, entry := range c.entries {
-		if k.rootDir == cleanRoot && k.namespace == namespace {
-			if entry.lruElem != nil {
-				c.lru.Remove(entry.lruElem)
-				entry.lruElem = nil
-			}
-			delete(c.entries, k)
-			c.invalidations++
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *columnPartHeaderCache) invalidateRoot(rootDir string) {
-	if c == nil {
-		return
-	}
-	cleanRoot := filepath.Clean(rootDir)
-	c.mu.Lock()
-	for k, entry := range c.entries {
-		if k.rootDir == cleanRoot {
-			if entry.lruElem != nil {
-				c.lru.Remove(entry.lruElem)
-				entry.lruElem = nil
-			}
-			delete(c.entries, k)
-			c.invalidations++
-		}
-	}
-	c.mu.Unlock()
-}
-
-func (c *columnPartHeaderCache) clear() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	clear(c.entries)
-	c.lru.Init()
-	c.mu.Unlock()
-}
-
-func (c *columnPartHeaderCache) stats() columnPartHeaderCacheStats {
-	if c == nil {
-		return columnPartHeaderCacheStats{}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return columnPartHeaderCacheStats{
-		Hits:          c.hits,
-		Misses:        c.misses,
-		Evictions:     c.evictions,
-		Invalidations: c.invalidations,
-		ActiveEntries: len(c.entries),
-	}
-}
-
-func lookupOrParseColumnPartImageCached(rootDir string, ref ColumnAssetRef, raw []byte) (typedcolumn.ColumnPartImage, bool, error) {
-	return lookupOrParseColumnPartImageInCache(globalColumnPartHeaderCache, rootDir, ref, raw)
-}
-
-func lookupOrParseColumnPartImageInCache(cache *columnPartHeaderCache, rootDir string, ref ColumnAssetRef, raw []byte) (typedcolumn.ColumnPartImage, bool, error) {
-	key, cacheable := columnPartHeaderCacheKeyForRef(rootDir, ref)
-	if cacheable && cache != nil {
-		if snap, ok := cache.get(key); ok {
-			img := snap.imageHeader
-			img.Bytes = raw
-			return img, true, nil
-		}
-	}
-	img, err := typedcolumn.ParseColumnPartImage(raw)
-	if err != nil {
-		return typedcolumn.ColumnPartImage{}, false, err
-	}
-	if cacheable && cache != nil {
-		cache.putHeader(key, img)
-	}
-	return img, false, nil
-}
-
-func lookupOrParseColumnPartMetadataSummaryCached(rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool) (typedColumnAdapterMetadataPartSummary, bool, error) {
-	return lookupOrParseColumnPartMetadataSummaryInCache(globalColumnPartHeaderCache, rootDir, ref, raw, needIntStats)
-}
-
-func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache, rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool) (typedColumnAdapterMetadataPartSummary, bool, error) {
-	key, cacheable := columnPartHeaderCacheKeyForRef(rootDir, ref)
-	var cachedHeader *typedcolumn.ColumnPartImage
-	if cacheable && cache != nil {
-		if snap, ok := cache.get(key); ok {
-			if !needIntStats || snap.statsParsed {
-				return typedColumnAdapterMetadataPartSummary{
-					Rows:        snap.imageHeader.Rows,
-					HasIntStats: snap.hasIntStats,
-					IntStats:    snap.intMeta,
-				}, true, nil
-			}
-			hdr := snap.imageHeader
-			hdr.Bytes = raw
-			cachedHeader = &hdr
-		}
-	}
-	var image typedcolumn.ColumnPartImage
-	if cachedHeader != nil {
-		image = *cachedHeader
-	} else {
-		var err error
-		image, err = typedcolumn.ParseColumnPartImage(raw)
-		if err != nil {
-			return typedColumnAdapterMetadataPartSummary{}, false, err
-		}
-	}
-	out := typedColumnAdapterMetadataPartSummary{Rows: image.Rows}
-	if !needIntStats {
-		if cacheable && cache != nil {
-			cache.putHeader(key, image)
-		}
-		return out, false, nil
-	}
-	section, ok, err := image.ColumnStatsSection()
-	if err != nil {
-		return out, false, err
-	}
-	var partStats typedcolumn.ColumnPartStats
-	if ok {
-		end := section.Offset + section.Length
-		if section.Offset < 0 || section.Length < 0 || end > len(raw) {
-			return out, false, fmt.Errorf("collections: column stats section out of bounds")
-		}
-		partStats, err = typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
-		if err != nil {
-			return out, false, err
-		}
-		out.HasIntStats = true
-		if len(partStats.Int64) > 0 {
-			out.IntStats = make(map[string]typedColumnAdapterInt64MetaStat, len(partStats.Int64))
-			for name, st := range partStats.Int64 {
-				if err := typedcolumn.ValidateInt64ColumnStatsBlockTotals(st); err != nil {
-					return out, false, err
-				}
-				out.IntStats[name] = typedColumnAdapterInt64MetaStat{
-					ValueCount: st.ValueCount,
-					SumValid:   st.SumValid,
-					Sum:        st.Sum,
-					HasSum128:  st.HasSum128,
-					Sum128Lo:   st.Sum128Lo,
-					Sum128Hi:   st.Sum128Hi,
-					HasMinMax:  st.HasMinMax,
-					Min:        st.Min,
-					Max:        st.Max,
-				}
-			}
-		}
-	}
-	if cacheable && cache != nil {
-		cache.putHeaderAndStats(key, image, out.HasIntStats, partStats, out.IntStats)
-	}
-	return out, false, nil
 }
