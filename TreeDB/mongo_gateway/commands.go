@@ -1186,6 +1186,9 @@ func (s *Server) findMsgResponseInto(ctx context.Context, dst []byte, command wi
 		}
 	}
 	if !s.clusterMultiShardTxnSupported() {
+		if msg, handled, err := s.tryFastPrimaryIDFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
+			return msg, err == nil, err
+		}
 		if msg, handled, err := s.tryFastEqualityFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
 			return msg, err == nil, err
 		}
@@ -1212,6 +1215,532 @@ func (s *Server) findMsgResponseInto(ctx context.Context, dst []byte, command wi
 		responseOK = commandResponseOK(payload.document)
 	}
 	return msg, responseOK, nil
+}
+
+const fastPrimaryIDFindMaxFlatProjectionFields = 16
+
+type fastPrimaryIDFindScratch struct {
+	keyBuf  []byte
+	docBuf  []byte
+	projBuf []byte
+}
+
+var fastPrimaryIDFindScratchPool = sync.Pool{
+	New: func() any {
+		return &fastPrimaryIDFindScratch{
+			keyBuf: make([]byte, 0, 128),
+			docBuf: make([]byte, 0, fastPrimaryFindDocBufInitCap),
+		}
+	},
+}
+
+type fastFlatProjection struct {
+	present   bool
+	mode      projectionMode
+	includeID bool
+	numFields int
+	fields    [fastPrimaryIDFindMaxFlatProjectionFields][]byte
+}
+
+type fastPrimaryIDFindRawRequest struct {
+	colBytes []byte
+	dbBytes  []byte
+	idValue  bson.RawValue
+	proj     fastFlatProjection
+}
+
+func readBSONStringBytes(src []byte) ([]byte, bool) {
+	if len(src) < 5 {
+		return nil, false
+	}
+	l := int(int32(binary.LittleEndian.Uint32(src[:4])))
+	if l < 1 || 4+l > len(src) || src[4+l-1] != 0x00 {
+		return nil, false
+	}
+	return src[4 : 4+l-1], true
+}
+
+func parseFastFlatProjection(projDoc bsoncore.Document) (fastFlatProjection, bool) {
+	length, rem, ok := bsoncore.ReadLength(projDoc)
+	if !ok || length < 5 || int(length) != len(projDoc) {
+		return fastFlatProjection{}, false
+	}
+	rem = rem[:int(length)-4]
+	if len(rem) == 0 || rem[len(rem)-1] != 0x00 {
+		return fastFlatProjection{}, false
+	}
+	rem = rem[:len(rem)-1]
+	if len(rem) == 0 {
+		return fastFlatProjection{present: false}, true
+	}
+
+	out := fastFlatProjection{
+		present:   true,
+		mode:      projectionNone,
+		includeID: true,
+	}
+	idSpecified := false
+
+	for len(rem) > 0 {
+		elem, next, ok := bsoncore.ReadElement(rem)
+		if !ok || len(elem) < 2 {
+			return fastFlatProjection{}, false
+		}
+		nul := bytes.IndexByte(elem[1:], 0)
+		if nul <= 0 {
+			return fastFlatProjection{}, false
+		}
+		keyBytes := elem[1 : 1+nul]
+		if keyBytes[0] == '$' || bytes.IndexByte(keyBytes, '.') >= 0 {
+			return fastFlatProjection{}, false
+		}
+		valType := bsoncore.Type(elem[0])
+		valBytes := elem[2+nul:]
+		var include bool
+		switch valType {
+		case bsoncore.TypeBoolean:
+			v, _, ok := bsoncore.ReadBoolean(valBytes)
+			if !ok {
+				return fastFlatProjection{}, false
+			}
+			include = v
+		case bsoncore.TypeInt32:
+			v, _, ok := bsoncore.ReadInt32(valBytes)
+			if !ok {
+				return fastFlatProjection{}, false
+			}
+			include = v != 0
+		case bsoncore.TypeInt64:
+			v, _, ok := bsoncore.ReadInt64(valBytes)
+			if !ok {
+				return fastFlatProjection{}, false
+			}
+			include = v != 0
+		case bsoncore.TypeDouble:
+			v, _, ok := bsoncore.ReadDouble(valBytes)
+			if !ok {
+				return fastFlatProjection{}, false
+			}
+			include = v != 0
+		default:
+			return fastFlatProjection{}, false
+		}
+
+		if nul == 3 && keyBytes[0] == '_' && keyBytes[1] == 'i' && keyBytes[2] == 'd' {
+			out.includeID = include
+			idSpecified = true
+			rem = next
+			continue
+		}
+
+		nextMode := projectionExclude
+		if include {
+			nextMode = projectionInclude
+		}
+		if out.mode != projectionNone && out.mode != nextMode {
+			return fastFlatProjection{}, false
+		}
+		out.mode = nextMode
+		if out.numFields >= fastPrimaryIDFindMaxFlatProjectionFields {
+			return fastFlatProjection{}, false
+		}
+		out.fields[out.numFields] = keyBytes
+		out.numFields++
+		rem = next
+	}
+
+	if out.mode == projectionNone {
+		if !idSpecified {
+			out.present = false
+			return out, true
+		}
+		if out.includeID {
+			out.mode = projectionInclude
+		} else {
+			out.mode = projectionExclude
+		}
+	}
+	return out, true
+}
+
+func projectFlatDocumentInto(dst, doc []byte, proj *fastFlatProjection) ([]byte, bool) {
+	length, rem, ok := bsoncore.ReadLength(bsoncore.Document(doc))
+	if !ok || length < 5 || int(length) != len(doc) {
+		return dst, false
+	}
+	rem = rem[:int(length)-4]
+	if len(rem) == 0 || rem[len(rem)-1] != 0x00 {
+		return dst, false
+	}
+	rem = rem[:len(rem)-1]
+
+	idx, out := bsoncore.AppendDocumentStart(dst)
+	fields := proj.fields[:proj.numFields]
+	for len(rem) > 0 {
+		elem, next, ok := bsoncore.ReadElement(rem)
+		if !ok || len(elem) < 2 {
+			return dst, false
+		}
+		nul := bytes.IndexByte(elem[1:], 0)
+		if nul < 0 {
+			return dst, false
+		}
+		keyBytes := elem[1 : 1+nul]
+		var keep bool
+		if nul == 3 && keyBytes[0] == '_' && keyBytes[1] == 'i' && keyBytes[2] == 'd' {
+			keep = proj.includeID
+		} else {
+			matched := false
+			for _, f := range fields {
+				if bytes.Equal(keyBytes, f) {
+					matched = true
+					break
+				}
+			}
+			if proj.mode == projectionInclude {
+				keep = matched
+			} else {
+				keep = !matched
+			}
+		}
+		if keep {
+			out = append(out, elem...)
+		}
+		rem = next
+	}
+	var err error
+	out, err = bsoncore.AppendDocumentEnd(out, idx)
+	if err != nil {
+		return dst, false
+	}
+	return out, true
+}
+
+func parseFastPrimaryIDFindRaw(command wire.Document) (fastPrimaryIDFindRawRequest, bool) {
+	length, rem, ok := bsoncore.ReadLength(bsoncore.Document(command))
+	if !ok || length < 5 || int(length) != len(command) {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	rem = rem[:int(length)-4]
+	if len(rem) == 0 || rem[len(rem)-1] != 0x00 {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	rem = rem[:len(rem)-1]
+
+	var (
+		colBytes       []byte
+		dbBytes        []byte
+		filterDoc      bsoncore.Document
+		projDoc        bsoncore.Document
+		hasFind        bool
+		hasDB          bool
+		hasFilter      bool
+		hasProjection  bool
+		hasLimit       bool
+		hasBatch       bool
+		hasSingleB     bool
+		hasLSID        bool
+		hasReadPref    bool
+		hasClusterTime bool
+		hasMaxTimeMS   bool
+	)
+
+	for len(rem) > 0 {
+		elem, next, ok := bsoncore.ReadElement(rem)
+		if !ok || len(elem) < 2 {
+			return fastPrimaryIDFindRawRequest{}, false
+		}
+		nul := bytes.IndexByte(elem[1:], 0)
+		if nul < 0 {
+			return fastPrimaryIDFindRawRequest{}, false
+		}
+		keyBytes := elem[1 : 1+nul]
+		valType := bsoncore.Type(elem[0])
+		valBytes := elem[2+nul:]
+
+		switch string(keyBytes) {
+		case "find":
+			if hasFind || valType != bsoncore.TypeString {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			b, ok := readBSONStringBytes(valBytes)
+			if !ok || len(b) == 0 || bytes.IndexByte(b, 0) >= 0 {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			colBytes = b
+			hasFind = true
+		case "$db":
+			if hasDB || valType != bsoncore.TypeString {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			b, ok := readBSONStringBytes(valBytes)
+			if !ok || len(b) == 0 || bytes.IndexByte(b, '.') >= 0 || bytes.IndexByte(b, 0) >= 0 {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			dbBytes = b
+			hasDB = true
+		case "filter":
+			if hasFilter || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			doc, _, ok := bsoncore.ReadDocument(valBytes)
+			if !ok {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			filterDoc = doc
+			hasFilter = true
+		case "projection":
+			if hasProjection || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			doc, _, ok := bsoncore.ReadDocument(valBytes)
+			if !ok {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			projDoc = doc
+			hasProjection = true
+		case "limit":
+			if hasLimit {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			switch valType {
+			case bsoncore.TypeInt32:
+				v, _, ok := bsoncore.ReadInt32(valBytes)
+				if !ok || v < 0 {
+					return fastPrimaryIDFindRawRequest{}, false
+				}
+			case bsoncore.TypeInt64:
+				v, _, ok := bsoncore.ReadInt64(valBytes)
+				if !ok || v < 0 || v > math.MaxInt32 {
+					return fastPrimaryIDFindRawRequest{}, false
+				}
+			default:
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasLimit = true
+		case "batchSize":
+			if hasBatch {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			switch valType {
+			case bsoncore.TypeInt32:
+				v, _, ok := bsoncore.ReadInt32(valBytes)
+				if !ok || v < 1 {
+					return fastPrimaryIDFindRawRequest{}, false
+				}
+			case bsoncore.TypeInt64:
+				v, _, ok := bsoncore.ReadInt64(valBytes)
+				if !ok || v < 1 || v > math.MaxInt32 {
+					return fastPrimaryIDFindRawRequest{}, false
+				}
+			default:
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasBatch = true
+		case "singleBatch":
+			if hasSingleB || valType != bsoncore.TypeBoolean {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadBoolean(valBytes); !ok {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasSingleB = true
+		case "lsid":
+			if hasLSID || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadDocument(valBytes); !ok {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasLSID = true
+		case "$readPreference":
+			if hasReadPref || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadDocument(valBytes); !ok {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasReadPref = true
+		case "$clusterTime":
+			if hasClusterTime || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadDocument(valBytes); !ok {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasClusterTime = true
+		case "maxTimeMS":
+			if hasMaxTimeMS {
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			switch valType {
+			case bsoncore.TypeInt32:
+				v, _, ok := bsoncore.ReadInt32(valBytes)
+				if !ok || v <= 0 {
+					return fastPrimaryIDFindRawRequest{}, false
+				}
+			case bsoncore.TypeInt64:
+				v, _, ok := bsoncore.ReadInt64(valBytes)
+				if !ok || v <= 0 {
+					return fastPrimaryIDFindRawRequest{}, false
+				}
+			default:
+				return fastPrimaryIDFindRawRequest{}, false
+			}
+			hasMaxTimeMS = true
+		default:
+			return fastPrimaryIDFindRawRequest{}, false
+		}
+		rem = next
+	}
+
+	if !hasFind || !hasDB || !hasFilter {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+
+	// Parse filterDoc for a single primary _id equality predicate.
+	flen, frem, ok := bsoncore.ReadLength(filterDoc)
+	if !ok || flen < 5 || int(flen) != len(filterDoc) {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	frem = frem[:int(flen)-4]
+	if len(frem) == 0 || frem[len(frem)-1] != 0x00 {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	frem = frem[:len(frem)-1]
+	if len(frem) == 0 {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	felem, fnext, ok := bsoncore.ReadElement(frem)
+	if !ok || len(fnext) != 0 || len(felem) < 2 {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	fnul := bytes.IndexByte(felem[1:], 0)
+	if fnul != 3 || felem[1] != '_' || felem[2] != 'i' || felem[3] != 'd' {
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	valType := bson.Type(felem[0])
+	switch valType {
+	case bson.TypeString, bson.TypeObjectID, bson.TypeBoolean, bson.TypeBinary, bson.TypeDateTime, bson.TypeTimestamp:
+	default:
+		return fastPrimaryIDFindRawRequest{}, false
+	}
+	req := fastPrimaryIDFindRawRequest{
+		colBytes: colBytes,
+		dbBytes:  dbBytes,
+		idValue: bson.RawValue{
+			Type:  valType,
+			Value: felem[5:],
+		},
+	}
+	if hasProjection {
+		proj, ok := parseFastFlatProjection(projDoc)
+		if !ok {
+			return fastPrimaryIDFindRawRequest{}, false
+		}
+		req.proj = proj
+	}
+	return req, true
+}
+
+// tryFastPrimaryIDFindMsgResponseInto serves primary _id equality find commands
+// (both unprojected and simple flat-projected) directly into dst with zero
+// per-call heap allocations on steady-state BSON hits and misses.
+func (s *Server) tryFastPrimaryIDFindMsgResponseInto(ctx context.Context, dst []byte, command wire.Document, requestID, responseTo int32) ([]byte, bool, error) {
+	if s == nil || s.Collections == nil || s.clusterRouteProviderConfigured() {
+		return dst, false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return dst, false, nil
+	}
+	req, ok := parseFastPrimaryIDFindRaw(command)
+	if !ok {
+		return dst, false, nil
+	}
+
+	var col *collections.Collection
+	var ns string
+	if need := len(req.dbBytes) + 1 + len(req.colBytes); need <= 128 {
+		var nsBuf [128]byte
+		n := copy(nsBuf[:], req.dbBytes)
+		nsBuf[n] = '.'
+		n += 1 + copy(nsBuf[n+1:], req.colBytes)
+		if snap := s.collectionCacheSnap.Load(); snap != nil {
+			if cached := (*snap)[string(nsBuf[:n])]; cached != nil {
+				col = cached
+				ns = cached.Name()
+			}
+		}
+	}
+	if col == nil {
+		var err error
+		ns, err = gatewayCollectionName(string(req.dbBytes), string(req.colBytes))
+		if err != nil {
+			return dst, false, nil
+		}
+		col, err = s.openCollectionCached(ns)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			msg, encErr := appendSingleDocCursorMsgResponseInto(dst, requestID, responseTo, ns, nil, false, int(s.maxMessageLength()))
+			return msg, true, encErr
+		}
+		if err != nil {
+			return dst, false, nil
+		}
+	}
+
+	scratch := fastPrimaryIDFindScratchPool.Get().(*fastPrimaryIDFindScratch)
+	key, err := encodePrimaryKeyInto(scratch.keyBuf[:0], req.idValue)
+	if cap(key) <= fastPrimaryFindDocBufMaxCap {
+		scratch.keyBuf = key[:0]
+	}
+	if err != nil {
+		fastPrimaryIDFindScratchPool.Put(scratch)
+		return dst, false, nil
+	}
+
+	stored, format, found, err := col.GetIntoWithFormat(key, scratch.docBuf[:0])
+	if cap(stored) <= fastPrimaryFindDocBufMaxCap {
+		scratch.docBuf = stored[:0]
+	}
+	if err != nil {
+		fastPrimaryIDFindScratchPool.Put(scratch)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			msg, encErr := appendSingleDocCursorMsgResponseInto(dst, requestID, responseTo, ns, nil, false, int(s.maxMessageLength()))
+			return msg, true, encErr
+		}
+		return dst, false, nil
+	}
+	if !found {
+		fastPrimaryIDFindScratchPool.Put(scratch)
+		msg, encErr := appendSingleDocCursorMsgResponseInto(dst, requestID, responseTo, ns, nil, false, int(s.maxMessageLength()))
+		return msg, true, encErr
+	}
+	if format != collections.DocumentFormatBSON {
+		fastPrimaryIDFindScratchPool.Put(scratch)
+		return dst, false, nil
+	}
+
+	outDoc := stored
+	if req.proj.present {
+		projected, ok := projectFlatDocumentInto(scratch.projBuf[:0], stored, &req.proj)
+		if cap(projected) <= fastPrimaryFindDocBufMaxCap {
+			scratch.projBuf = projected[:0]
+		}
+		if !ok {
+			fastPrimaryIDFindScratchPool.Put(scratch)
+			return dst, false, nil
+		}
+		outDoc = projected
+	}
+
+	if findBatchOverheadBytes+findBatchDocumentBytes(wire.Document(outDoc), 0) > s.maxFindBatchBytes() {
+		fastPrimaryIDFindScratchPool.Put(scratch)
+		return dst, false, nil
+	}
+
+	msg, encErr := appendSingleDocCursorMsgResponseInto(dst, requestID, responseTo, ns, outDoc, true, int(s.maxMessageLength()))
+	fastPrimaryIDFindScratchPool.Put(scratch)
+	return msg, true, encErr
 }
 
 func (s *Server) findResponsePayload(ctx context.Context, command wire.Document, cursorOwner int64) (findResponsePayload, error) {
