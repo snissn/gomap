@@ -139,10 +139,10 @@ func (m *NativeJSONManager) getInto(collection string, id, dst []byte) (value []
 // getIntoWithFormat performs a one-shot point lookup and also returns the
 // collection's DocumentFormat from the exact same pinned cut.
 func (m *NativeJSONManager) getIntoWithFormat(collection string, id, dst []byte) (value []byte, format DocumentFormat, resultErr error) {
-	if err := ValidateCollectionName(collection); err != nil {
-		return nil, "", err
-	}
 	if m == nil || m.db == nil {
+		if err := ValidateCollectionName(collection); err != nil {
+			return nil, "", err
+		}
 		return nil, "", backenddb.ErrClosed
 	}
 	if cut, err := m.db.BorrowNativeSemanticCut(); err == nil {
@@ -151,20 +151,52 @@ func (m *NativeJSONManager) getIntoWithFormat(collection string, id, dst []byte)
 			return val, fmtOut, readErr
 		}
 	} else if errors.Is(err, backenddb.ErrClosed) {
+		if nameErr := ValidateCollectionName(collection); nameErr != nil {
+			return nil, "", nameErr
+		}
+		return nil, "", err
+	}
+	if err := ValidateCollectionName(collection); err != nil {
 		return nil, "", err
 	}
 	return m.getIntoCapture(collection, id, dst)
 }
 
+func joinReleaseErr(err, releaseErr error) error {
+	if releaseErr == nil {
+		return err
+	}
+	if err == nil {
+		return releaseErr
+	}
+	return errors.Join(err, releaseErr)
+}
+
+func nativeTypedStorageFlags(meta *CollectionMeta) (enabled bool, retainedFull bool) {
+	if meta == nil {
+		return false, false
+	}
+	cfg := meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled {
+		return false, false
+	}
+	return true, cfg.RetainedPayload == ColumnRetainedPayloadFull
+}
+
 func nativeTypedNeedsReconstruct(meta *CollectionMeta) bool {
-	return nativeTypedMeta(*meta) && meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull
+	enabled, retainedFull := nativeTypedStorageFlags(meta)
+	if !enabled || retainedFull {
+		return false
+	}
+	return nativeTypedMeta(*meta)
 }
 
 func nativeColumnNeedsReconstruct(meta *CollectionMeta) bool {
-	if meta == nil {
+	enabled, retainedFull := nativeTypedStorageFlags(meta)
+	if !enabled {
 		return false
 	}
-	return nativeTypedNeedsReconstruct(meta) || columnStoreCanReconstructDocument(*meta)
+	return (!retainedFull && nativeTypedMeta(*meta)) || columnStoreCanReconstructDocument(*meta)
 }
 
 func (r *NativeJSONRead) reconstructColumnDocument(id, value []byte) ([]byte, error) {
@@ -196,26 +228,35 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 	}
 	col, ok := engine.names.Get(collection)
 	if !ok {
-		return nil, "", true, errors.Join(tree.ErrKeyNotFound, cut.Release())
+		// Validate only on miss: engine.names exclusively holds validated names,
+		// so skipping ValidateCollectionName on hit avoids a per-read scan while
+		// preserving exact validation errors for invalid collection names.
+		if err := ValidateCollectionName(collection); err != nil {
+			return nil, "", true, joinReleaseErr(err, cut.Release())
+		}
+		return nil, "", true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	meta := col.schema.meta
 	format = meta.Options.DocumentFormat
-	typed := nativeTypedMeta(*meta)
-	if nativeColumnNeedsReconstruct(meta) {
-		_ = cut.Release()
-		return nil, "", false, nil
+	var typed bool
+	if enabled, retainedFull := nativeTypedStorageFlags(meta); enabled {
+		typed = nativeTypedMeta(*meta)
+		if (typed && !retainedFull) || columnStoreCanReconstructDocument(*meta) {
+			_ = cut.Release()
+			return nil, "", false, nil
+		}
 	}
 	d, ok := col.domains.Get("primary")
 	if !ok {
-		return nil, format, true, errors.Join(tree.ErrKeyNotFound, cut.Release())
+		return nil, format, true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	if d == nil || d.refs.Load() <= 0 {
-		return nil, format, true, errors.Join(backenddb.ErrNativeSemanticUnsupported, cut.Release())
+		return nil, format, true, joinReleaseErr(backenddb.ErrNativeSemanticUnsupported, cut.Release())
 	}
 	if typed {
 		if row, residual, found := d.typed.find(id); found {
 			if row == nil {
-				return nil, format, true, errors.Join(tree.ErrKeyNotFound, cut.Release())
+				return nil, format, true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 			}
 			var out []byte
 			if dst != nil {
@@ -243,7 +284,7 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 	copiedToDst := false
 	if !resolved {
 		if d.baseRoot == 0 {
-			return nil, format, true, errors.Join(tree.ErrKeyNotFound, cut.Release())
+			return nil, format, true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 		}
 		var err error
 		if dst != nil {
@@ -253,12 +294,12 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 			entry, err = cut.NativeEntryAtRoot(d.baseRoot, id, true)
 		}
 		if err != nil {
-			return nil, format, true, errors.Join(err, cut.Release())
+			return nil, format, true, joinReleaseErr(err, cut.Release())
 		}
 		owned = true
 	}
 	if entry.Flags&node.FlagTombstone != 0 {
-		return nil, format, true, errors.Join(tree.ErrKeyNotFound, cut.Release())
+		return nil, format, true, joinReleaseErr(tree.ErrKeyNotFound, cut.Release())
 	}
 	if entry.Flags&node.FlagPointer != 0 {
 		var val []byte
@@ -269,7 +310,7 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 			val, err = cut.NativeValueAtPointer(entry.ValuePtr, nil)
 		}
 		if err != nil {
-			return nil, format, true, errors.Join(err, cut.Release())
+			return nil, format, true, joinReleaseErr(err, cut.Release())
 		}
 		return val, format, true, cut.Release()
 	}
