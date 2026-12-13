@@ -1339,28 +1339,77 @@ func prepareNativeBulkInsertPreimageOwned(m *NativeJSONManager, name string, ids
 			}
 		}
 	}
-	for i := range additional {
-		if len(additional[i].entries) == 0 {
-			continue
+	if len(additional) > 0 {
+		var payloadChargesInline [32]uint64
+		payloadCharges := payloadChargesInline[:0]
+		if len(additional) > len(payloadChargesInline) {
+			payloadCharges = make([]uint64, len(additional))
+		} else {
+			payloadCharges = payloadChargesInline[:len(additional)]
 		}
-		if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(additional[i].entries); ok {
-			extraCharge := payloadCharge + sliceCharge
-			if extraCharge >= payloadCharge {
-				admitErr := p.admit(extraCharge)
-				if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
-					if err = joinAsyncWAL(); err != nil {
-						return nil, err
-					}
-					admitErr = p.admit(extraCharge)
+		var totalExtraCharge uint64
+		allMeasured := true
+		for i := range additional {
+			if len(additional[i].entries) == 0 {
+				continue
+			}
+			if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(additional[i].entries); ok {
+				extraCharge := payloadCharge + sliceCharge
+				if extraCharge >= payloadCharge && extraCharge <= ^uint64(0)-totalExtraCharge {
+					payloadCharges[i] = payloadCharge
+					totalExtraCharge += extraCharge
+					continue
 				}
-				if admitErr == nil {
-					additional[i].prebuilt = memtable.BuildCOWPrebuiltBulk(additional[i].entries, payloadCharge)
+			}
+			allMeasured = false
+		}
+		batchAdmitted := false
+		if allMeasured && totalExtraCharge > 0 {
+			admitErr := p.admit(totalExtraCharge)
+			if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
+				if err = joinAsyncWAL(); err != nil {
+					return nil, err
+				}
+				admitErr = p.admit(totalExtraCharge)
+			}
+			batchAdmitted = admitErr == nil
+		}
+		if batchAdmitted {
+			for i := range additional {
+				if len(additional[i].entries) == 0 || payloadCharges[i] == 0 {
+					continue
+				}
+				additional[i].prebuilt = memtable.BuildCOWPrebuiltBulk(additional[i].entries, payloadCharges[i])
+			}
+		} else {
+			for i := range additional {
+				if len(additional[i].entries) == 0 {
+					continue
+				}
+				if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(additional[i].entries); ok {
+					extraCharge := payloadCharge + sliceCharge
+					if extraCharge >= payloadCharge {
+						admitErr := p.admit(extraCharge)
+						if admitErr != nil && asyncWALDone != nil && !asyncWALJoined {
+							if err = joinAsyncWAL(); err != nil {
+								return nil, err
+							}
+							admitErr = p.admit(extraCharge)
+						}
+						if admitErr == nil {
+							additional[i].prebuilt = memtable.BuildCOWPrebuiltBulk(additional[i].entries, payloadCharge)
+						}
+					}
 				}
 			}
 		}
 	}
 	var prebuiltEffects *txnhistory.PrebuiltEffects
-	if len(effects) >= 64 && len(effects) <= txnhistory.MaxJournalCapacity && !hasCapacityBarrierEffects(effects) && (m.db.DurabilityMode() == backenddb.DurabilityDurable || len(effects) >= 8192) {
+	// When extractNativeInsertEffects pre-collapses (>MaxJournalCapacity), it
+	// emits at most 1 CapacityBarrierEffect per domain (<= 1+len(additional)).
+	// Otherwise len(effects) > 1+len(additional) and contains no barriers.
+	hasBarrier := len(effects) <= 1+len(additional) && hasCapacityBarrierEffects(effects)
+	if len(effects) >= 64 && len(effects) <= txnhistory.MaxJournalCapacity && !hasBarrier && (m.db.DurabilityMode() == backenddb.DurabilityDurable || len(effects) >= 8192) {
 		if pbSizes, ok := txnhistory.MeasurePrebuiltEffects(effects); ok {
 			var pbCharge uint64
 			chargeOK := true
@@ -1870,21 +1919,17 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 			}
 		}
 		locked := true
-		defer func() {
+		unlockMu := func() {
 			releaseWaiterIfHeld()
 			if locked {
+				locked = false
 				coord.nativeBulkInsertMu.Unlock()
 			}
-		}()
+		}
+		defer unlockMu()
 		tx, err := m.beginPreparedPooled(name)
-		if err == nil && tx != nil && m.db != nil && m.db.NativeCommandWALGroupCommitActive() {
-			tx.beforeDurableWait = func() {
-				releaseWaiterIfHeld()
-				if locked {
-					locked = false
-					coord.nativeBulkInsertMu.Unlock()
-				}
-			}
+		if err == nil && tx != nil {
+			tx.beforeDurableWait = unlockMu
 		}
 		return finishNativeJSONInsertWithPreimage(tx, err, expectedIncarnation, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 	}
