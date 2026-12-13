@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,14 @@ const (
 	spanNativeRangeLeafBatchCap   = 64
 	spanNativeRangeFlushThreshold = 48
 	spanNativeDeferredFileID      = ^uint32(0)
+
+	// spanNativeSingleSpanParallelMinOps is the minimum pure-tail point op count
+	// required to partition a single large prepared leaf span across workers.
+	spanNativeSingleSpanParallelMinOps = 2048
+	// spanNativeSingleSpanMinOpsPerChunk bounds single-span chunk fan-out so each
+	// worker builds enough leaf pages to amortize dispatch and keep boundary fill
+	// overhead negligible.
+	spanNativeSingleSpanMinOpsPerChunk = 1024
 )
 
 type spanNativeDeferredPatch struct {
@@ -572,6 +581,11 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 	if workers <= 0 {
 		workers = 1
 	}
+	if spanCount == 1 && workers > 1 && !z.outerLeavesInValueLog && !prepared.Maintenance && (z.outputPageLimit == nil || z.outputPageLimit.max == 0) && len(ops) >= spanNativeSingleSpanParallelMinOps {
+		if res, handled, err := z.applySpanNativeSingleSpanParallel(rootID, ops, prepared, opts, workers, workerPool, applyStart, coordinatorScratch); handled {
+			return res, true, err
+		}
+	}
 	if workers > spanCount {
 		workers = spanCount
 	}
@@ -896,6 +910,618 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 	}, true, nil
 }
 
+type singleSpanChunkResult struct {
+	firstRef page.ChildRef
+	splits   []Split
+}
+
+func (z *Zipper) applySpanNativeSingleSpanParallel(rootID uint64, ops []batch.Entry, prepared ReadOnlyPrepareResult, opts ApplyOptions, workers int, workerPool *ApplyWorkerPool, applyStart time.Time, coordinatorScratch *mergeScratch) (ApplyResult, bool, error) {
+	if z.outerLeavesInValueLog {
+		return ApplyResult{}, false, nil
+	}
+	span := prepared.LeafSpans[0]
+	if span.PointOpStart != 0 || span.PointOpEnd != len(ops) {
+		return ApplyResult{}, false, nil
+	}
+
+	// Inspect the single old leaf read-only to find the pure right-append tail
+	// (ops strictly greater than oldNode's max key). Fail closed to the normal
+	// single-span path on any unexpected condition before writing any output.
+	oldNode, _, leafScratch, leafScratchRef, _, err := z.loadNodeRef(span.Ref, coordinatorScratch)
+	if err != nil {
+		return ApplyResult{}, false, nil
+	}
+	if oldNode.Type() != page.PageTypeLeaf && oldNode.Type() != 0 {
+		if leafScratchRef {
+			releaseLeafPageScratch(coordinatorScratch, leafScratch)
+		}
+		return ApplyResult{}, false, nil
+	}
+	oldCount := oldNode.Count()
+	oldEntryRevisions := oldNode.LeafEntryRevisionsEnabled()
+	tailStart := 0
+	if oldCount > 0 {
+		if coordinatorScratch != nil {
+			if keyScratch := coordinatorScratch.acquireNodeKeyScratch(); keyScratch != nil {
+				oldNode.SetKeyScratch(keyScratch)
+			}
+		}
+		oldMaxKey, _, keyErr := oldNode.GetLeafKeyFlagsView(oldCount - 1)
+		if keyErr == nil {
+			tailStart = sort.Search(len(ops), func(i int) bool {
+				return bytes.Compare(ops[i].Key, oldMaxKey) > 0
+			})
+		}
+		if coordinatorScratch != nil {
+			coordinatorScratch.releaseNodeKeyScratch(oldNode.TakeKeyScratch())
+		}
+		if keyErr != nil {
+			if leafScratchRef {
+				releaseLeafPageScratch(coordinatorScratch, leafScratch)
+			}
+			return ApplyResult{}, false, nil
+		}
+	}
+	if leafScratchRef {
+		releaseLeafPageScratch(coordinatorScratch, leafScratch)
+	}
+
+	tailCount := len(ops) - tailStart
+	if tailCount < spanNativeSingleSpanParallelMinOps {
+		return ApplyResult{}, false, nil
+	}
+	chunks := workers
+	maxChunks := tailCount / spanNativeSingleSpanMinOpsPerChunk
+	if chunks > maxChunks {
+		chunks = maxChunks
+	}
+	if chunks < 2 {
+		return ApplyResult{}, false, nil
+	}
+
+	// Partition ops into chunks contiguous slices. Worker 0 merges oldNode with
+	// ops[:chunkStarts[1]] where chunkStarts[1] >= tailStart+1 so worker 0's
+	// maximum written key is guaranteed to be ops[chunkStarts[1]-1].Key.
+	// Workers 1..chunks-1 build pure-new leaves strictly above oldMaxKey.
+	chunkStarts := make([]int, chunks+1)
+	chunkStarts[0] = 0
+	chunkStarts[chunks] = len(ops)
+	totalWork := int(oldCount) + len(ops)
+	targetPerWorker := (totalWork + chunks - 1) / chunks
+	chunk0End := tailStart + 1
+	if int(oldCount)+tailStart < targetPerWorker {
+		desiredEnd := targetPerWorker - int(oldCount)
+		if desiredEnd > chunk0End {
+			chunk0End = desiredEnd
+		}
+	}
+	maxChunk0End := len(ops) - (chunks - 1)
+	if chunk0End > maxChunk0End {
+		chunk0End = maxChunk0End
+	}
+	chunkStarts[1] = chunk0End
+	rem := len(ops) - chunk0End
+	remChunks := chunks - 1
+	for c := 2; c < chunks; c++ {
+		chunkStarts[c] = chunk0End + (rem*(c-1))/remChunks
+	}
+
+	var metrics adaptive.Metrics
+	metrics.ZipperApplyOps = len(ops)
+	scheduledWorkers := chunks
+
+	outputs := coordinatorScratch.acquireSpanNativeLeafOutputs(1, z.outerLeavesInValueLog)
+	defer outputs.release()
+	var leafLogOutput *spanNativeLeafLogOutputGate
+	if z.outerLeavesInValueLog {
+		if z.leafPageLog == nil {
+			return ApplyResult{}, true, errors.New("zipper: outer leaves in value log enabled without leaf page log")
+		}
+		// Keep single-span parallel leaf builds on the primary leaf-page log
+		// (lane 0) rather than fanning out across worker lanes. Workers still
+		// build leaf pages and compact payloads in parallel before serializing
+		// appends to z.leafPageLog, preserving primary lane segment creation
+		// and dictionary-training sample collection.
+		leafLogOutput = newSpanNativeLeafLogOutputGate(1)
+	}
+
+	workerScratches := coordinatorScratch.acquireSpanWorkerScratchSlots(chunks)
+	defer func() {
+		for i := range workerScratches {
+			z.releaseApplyScratch(workerScratches[i])
+			workerScratches[i] = nil
+		}
+		coordinatorScratch.releaseSpanWorkerScratchSlots(workerScratches)
+	}()
+	rangeMetrics := coordinatorScratch.acquireSpanRangeMetrics(chunks)
+	defer coordinatorScratch.releaseSpanRangeMetrics(rangeMetrics)
+	rangeRetired := coordinatorScratch.acquireSpanRangeRetired(chunks)
+	defer coordinatorScratch.releaseSpanRangeRetired(rangeRetired)
+	chunkResults := make([]singleSpanChunkResult, chunks)
+	chunkBytes := make([]int, chunks)
+
+	var oldPointerRefs PointerRefCounts
+	var oldEntriesRemoved uint64
+	var firstErr error
+	var errOnce sync.Once
+	var workerBusyNs atomic.Int64
+	var dispatchedTasks atomic.Uint64
+	var completedTasks atomic.Uint64
+
+	runChunk := func(workerID int, job int) {
+		dispatchedTasks.Add(1)
+		busyStart := time.Now()
+		defer func() {
+			workerBusyNs.Add(int64(elapsedNsSince(busyStart)))
+			completedTasks.Add(1)
+		}()
+
+		workerScratch := z.acquireApplyScratch()
+		workerScratches[job] = workerScratch
+		var localMetrics adaptive.Metrics
+		var localRetired []uint64
+
+		var leafPagePersister leafPagePersistSink = leafLogOutput
+		workerApplyCfg := applyRunConfig{maxParallelWorkers: 1, leafPagePersister: leafPagePersister}
+		chunkOps := ops[chunkStarts[job]:chunkStarts[job+1]]
+		var bytesInChunk int
+		for i := range chunkOps {
+			bytesInChunk += readOnlyPrepareEntryBytes(chunkOps[i])
+		}
+		chunkBytes[job] = bytesInChunk
+
+		var (
+			firstRef page.ChildRef
+			splits   []Split
+			runErr   error
+		)
+		if job == 0 {
+			if opts.CollectOldPointerRefs {
+				workerApplyCfg.oldPointerRefs = &oldPointerRefs
+				workerApplyCfg.oldEntriesRemoved = &oldEntriesRemoved
+			}
+			firstRef, splits, runErr = z.writeRecursive(span.Ref, chunkOps, nil, false, nil, &localMetrics, span.LowKey, span.HighKey, &localRetired, workerScratch, false, workerApplyCfg)
+		} else {
+			firstRef, splits, runErr = z.buildPureNewLeaves(chunkOps, oldEntryRevisions, &localMetrics, workerScratch, workerApplyCfg)
+		}
+		rangeMetrics[job] = localMetrics
+		rangeRetired[job] = localRetired
+		if runErr != nil {
+			errOnce.Do(func() { firstErr = runErr })
+			return
+		}
+		chunkResults[job] = singleSpanChunkResult{firstRef: firstRef, splits: splits}
+	}
+
+	scheduleStart := time.Now()
+	finishScheduleStats := func() {
+		waitNs := int64(elapsedNsSince(scheduleStart))
+		busyNs := workerBusyNs.Load()
+		idleNs := waitNs*int64(scheduledWorkers) - busyNs
+		if idleNs < 0 {
+			idleNs = 0
+		}
+		metrics.ZipperSpanNativeWorkerBusyNs += busyNs
+		metrics.ZipperSpanNativeWorkerIdleNs += idleNs
+		metrics.ZipperSpanNativeWorkerWaitNs += waitNs
+		metrics.ZipperSpanNativeReadyTasks += chunks
+		metrics.ZipperSpanNativeDispatchedTasks += int(dispatchedTasks.Load())
+		metrics.ZipperSpanNativeCompletedTasks += int(completedTasks.Load())
+		if chunks > metrics.ZipperSpanNativeQueueDepthMax {
+			metrics.ZipperSpanNativeQueueDepthMax = chunks
+		}
+		metrics.ZipperSpanNativeScheduledWorkers += scheduledWorkers
+		if scheduledWorkers > metrics.ZipperSpanNativeScheduledWorkersMax {
+			metrics.ZipperSpanNativeScheduledWorkersMax = scheduledWorkers
+		}
+		recordSpanNativeSingleSpanChunkMetrics(&metrics, chunkStarts, chunkBytes)
+	}
+
+	if workerPool != nil {
+		if runErr := workerPool.Run(scheduledWorkers, chunks, runChunk); runErr != nil {
+			finishScheduleStats()
+			metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+			return ApplyResult{Metrics: metrics}, true, runErr
+		}
+	} else {
+		var wg sync.WaitGroup
+		for workerID := 0; workerID < scheduledWorkers; workerID++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				runChunk(id, id)
+			}(workerID)
+		}
+		wg.Wait()
+	}
+	finishScheduleStats()
+
+	var retired []uint64
+	for i := range rangeMetrics {
+		mergeMetrics(&metrics, &rangeMetrics[i])
+		if len(rangeRetired[i]) > 0 {
+			retired = append(retired, rangeRetired[i]...)
+		}
+	}
+	if firstErr != nil {
+		metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+		return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, firstErr
+	}
+
+	if err := outputs.setRef(0, chunkResults[0].firstRef); err != nil {
+		metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+		return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, fmt.Errorf("%w: span 0 ref kind %d: %v", ErrSpanNativeOutputOwnership, chunkResults[0].firstRef.Kind, err)
+	}
+	totalSplits := len(chunkResults[0].splits)
+	for c := 1; c < chunks; c++ {
+		totalSplits += 1 + len(chunkResults[c].splits)
+	}
+	stitchedSplits := make([]Split, 0, totalSplits)
+	for _, s := range chunkResults[0].splits {
+		if err := outputs.validateRef(s.Ref); err != nil {
+			metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+			return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, fmt.Errorf("%w: span 0 split ref kind %d: %v", ErrSpanNativeOutputOwnership, s.Ref.Kind, err)
+		}
+		stitchedSplits = append(stitchedSplits, s)
+	}
+	for c := 1; c < chunks; c++ {
+		if err := outputs.validateRef(chunkResults[c].firstRef); err != nil {
+			metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+			return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, fmt.Errorf("%w: span 0 chunk %d ref kind %d: %v", ErrSpanNativeOutputOwnership, c, chunkResults[c].firstRef.Kind, err)
+		}
+		prevLastKey := ops[chunkStarts[c]-1].Key
+		nextFirstKey := ops[chunkStarts[c]].Key
+		var sepKey []byte
+		if z.indexShortestSeparators && len(prevLastKey) > 0 {
+			sepKey = coordinatorScratch.shortestSplitKey(prevLastKey, nextFirstKey)
+		} else {
+			sepKey = coordinatorScratch.cloneSplitKey(nextFirstKey)
+		}
+		stitchedSplits = append(stitchedSplits, Split{Key: sepKey, Ref: chunkResults[c].firstRef})
+		for _, s := range chunkResults[c].splits {
+			if err := outputs.validateRef(s.Ref); err != nil {
+				metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+				return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, fmt.Errorf("%w: span 0 chunk %d split ref kind %d: %v", ErrSpanNativeOutputOwnership, c, s.Ref.Kind, err)
+			}
+			stitchedSplits = append(stitchedSplits, s)
+		}
+	}
+	if len(stitchedSplits) > 0 {
+		singleSplitSlice := acquireSpanNativeSplitSlices(1)
+		singleSplitSlice[0] = stitchedSplits
+		outputs.splitRanges = append(outputs.splitRanges, spanNativeLeafSplitRange{start: 0, splits: singleSplitSlice})
+	}
+
+	rootReduceStart := time.Now()
+	newRootID, err := z.reduceSpanNativeRootWithContext(rootID, spanNativeLeafReplacements{spans: prepared.LeafSpans, outputs: &outputs}, &metrics, &retired, coordinatorScratch)
+	metrics.ZipperRootReduceNs += time.Since(rootReduceStart).Nanoseconds()
+	metrics.ZipperApplyWallNs = time.Since(applyStart).Nanoseconds()
+	if err != nil {
+		return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, err
+	}
+
+	var raw rawLeafEvidence
+	if opts.CollectOldPointerRefs && z.outerLeavesInValueLog && !z.primaryDirectory && rootID != 0 {
+		out := outputs.output(0)
+		if err := raw.replacement(span.Ref, out.ref, out.splits); err != nil {
+			return ApplyResult{Metrics: metrics, PendingRetiredPages: retired}, true, err
+		}
+		raw.pager, raw.input, raw.output = z.pager, rootID, newRootID
+	}
+
+	return ApplyResult{
+		rawLeaves:               raw,
+		RootID:                  newRootID,
+		PendingRetiredPages:     retired,
+		Metrics:                 metrics,
+		SpanNativeEligible:      true,
+		SpanNativeWorkers:       scheduledWorkers,
+		SpanNativeUsed:          true,
+		OldPointerRefs:          oldPointerRefs,
+		OldEntriesRemoved:       oldEntriesRemoved,
+		OldPointerRefsCollected: opts.CollectOldPointerRefs,
+	}, true, nil
+}
+
+func recordSpanNativeSingleSpanChunkMetrics(metrics *adaptive.Metrics, chunkStarts []int, chunkBytes []int) {
+	if metrics == nil || len(chunkStarts) < 2 {
+		return
+	}
+	chunks := len(chunkStarts) - 1
+	metrics.ZipperSpanNativeTaskSpansTotal += 1
+	if metrics.ZipperSpanNativeTaskSpansMin == 0 || 1 < metrics.ZipperSpanNativeTaskSpansMin {
+		metrics.ZipperSpanNativeTaskSpansMin = 1
+	}
+	if 1 > metrics.ZipperSpanNativeTaskSpansMax {
+		metrics.ZipperSpanNativeTaskSpansMax = 1
+	}
+	metrics.ZipperSpanNativeSingleSpanTasks += chunks
+	for c := 0; c < chunks; c++ {
+		cOps := chunkStarts[c+1] - chunkStarts[c]
+		cBytes := chunkBytes[c]
+		metrics.ZipperSpanNativeTaskOpsTotal += cOps
+		metrics.ZipperSpanNativeTaskBytesTotal += cBytes
+		if c == 0 || cOps < metrics.ZipperSpanNativeTaskOpsMin {
+			metrics.ZipperSpanNativeTaskOpsMin = cOps
+		}
+		if cOps > metrics.ZipperSpanNativeTaskOpsMax {
+			metrics.ZipperSpanNativeTaskOpsMax = cOps
+		}
+		if c == 0 || cBytes < metrics.ZipperSpanNativeTaskBytesMin {
+			metrics.ZipperSpanNativeTaskBytesMin = cBytes
+		}
+		if cBytes > metrics.ZipperSpanNativeTaskBytesMax {
+			metrics.ZipperSpanNativeTaskBytesMax = cBytes
+		}
+	}
+}
+
+// buildPureNewLeaves builds one or more leaf pages from a non-empty sorted
+// slice of pure point puts (no existing old leaf entries, no deletes). Each
+// emitted page is counted as a split page relative to the parent span.
+func (z *Zipper) buildPureNewLeaves(ops []batch.Entry, entryRevisions bool, metrics *adaptive.Metrics, scratch *mergeScratch, cfg applyRunConfig) (page.ChildRef, []Split, error) {
+	if len(ops) == 0 {
+		return page.ChildRef{}, nil, errors.New("zipper: buildPureNewLeaves called with empty ops")
+	}
+
+	var (
+		firstRef                page.ChildRef
+		splits                  []Split
+		splitSegment            mergeSplitSegment
+		pendingSplitIdx         = -1
+		pendingLeafPagePersists []pendingLeafPagePersist
+		currentOuterLeafData    *outerLeafBuildPage
+		currentOuterLeafPooled  bool
+	)
+	batchLeafPagePersists := z.outerLeavesInValueLog
+	defer func() {
+		if currentOuterLeafPooled && currentOuterLeafData != nil && scratch != nil {
+			scratch.releaseOuterLeafBuildPage(currentOuterLeafData)
+			currentOuterLeafData = nil
+			currentOuterLeafPooled = false
+		}
+		for i := range pendingLeafPagePersists {
+			if pendingLeafPagePersists[i].pooled != nil && scratch != nil {
+				scratch.releaseOuterLeafBuildPage(pendingLeafPagePersists[i].pooled)
+				pendingLeafPagePersists[i].pooled = nil
+			}
+		}
+		if scratch != nil {
+			scratch.releasePendingLeafPagePersists(pendingLeafPagePersists)
+		}
+	}()
+
+	var (
+		firstPageID uint64
+		firstData   []byte
+		err         error
+	)
+	if z.outerLeavesInValueLog {
+		currentOuterLeafData = scratch.acquireOuterLeafBuildPage()
+		currentOuterLeafPooled = true
+		firstData = currentOuterLeafData.buf[:]
+	} else {
+		firstPageID, err = z.allocator.Alloc(0)
+		if err != nil {
+			return page.ChildRef{}, nil, err
+		}
+		firstData, err = z.pager.GetForWrite(firstPageID)
+		if err != nil {
+			return page.ChildRef{}, nil, err
+		}
+		firstRef = page.PageChildRef(firstPageID)
+	}
+
+	builder := z.newPooledLeafBuilderWithEntryRevisions(firstData, ops, entryRevisions)
+	defer releasePooledLeafBuilder(builder)
+	builder.SetPageID(firstPageID)
+
+	persistCurrent := func() error {
+		builder.FinishNoNode()
+		metrics.IndexWriteBytes += page.PageSize
+		metrics.LeafFill += float64(page.PageSize-builder.FreeSpace()) / float64(page.PageSize)
+		recordZipperLeafPageWrite(metrics, z.outerLeavesInValueLog)
+		metrics.Splits++
+
+		if batchLeafPagePersists {
+			if pendingLeafPagePersists == nil && scratch != nil {
+				pendingLeafPagePersists = scratch.acquirePendingLeafPagePersists(mergePendingLeafPersistInit)
+			}
+			pending := pendingLeafPagePersist{
+				data:     builder.Data(),
+				splitIdx: pendingSplitIdx,
+				root:     pendingSplitIdx < 0,
+			}
+			if currentOuterLeafPooled {
+				pending.pooled = currentOuterLeafData
+				currentOuterLeafPooled = false
+				currentOuterLeafData = nil
+			}
+			pendingLeafPagePersists = append(pendingLeafPagePersists, pending)
+			return nil
+		}
+
+		nodeRef, persistErr := z.persistLeafPageWithConfigAndCacheOwnership(builder, metrics, cfg, leafPageCacheClone)
+		if persistErr != nil {
+			return persistErr
+		}
+		recordZipperLeafLogPageRecordHintWrite(metrics, nodeRef)
+		if pendingSplitIdx < 0 {
+			firstRef = nodeRef
+		} else if pendingSplitIdx < len(splits) {
+			splits[pendingSplitIdx].Ref = nodeRef
+		}
+		return nil
+	}
+
+	var (
+		prevLeafKeyStack [64]byte
+		prevLeafKeyBuf   = prevLeafKeyStack[:0]
+		hasPrevLeafKey   bool
+	)
+	trackPrevLeafKeyPerEntry := z.indexShortestSeparators && (!z.leafPrefixCompression || z.adaptiveLeafEncoding)
+
+	for opIdx := 0; opIdx < len(ops); opIdx++ {
+		op := ops[opIdx]
+		if op.Type != batch.OpPut {
+			continue
+		}
+		key := op.Key
+		var val []byte
+		var valPtr page.ValuePtr
+		var flags byte
+		if op.IsPtr {
+			flags = node.FlagPointer
+			valPtr = op.ValuePtr
+		} else {
+			flags = node.FlagInline
+			val = op.Value
+		}
+		revision := op.Revision
+
+		reserve := z.leafReserveBytes
+		if builder.Count() == 0 {
+			reserve = 0
+		}
+		addErr := builder.TryAddLeafEntryWithRevisionReserve(key, val, flags, valPtr, revision, reserve)
+		if addErr == node.ErrNodeFull {
+			allocHint := uint64(0)
+			if !z.outerLeavesInValueLog {
+				allocHint = builder.PageID()
+			}
+			targetEntryRevisions := builder.LeafEntryRevisionsEnabled()
+			if z.indexShortestSeparators && !trackPrevLeafKeyPerEntry {
+				if prev := builder.LeafPrevKey(); len(prev) > 0 {
+					prevLeafKeyBuf = append(prevLeafKeyBuf[:0], prev...)
+					hasPrevLeafKey = true
+				} else {
+					hasPrevLeafKey = false
+				}
+			}
+
+			if err := persistCurrent(); err != nil {
+				return page.ChildRef{}, nil, err
+			}
+
+			var (
+				sid    uint64
+				sdata  []byte
+				splitE Split
+			)
+			if z.outerLeavesInValueLog {
+				currentOuterLeafData = scratch.acquireOuterLeafBuildPage()
+				currentOuterLeafPooled = true
+				sdata = currentOuterLeafData.buf[:]
+			} else {
+				sid, err = z.allocator.Alloc(allocHint)
+				if err != nil {
+					return page.ChildRef{}, nil, err
+				}
+				sdata, err = z.pager.GetForWrite(sid)
+				if err != nil {
+					return page.ChildRef{}, nil, err
+				}
+				splitE.Ref = page.PageChildRef(sid)
+			}
+
+			builder.ResetWithOptions(sdata, page.PageTypeLeaf, z.leafBuilderOptionsWithEntryRevisions(ops[opIdx:], targetEntryRevisions))
+			builder.SetPageID(sid)
+
+			if z.indexShortestSeparators && hasPrevLeafKey {
+				splitE.Key = scratch.shortestSplitKey(prevLeafKeyBuf, key)
+			} else {
+				splitE.Key = scratch.cloneSplitKey(key)
+			}
+			if splits == nil {
+				splitSegment = newMergeSplitSegment(scratch)
+				splits = splitSegment.data
+			}
+			splits = splitSegment.append(splitE)
+			pendingSplitIdx = len(splits) - 1
+
+			addErr = builder.TryAddLeafEntryWithRevisionReserve(key, val, flags, valPtr, revision, 0)
+			if addErr != nil {
+				entrySize := builder.LeafEntrySize(key, val, flags)
+				if revision != page.LegacyEntryRevision && !builder.LeafEntryRevisionsEnabled() {
+					entrySize = builder.LeafEntrySizeWithRevision(key, val, flags, revision)
+				}
+				return page.ChildRef{}, nil, fmt.Errorf("zipper: pure-new leaf split retry key_len=%d val_len=%d flags=%d entry_size=%d free=%d: %w", len(key), len(val), flags, entrySize, builder.FreeSpace(), addErr)
+			}
+		} else if addErr != nil {
+			return page.ChildRef{}, nil, addErr
+		}
+		if trackPrevLeafKeyPerEntry {
+			prevLeafKeyBuf = append(prevLeafKeyBuf[:0], key...)
+			hasPrevLeafKey = true
+		}
+	}
+
+	if err := persistCurrent(); err != nil {
+		return page.ChildRef{}, nil, err
+	}
+
+	if len(pendingLeafPagePersists) == 1 {
+		pending := pendingLeafPagePersists[0]
+		ref, persistErr := z.persistLeafPageDataWithConfig(pending.data, metrics, cfg)
+		if persistErr != nil {
+			return page.ChildRef{}, nil, persistErr
+		}
+		recordZipperLeafLogPageRecordHintWrite(metrics, ref)
+		if pending.root {
+			firstRef = ref
+		} else if pending.splitIdx >= 0 && pending.splitIdx < len(splits) {
+			splits[pending.splitIdx].Ref = ref
+		}
+	} else if len(pendingLeafPagePersists) > 1 {
+		var leafPages [][]byte
+		if scratch != nil {
+			leafPages = scratch.acquireLeafPageBatch(len(pendingLeafPagePersists))
+		} else {
+			leafPages = make([][]byte, 0, len(pendingLeafPagePersists))
+		}
+		leafPages = leafPages[:len(pendingLeafPagePersists)]
+		for i := range pendingLeafPagePersists {
+			leafPages[i] = pendingLeafPagePersists[i].data
+		}
+		var refScratch []page.ChildRef
+		if scratch != nil {
+			refScratch = scratch.acquireChildRefBatch(len(pendingLeafPagePersists))
+		}
+		refs, persistErr := z.persistLeafPageBatchDataToWithConfig(leafPages, refScratch, metrics, cfg)
+		if scratch != nil {
+			scratch.releaseLeafPageBatch(leafPages)
+		}
+		if persistErr != nil {
+			if scratch != nil {
+				scratch.releaseChildRefBatch(refScratch)
+			}
+			return page.ChildRef{}, nil, persistErr
+		}
+		if len(refs) != len(pendingLeafPagePersists) {
+			if scratch != nil {
+				scratch.releaseChildRefBatch(refs)
+			}
+			return page.ChildRef{}, nil, fmt.Errorf("zipper: leaf page batch returned %d refs for %d pages", len(refs), len(pendingLeafPagePersists))
+		}
+		for i, pending := range pendingLeafPagePersists {
+			ref := refs[i]
+			recordZipperLeafLogPageRecordHintWrite(metrics, ref)
+			if pending.root {
+				firstRef = ref
+				continue
+			}
+			if pending.splitIdx >= 0 && pending.splitIdx < len(splits) {
+				splits[pending.splitIdx].Ref = ref
+			}
+		}
+		if scratch != nil {
+			scratch.releaseChildRefBatch(refs)
+		}
+	}
+
+	return firstRef, splits, nil
+}
+
 func recordSpanNativeWorkUnitMetrics(metrics *adaptive.Metrics, ranges []ReadOnlyLeafSpanWorkerRange) {
 	if metrics == nil || len(ranges) == 0 {
 		return
@@ -1136,6 +1762,26 @@ func (o *spanNativeLeafOutputs) release() {
 		o.splitRanges[i] = spanNativeLeafSplitRange{}
 	}
 	*o = spanNativeLeafOutputs{}
+}
+
+func (o *spanNativeLeafOutputs) validateRef(ref page.ChildRef) error {
+	if o == nil {
+		return page.ErrInvalidPageType
+	}
+	switch o.mode {
+	case spanNativeLeafOutputLeafLogs:
+		if ref.Kind != page.ChildRefLeafLog {
+			return page.ErrInvalidPageType
+		}
+		return nil
+	case spanNativeLeafOutputPages:
+		if ref.Kind != page.ChildRefPage {
+			return page.ErrInvalidPageType
+		}
+		return nil
+	default:
+		return page.ErrInvalidPageType
+	}
 }
 
 func (o *spanNativeLeafOutputs) setRef(index int, ref page.ChildRef) error {
