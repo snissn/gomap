@@ -572,3 +572,190 @@ func TestValuePattern_UniqueAndDefaultPoolSizePreserved(t *testing.T) {
 		t.Fatalf("unexpected value pool banner: %q", banner)
 	}
 }
+
+type mockNoBatchDB struct {
+	name string
+	mu   sync.RWMutex
+	data map[string][]byte
+}
+
+func (m *mockNoBatchDB) Name() string { return m.name }
+func (m *mockNoBatchDB) Close() error { return nil }
+func (m *mockNoBatchDB) Get(key []byte) ([]byte, error) {
+	m.mu.RLock()
+	v, ok := m.data[string(key)]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	if v == nil {
+		return []byte{}, nil
+	}
+	return append([]byte(nil), v...), nil
+}
+func (m *mockNoBatchDB) Set(key, value []byte) error {
+	m.mu.Lock()
+	m.data[string(key)] = append([]byte(nil), value...)
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNoBatchDB) Delete(key []byte) error {
+	m.mu.Lock()
+	delete(m.data, string(key))
+	m.mu.Unlock()
+	return nil
+}
+
+type mockNilEmptyGetWithHasDB struct {
+	name string
+	mu   sync.RWMutex
+	data map[string][]byte
+}
+
+func (m *mockNilEmptyGetWithHasDB) Name() string { return m.name }
+func (m *mockNilEmptyGetWithHasDB) Close() error { return nil }
+func (m *mockNilEmptyGetWithHasDB) Get(key []byte) ([]byte, error) {
+	m.mu.RLock()
+	v, ok := m.data[string(key)]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	// Deliberately mimics append([]byte(nil), v...) returning nil for empty values.
+	return append([]byte(nil), v...), nil
+}
+func (m *mockNilEmptyGetWithHasDB) Has(key []byte) (bool, error) {
+	m.mu.RLock()
+	_, ok := m.data[string(key)]
+	m.mu.RUnlock()
+	return ok, nil
+}
+func (m *mockNilEmptyGetWithHasDB) Set(key, value []byte) error {
+	m.mu.Lock()
+	m.data[string(key)] = append([]byte(nil), value...)
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockNilEmptyGetWithHasDB) Delete(key []byte) error {
+	m.mu.Lock()
+	delete(m.data, string(key))
+	m.mu.Unlock()
+	return nil
+}
+
+func TestReadKeyOracle_PerDBIsolationOnSkippedWritePhase(t *testing.T) {
+	const dbNoBatch = "mock_no_batch_oracle"
+	const dbWithBatch = "mock_with_batch_oracle"
+	orig := dbFactories
+	copied := make(map[string]DBFactory, len(orig)+2)
+	for k, v := range orig {
+		copied[k] = v
+	}
+	copied[dbNoBatch] = func(string) (kvstore.DB, error) {
+		return &mockNoBatchDB{name: dbNoBatch, data: make(map[string][]byte)}, nil
+	}
+	copied[dbWithBatch] = func(string) (kvstore.DB, error) {
+		return newMockRecordingDB(dbWithBatch), nil
+	}
+	dbFactories = copied
+	t.Cleanup(func() { dbFactories = orig })
+
+	run, err := runBenchmark(BenchConfig{
+		Keys:      200,
+		ValueSize: 32,
+		BatchSize: 50,
+		DBsArg:    dbNoBatch + "," + dbWithBatch,
+		TestsArg:  "sequential_write,batch_write,batch_random,random_read,random_read_miss",
+		SeedUsed:  17,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+	if !math.IsNaN(run.Results["batch_write"][dbNoBatch]) {
+		t.Fatalf("expected batch_write NaN for non-batch DB, got %v", run.Results["batch_write"][dbNoBatch])
+	}
+	if !math.IsNaN(run.Results["batch_random"][dbNoBatch]) {
+		t.Fatalf("expected batch_random NaN for non-batch DB, got %v", run.Results["batch_random"][dbNoBatch])
+	}
+	for _, dbName := range []string{dbNoBatch, dbWithBatch} {
+		repHit := run.ReadHitReports["random_read"][dbName]
+		if repHit.Hits != 200 || repHit.Misses != 0 {
+			t.Fatalf("%s random_read = %+v, want 200 hits / 0 misses", dbName, repHit)
+		}
+		repMiss := run.ReadHitReports["random_read_miss"][dbName]
+		if repMiss.Hits != 0 || repMiss.Misses != 200 {
+			t.Fatalf("%s random_read_miss = %+v, want 0 hits / 200 misses", dbName, repMiss)
+		}
+	}
+}
+
+func TestReadKeyOracle_ZeroValueSizeHitsAndMisses(t *testing.T) {
+	// 1. Real Pebble adapter with -valsize 0.
+	runPebble, err := runBenchmark(BenchConfig{
+		Keys:      20,
+		ValueSize: 0,
+		BatchSize: 10,
+		DBsArg:    "pebble",
+		TestsArg:  "random_read,random_read_miss",
+		SeedUsed:  5,
+	})
+	if err != nil {
+		t.Fatalf("pebble -valsize 0: %v", err)
+	}
+	if rep := runPebble.ReadHitReports["random_read"]["Pebble"]; rep.Hits != 20 || rep.Misses != 0 {
+		t.Fatalf("pebble random_read (-valsize 0) = %+v, want 20 hits / 0 misses", rep)
+	}
+	if rep := runPebble.ReadHitReports["random_read_miss"]["Pebble"]; rep.Hits != 0 || rep.Misses != 20 {
+		t.Fatalf("pebble random_read_miss (-valsize 0) = %+v, want 0 hits / 20 misses", rep)
+	}
+
+	// 2. Adapter returning (nil, nil) on empty value with kvstore.Haser fallback.
+	const dbHas = "mock_nil_empty_has"
+	orig := dbFactories
+	copied := make(map[string]DBFactory, len(orig)+1)
+	for k, v := range orig {
+		copied[k] = v
+	}
+	copied[dbHas] = func(string) (kvstore.DB, error) {
+		return &mockNilEmptyGetWithHasDB{name: dbHas, data: make(map[string][]byte)}, nil
+	}
+	dbFactories = copied
+	t.Cleanup(func() { dbFactories = orig })
+
+	runHas, err := runBenchmark(BenchConfig{
+		Keys:      20,
+		ValueSize: 0,
+		BatchSize: 10,
+		DBsArg:    dbHas,
+		TestsArg:  "random_read,random_read_mixed,random_read_miss",
+		SeedUsed:  11,
+	})
+	if err != nil {
+		t.Fatalf("mock Has fallback -valsize 0: %v", err)
+	}
+	if rep := runHas.ReadHitReports["random_read"][dbHas]; rep.Hits != 20 || rep.Misses != 0 {
+		t.Fatalf("mock Has random_read (-valsize 0) = %+v, want 20 hits / 0 misses", rep)
+	}
+	if rep := runHas.ReadHitReports["random_read_miss"][dbHas]; rep.Hits != 0 || rep.Misses != 20 {
+		t.Fatalf("mock Has random_read_miss (-valsize 0) = %+v, want 0 hits / 20 misses", rep)
+	}
+}
+
+func TestResolveReadHitRate_ExplicitMinusOneSentinel(t *testing.T) {
+	cfg := BenchConfig{ReadHitRate: -1, ReadHitRateSet: true}
+	for _, testName := range []string{"random_read", "random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch"} {
+		got, err := resolveReadHitRate(cfg, testName)
+		if err != nil {
+			t.Fatalf("resolveReadHitRate(-1, %q) returned error: %v", testName, err)
+		}
+		if got != 1.0 {
+			t.Fatalf("resolveReadHitRate(-1, %q) = %v, want 1.0", testName, got)
+		}
+	}
+	if _, err := resolveReadHitRate(BenchConfig{ReadHitRate: -0.5, ReadHitRateSet: true}, "random_read"); err == nil {
+		t.Fatalf("expected error for -read-hit-rate=-0.5")
+	}
+	if _, err := resolveReadHitRate(BenchConfig{ReadHitRate: 1.5, ReadHitRateSet: true}, "random_read"); err == nil {
+		t.Fatalf("expected error for -read-hit-rate=1.5")
+	}
+}

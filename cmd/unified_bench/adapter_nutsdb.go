@@ -52,6 +52,9 @@ func (n *NutsDBWrapper) Get(key []byte) ([]byte, error) {
 			return err
 		}
 		val = append([]byte(nil), v...)
+		if val == nil {
+			val = []byte{}
+		}
 		return nil
 	})
 	if err != nil {

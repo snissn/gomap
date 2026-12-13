@@ -723,7 +723,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "             %s\n", formatValuePoolBanner(*valPattern, *valSize, *valPoolSize, *valUnique, parsedShape))
 		}
 		fmt.Fprintf(os.Stderr, "             read_workers=%d\n", resolveReadWorkers(*readWorkers))
-		if isSet["read-hit-rate"] || *readHitRate >= 0 {
+		if (isSet["read-hit-rate"] && *readHitRate != -1) || *readHitRate >= 0 {
 			fmt.Fprintf(os.Stderr, "             read_hit_rate=%.4f\n", *readHitRate)
 		}
 		fmt.Fprintf(os.Stderr, "             key_shape=%s\n", strings.TrimSpace(*keyShapeArg))
@@ -781,7 +781,7 @@ func main() {
 		ValueUnique:                      *valUnique,
 		ReadRequireHit:                   *readRequireHit,
 		ReadHitRate:                      *readHitRate,
-		ReadHitRateSet:                   isSet["read-hit-rate"] || *readHitRate >= 0,
+		ReadHitRateSet:                   (isSet["read-hit-rate"] && *readHitRate != -1) || *readHitRate >= 0,
 		AllowCrossPhaseOverlap:           *allowCrossPhaseOverlap,
 		DBsArg:                           *dbsArg,
 		DBsExcludeArg:                    *dbsExcludeArg,
@@ -2831,7 +2831,40 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	var lastTestActualOps int
 
 	keyspacePlan := planBenchKeyspaces(cfg.Keys, cfg.AllowCrossPhaseOverlap)
-	oracle := newReadKeyOracle(keyShape, cfg.Keys, cfg.SeedUsed)
+	oracles := make(map[string]*readKeyOracle, len(instances))
+	for _, inst := range instances {
+		oracles[inst.Wrapper.Name()] = newReadKeyOracle(keyShape, cfg.Keys, cfg.SeedUsed)
+	}
+	oracleFor := func(db kvstore.DB) *readKeyOracle {
+		name := ""
+		if db != nil {
+			name = db.Name()
+		}
+		if o, ok := oracles[name]; ok && o != nil {
+			return o
+		}
+		o := newReadKeyOracle(keyShape, cfg.Keys, cfg.SeedUsed)
+		oracles[name] = o
+		return o
+	}
+	classifyReadHit := func(db kvstore.DB, key []byte, val []byte, err error) (bool, error) {
+		if err != nil {
+			if isReadNotFoundErr(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if cfg.ValueSize > 0 {
+			return len(val) > 0, nil
+		}
+		if val != nil {
+			return true, nil
+		}
+		if haser, ok := db.(kvstore.Haser); ok {
+			return haser.Has(key)
+		}
+		return false, nil
+	}
 	recordReadHitReport := func(testName string, db kvstore.DB, rep readHitReport) {
 		if db == nil {
 			return
@@ -3584,8 +3617,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if err != nil {
 			return 0, fmt.Errorf("%s: %w", testName, err)
 		}
-		oracle.ensurePrepared()
-		if targetHitRate > 0 && oracle.liveCount() == 0 {
+		dbOracle := oracleFor(db)
+		dbOracle.ensurePrepared()
+		if targetHitRate > 0 && dbOracle.liveCount() == 0 {
 			return 0, fmt.Errorf("%s: cannot satisfy target hit rate %.2f with 0 live keys", testName, targetHitRate)
 		}
 		start := time.Now()
@@ -3593,6 +3627,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		appendGetter, hasAppendGetter := db.(interface {
 			GetAppend(key, dst []byte) ([]byte, error)
 		})
+		useAppendGetter := hasAppendGetter && cfg.ValueSize > 0
 		buf := make([]byte, 0, cfg.ValueSize)
 		var hits, misses uint64
 		for i := 0; i < cfg.Keys; i++ {
@@ -3605,18 +3640,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var key []byte
 			if wantHit {
 				var ok bool
-				key, ok = oracle.hitKey(k[:0], rng)
+				key, ok = dbOracle.hitKey(k[:0], rng)
 				if !ok {
 					return 0, fmt.Errorf("%s: oracle has no live keys", testName)
 				}
 			} else {
-				key = oracle.missKey(k[:0], rng)
+				key = dbOracle.missKey(k[:0], rng)
 			}
 			var (
 				val []byte
 				err error
 			)
-			if hasAppendGetter {
+			if useAppendGetter {
 				val, err = appendGetter.GetAppend(key, buf[:0])
 				if val != nil {
 					buf = val
@@ -3624,15 +3659,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			} else {
 				val, err = db.Get(key)
 			}
-			isHit := false
-			if err != nil {
-				if !isReadNotFoundErr(err) {
-					return 0, fmt.Errorf("%s: get error: %w", testName, err)
-				}
-			} else if cfg.ValueSize > 0 {
-				isHit = len(val) > 0
-			} else {
-				isHit = val != nil
+			isHit, hitErr := classifyReadHit(db, key, val, err)
+			if hitErr != nil {
+				return 0, fmt.Errorf("%s: get error: %w", testName, hitErr)
 			}
 			if isHit {
 				hits++
@@ -4415,8 +4444,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return 0, fmt.Errorf("random_read_parallel: %w", err)
 			}
-			oracle.ensurePrepared()
-			if targetHitRate > 0 && oracle.liveCount() == 0 {
+			dbOracle := oracleFor(db)
+			dbOracle.ensurePrepared()
+			if targetHitRate > 0 && dbOracle.liveCount() == 0 {
 				return 0, fmt.Errorf("random_read_parallel: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 
@@ -4481,18 +4511,18 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					var key []byte
 					if wantHit {
 						var ok bool
-						key, ok = oracle.hitKey(k[:0], workerRng)
+						key, ok = dbOracle.hitKey(k[:0], workerRng)
 						if !ok {
 							return fmt.Errorf("oracle has no live keys")
 						}
 					} else {
-						key = oracle.missKey(k[:0], workerRng)
+						key = dbOracle.missKey(k[:0], workerRng)
 					}
 					var (
 						val    []byte
 						getErr error
 					)
-					if workerAppendGetter != nil {
+					if workerAppendGetter != nil && cfg.ValueSize > 0 {
 						val, getErr = workerAppendGetter.GetAppend(key, buf[:0])
 						if val != nil {
 							buf = val
@@ -4500,15 +4530,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					} else {
 						val, getErr = getter.Get(key)
 					}
-					isHit := false
-					if getErr != nil {
-						if !isReadNotFoundErr(getErr) {
-							return getErr
-						}
-					} else if cfg.ValueSize > 0 {
-						isHit = len(val) > 0
-					} else {
-						isHit = val != nil
+					isHit, hitErr := classifyReadHit(db, key, val, getErr)
+					if hitErr != nil {
+						return hitErr
 					}
 					if isHit {
 						localHits++
@@ -4593,8 +4617,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return 0, fmt.Errorf("random_read_parallel_acquire_snapshot: %w", err)
 			}
-			oracle.ensurePrepared()
-			if targetHitRate > 0 && oracle.liveCount() == 0 {
+			dbOracle := oracleFor(db)
+			dbOracle.ensurePrepared()
+			if targetHitRate > 0 && dbOracle.liveCount() == 0 {
 				return 0, fmt.Errorf("random_read_parallel_acquire_snapshot: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 
@@ -4640,12 +4665,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					var key []byte
 					if wantHit {
 						var ok bool
-						key, ok = oracle.hitKey(k[:0], workerRng)
+						key, ok = dbOracle.hitKey(k[:0], workerRng)
 						if !ok {
 							return fmt.Errorf("oracle has no live keys")
 						}
 					} else {
-						key = oracle.missKey(k[:0], workerRng)
+						key = dbOracle.missKey(k[:0], workerRng)
 					}
 
 					acquireStarted := time.Now()
@@ -4655,7 +4680,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 					snapshotAcquireCalls.Add(1)
 					snapshotAcquireNanos.Add(uint64(time.Since(acquireStarted)))
-					nextBuf, getErr := snap.GetAppend(key, buf[:0])
+					var nextBuf []byte
+					var getErr error
+					if cfg.ValueSize > 0 {
+						nextBuf, getErr = snap.GetAppend(key, buf[:0])
+					} else {
+						nextBuf, getErr = snap.GetAppend(key, nil)
+					}
 					closeStarted := time.Now()
 					closeErr := snap.Close()
 					snapshotCloseCalls.Add(1)
@@ -4666,15 +4697,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					if nextBuf != nil {
 						buf = nextBuf
 					}
-					isHit := false
-					if getErr != nil {
-						if !isReadNotFoundErr(getErr) {
-							return getErr
-						}
-					} else if cfg.ValueSize > 0 {
-						isHit = len(nextBuf) > 0
-					} else {
-						isHit = nextBuf != nil
+					isHit, hitErr := classifyReadHit(db, key, nextBuf, getErr)
+					if hitErr != nil {
+						return hitErr
 					}
 					if isHit {
 						localHits++
@@ -4752,8 +4777,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if err != nil {
 				return 0, fmt.Errorf("random_read_batch: %w", err)
 			}
-			oracle.ensurePrepared()
-			if targetHitRate > 0 && oracle.liveCount() == 0 {
+			dbOracle := oracleFor(db)
+			dbOracle.ensurePrepared()
+			if targetHitRate > 0 && dbOracle.liveCount() == 0 {
 				return 0, fmt.Errorf("random_read_batch: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 			start := time.Now()
@@ -4786,12 +4812,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					wantHits[j] = wantHit
 					if wantHit {
 						var ok bool
-						keyBuf, ok = oracle.hitKey(keyBuf, rng)
+						keyBuf, ok = dbOracle.hitKey(keyBuf, rng)
 						if !ok {
 							return 0, fmt.Errorf("random_read_batch: oracle has no live keys")
 						}
 					} else {
-						keyBuf = oracle.missKey(keyBuf, rng)
+						keyBuf = dbOracle.missKey(keyBuf, rng)
 					}
 					keys[j] = keyBuf[startOff:len(keyBuf):len(keyBuf)]
 				}
@@ -4836,9 +4862,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return 0, fmt.Errorf("random_read_batch: GetMany returned %d values for %d keys", len(vals), n)
 					}
 					for j := 0; j < n; j++ {
-						isHit := vals[j] != nil
-						if cfg.ValueSize > 0 {
-							isHit = len(vals[j]) > 0
+						isHit, hitErr := classifyReadHit(db, keys[j], vals[j], nil)
+						if hitErr != nil {
+							return 0, fmt.Errorf("random_read_batch: %w", hitErr)
 						}
 						if isHit {
 							totalHits++
@@ -4858,15 +4884,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				} else {
 					for j := 0; j < n; j++ {
 						val, err := db.Get(keys[j])
-						isHit := false
-						if err != nil {
-							if !isReadNotFoundErr(err) {
-								return 0, fmt.Errorf("random_read_batch: %w", err)
-							}
-						} else if cfg.ValueSize > 0 {
-							isHit = len(val) > 0
-						} else {
-							isHit = val != nil
+						isHit, hitErr := classifyReadHit(db, keys[j], val, err)
+						if hitErr != nil {
+							return 0, fmt.Errorf("random_read_batch: %w", hitErr)
 						}
 						if isHit {
 							totalHits++
@@ -5358,8 +5378,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return BenchRun{}, fmt.Errorf("preload/%s: %w", inst.Wrapper.Name(), err)
 				}
 			}
+			oracleFor(inst.Wrapper).addInterval(0, uint64(cfg.Keys))
 		}
-		oracle.addInterval(0, uint64(cfg.Keys))
 	}
 
 	if preloadedOnly {
@@ -5834,38 +5854,42 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			// Update live table cell
 			_ = liveTbl.UpdateCell(testName, inst.Wrapper.Name(), opsPerSec)
+
+			if !math.IsNaN(opsPerSec) {
+				dbOracle := oracleFor(inst.Wrapper)
+				switch testName {
+				case "sequential_write", "batch_small_seq":
+					dbOracle.addInterval(keyspacePlan.SeqWriteBase, keyspacePlan.SeqWriteEnd)
+				case "batch_write", "batch_write_steady":
+					dbOracle.addInterval(keyspacePlan.BatchWriteBase, keyspacePlan.BatchWriteEnd)
+				case "batch_random":
+					dbOracle.addSparseRandom("batch_random", keyspacePlan.BatchRandomBase, keyspacePlan.BatchRandomSpan, cfg.Keys)
+				case "random_write":
+					dbOracle.addSparseRandom("random_write", keyspacePlan.RandomWriteBase, keyspacePlan.RandomWriteSpan, cfg.Keys)
+				case "random_write_parallel":
+					dbOracle.addSparseRandomParallel(keyspacePlan.RandomWriteBase, keyspacePlan.RandomWriteSpan, cfg.Keys, cfg.WriteWorkers)
+				case "update_fork_choice":
+					total := cfg.Keys
+					if cfg.BatchSize == 1 && total > 20_000 {
+						total = 20_000
+					}
+					dbOracle.addSparseRandom("update_fork_choice", 0, uint64(total)*10, total)
+				case "batch_delete":
+					dbOracle.recordRandomDeletes("batch_delete", uint64(cfg.Keys), cfg.Keys)
+				case "random_delete":
+					dbOracle.recordRandomDeletes("random_delete", uint64(cfg.Keys), cfg.Keys)
+				case "batch_delete_range":
+					if cfg.BatchDeleteRangeRefill {
+						dbOracle.addInterval(0, uint64(cfg.Keys))
+					} else {
+						dbOracle.recordDeleteRange(0, uint64(cfg.Keys))
+					}
+				}
+			}
 		}
 		if cfg.TreeDBCacheStatsAfterTests {
 			for _, inst := range instances {
 				printTreeDBCacheStats(os.Stderr, inst, "post-"+testName+" treedb.cache")
-			}
-		}
-		switch testName {
-		case "sequential_write", "batch_small_seq":
-			oracle.addInterval(keyspacePlan.SeqWriteBase, keyspacePlan.SeqWriteEnd)
-		case "batch_write", "batch_write_steady":
-			oracle.addInterval(keyspacePlan.BatchWriteBase, keyspacePlan.BatchWriteEnd)
-		case "batch_random":
-			oracle.addSparseRandom("batch_random", keyspacePlan.BatchRandomBase, keyspacePlan.BatchRandomSpan, cfg.Keys)
-		case "random_write":
-			oracle.addSparseRandom("random_write", keyspacePlan.RandomWriteBase, keyspacePlan.RandomWriteSpan, cfg.Keys)
-		case "random_write_parallel":
-			oracle.addSparseRandomParallel(keyspacePlan.RandomWriteBase, keyspacePlan.RandomWriteSpan, cfg.Keys, cfg.WriteWorkers)
-		case "update_fork_choice":
-			total := cfg.Keys
-			if cfg.BatchSize == 1 && total > 20_000 {
-				total = 20_000
-			}
-			oracle.addSparseRandom("update_fork_choice", 0, uint64(total)*10, total)
-		case "batch_delete":
-			oracle.recordRandomDeletes("batch_delete", uint64(cfg.Keys), cfg.Keys)
-		case "random_delete":
-			oracle.recordRandomDeletes("random_delete", uint64(cfg.Keys), cfg.Keys)
-		case "batch_delete_range":
-			if cfg.BatchDeleteRangeRefill {
-				oracle.addInterval(0, uint64(cfg.Keys))
-			} else {
-				oracle.recordDeleteRange(0, uint64(cfg.Keys))
 			}
 		}
 	}

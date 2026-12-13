@@ -54,6 +54,9 @@ func (p *PebbleWrapper) Get(key []byte) ([]byte, error) {
 		return nil, err
 	}
 	ret := append([]byte(nil), val...)
+	if ret == nil {
+		ret = []byte{}
+	}
 	if err := closer.Close(); err != nil {
 		return nil, err
 	}

@@ -577,16 +577,19 @@ func resolveReadHitRate(cfg BenchConfig, testName string) (float64, error) {
 	case "random_read_miss":
 		return 0.00, nil
 	default:
+		if math.IsNaN(cfg.ReadHitRate) {
+			return 0, fmt.Errorf("invalid -read-hit-rate=%v (expected -1 or value in [0.0, 1.0])", cfg.ReadHitRate)
+		}
+		if cfg.ReadHitRate == -1 {
+			return 1.0, nil
+		}
 		if cfg.ReadHitRateSet {
-			if math.IsNaN(cfg.ReadHitRate) || cfg.ReadHitRate < 0.0 || cfg.ReadHitRate > 1.0 {
+			if cfg.ReadHitRate < 0.0 || cfg.ReadHitRate > 1.0 {
 				return 0, fmt.Errorf("invalid -read-hit-rate=%v (expected -1 or value in [0.0, 1.0])", cfg.ReadHitRate)
 			}
 			return cfg.ReadHitRate, nil
 		}
-		if cfg.ReadHitRate < 0 && cfg.ReadHitRate != -1 {
-			return 0, fmt.Errorf("invalid -read-hit-rate=%v (expected -1 or value in [0.0, 1.0])", cfg.ReadHitRate)
-		}
-		if cfg.ReadHitRate > 1.0 || math.IsNaN(cfg.ReadHitRate) {
+		if cfg.ReadHitRate < 0.0 || cfg.ReadHitRate > 1.0 {
 			return 0, fmt.Errorf("invalid -read-hit-rate=%v (expected -1 or value in [0.0, 1.0])", cfg.ReadHitRate)
 		}
 		if cfg.ReadHitRate > 0 {
