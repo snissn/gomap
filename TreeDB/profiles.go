@@ -104,15 +104,16 @@ const ProfileFlagHelp = "command_wal_durable, command_wal_relaxed, or no_wal_fas
 const BenchmarkProfileFlagHelp = "command_wal_durable, command_wal_relaxed, no_wal_fast, or bench_unsafe"
 
 const (
-	fastProfileChunkSize                   = 256 << 10
-	embeddedFlushThreshold                 = 4 << 20
-	embeddedMemtableShards                 = 2
-	embeddedJournalLanes                   = 1
-	embeddedChunkSize                      = 256 << 10
-	embeddedWALSegmentTargetBytes    int64 = 1 << 20
-	embeddedFlushBuildConcurrency          = 1
-	embeddedLeafPageReadCacheEntries       = 256
-	embeddedGroupedFrameCacheEntries       = 256
+	fastProfileChunkSize                    = 256 << 10
+	embeddedFlushThreshold                  = 4 << 20
+	embeddedMemtableShards                  = 2
+	embeddedJournalLanes                    = 1
+	embeddedChunkSize                       = 256 << 10
+	embeddedWALSegmentTargetBytes     int64 = 1 << 20
+	embeddedFlushBuildConcurrency           = 1
+	embeddedLeafPageReadCacheEntries        = 256
+	embeddedGroupedFrameCacheEntries        = 256
+	embeddedGroupedFrameCacheMaxBytes       = 8 << 20
 )
 
 // defaultSemanticLeafPageReadCacheEntries sizes the standalone semantic/collection
@@ -408,6 +409,9 @@ func ApplyEmbeddedSizing(opts *Options) {
 	}
 	if opts.ValueLog.GroupedFrameCacheEntries == 0 {
 		opts.ValueLog.GroupedFrameCacheEntries = embeddedGroupedFrameCacheEntries
+	}
+	if opts.ValueLog.GroupedFrameCacheMaxBytes == 0 {
+		opts.ValueLog.GroupedFrameCacheMaxBytes = embeddedGroupedFrameCacheMaxBytes
 	}
 }
 

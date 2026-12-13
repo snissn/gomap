@@ -32,9 +32,9 @@ const (
 	// to cover hot read working sets (including K=32 128 KiB packed leaf frames).
 	// Shards are lazily allocated per populated file, and bytes are capped by the
 	// manager-level budget below.
-	defaultGroupedFrameCacheEntries     = 1024
+	defaultGroupedFrameCacheEntries     = 4096
 	defaultGroupedFrameCacheMaxRawBytes = 1 << 20
-	defaultGroupedFrameCacheMaxBytes    = 16 << 20
+	defaultGroupedFrameCacheMaxBytes    = 64 << 20
 	valueLogRecordCRCPrefixBytes        = HeaderSize - headerWithoutCRC
 )
 

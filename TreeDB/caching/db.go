@@ -37452,13 +37452,58 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 	if err := db.ensureBackendRange(); err != nil {
 		return db.foregroundIteratorError(err)
 	}
+
+	notedIterator := false
+	if db.backendReadValueLogCleanForSnapshotFastPath() {
+		if cur := db.memtables.Load(); cur != nil && len(cur.queue) == 0 && cur.publishedRoots == nil &&
+			cur.mutablesInitiallyEmpty && db.mutableBytes.Load() == 0 &&
+			db.mutableDirtySeq.Load() == cur.mutablesEmptyAtSeq &&
+			memtableViewStaticAllowsBackendFastPath(cur) {
+			db.noteIterator(start, end)
+			notedIterator = true
+			db.mu.RLock()
+			backendRangeKnown := db.backendRangeKnown
+			backendRange := db.backendRange
+			db.mu.RUnlock()
+			if backendRangeKnown && !overlapsQuery(start, end, backendRange) {
+				if iteratorDebug {
+					db.observeIteratorShape(0, 0)
+				}
+				return db.newForegroundEmptyIterator(start, end, iteratorDebug, 0), nil
+			}
+			var (
+				diskIter iterator.UnsafeIterator
+				err      error
+			)
+			if start == nil && end == nil && backendRangeKnown && backendRange.valid {
+				diskIter, err = db.backend.Iterator(nil, nil)
+			} else {
+				diskIter, err = db.backend.Iterator(start, end)
+			}
+			if err != nil {
+				return db.foregroundIteratorError(err)
+			}
+			if db.backendReadValueLogCleanForSnapshotFastPath() {
+				var out merging.Iterator = diskIter
+				if iteratorDebug {
+					db.observeIteratorShape(0, 1)
+					out = &debugIterator{Iterator: out, queueLen: 0, sourcesUsed: 1}
+				}
+				return transferForegroundRead(out), nil
+			}
+			_ = diskIter.Close()
+		}
+	}
+
 	if err := db.flushValueLogForBackendRead(); err != nil {
 		return db.foregroundIteratorError(err)
 	}
 
 	var view *memtableView
 	db.mu.Lock()
-	db.noteIterator(start, end)
+	if !notedIterator {
+		db.noteIterator(start, end)
+	}
 
 	// Snapshot Isolation:
 	// To ensure the iterator sees a consistent point-in-time view, we rotate the
@@ -38036,13 +38081,57 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 	transferForegroundRead := func(it merging.Iterator) merging.Iterator {
 		return db.wrapForegroundIteratorLease(it)
 	}
+
+	notedIterator := false
+	if db.backendReadValueLogCleanForSnapshotFastPath() {
+		if cur := db.memtables.Load(); cur != nil && len(cur.queue) == 0 && cur.publishedRoots == nil &&
+			cur.mutablesInitiallyEmpty && db.mutableBytes.Load() == 0 &&
+			db.mutableDirtySeq.Load() == cur.mutablesEmptyAtSeq &&
+			memtableViewStaticAllowsBackendFastPath(cur) {
+			if err := db.ensureBackendRange(); err != nil {
+				return db.foregroundIteratorError(err)
+			}
+			db.noteIterator(start, end)
+			notedIterator = true
+			db.mu.RLock()
+			backendRangeKnown := db.backendRangeKnown
+			backendRange := db.backendRange
+			db.mu.RUnlock()
+			if backendRangeKnown && !overlapsQuery(start, end, backendRange) {
+				return db.newForegroundEmptyIterator(start, end, iteratorDebugEnabled.Load(), 0), nil
+			}
+			var (
+				diskIter iterator.UnsafeIterator
+				err      error
+			)
+			if start == nil && end == nil && backendRangeKnown && backendRange.valid {
+				diskIter, err = db.backend.ReverseIterator(nil, nil)
+			} else {
+				diskIter, err = db.backend.ReverseIterator(start, end)
+			}
+			if err != nil {
+				return db.foregroundIteratorError(err)
+			}
+			if db.backendReadValueLogCleanForSnapshotFastPath() {
+				var out merging.Iterator = diskIter
+				if iteratorDebugEnabled.Load() {
+					out = &debugIterator{Iterator: out, queueLen: 0, sourcesUsed: 1}
+				}
+				return transferForegroundRead(out), nil
+			}
+			_ = diskIter.Close()
+		}
+	}
+
 	if err := db.flushValueLogForBackendRead(); err != nil {
 		return db.foregroundIteratorError(err)
 	}
 
 	var view *memtableView
 	db.mu.Lock()
-	db.noteIterator(start, end)
+	if !notedIterator {
+		db.noteIterator(start, end)
+	}
 
 	// Snapshot Isolation:
 	// Mirror Iterator() semantics: rotate mutable memtables into the immutable

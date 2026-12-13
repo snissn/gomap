@@ -21,7 +21,7 @@ const (
 	// LeafPageReadCacheEntriesEnvKey names the environment variable that
 	// overrides the process default when Options.LeafPageReadCacheEntries is 0.
 	LeafPageReadCacheEntriesEnvKey    = "TREEDB_LEAF_PAGE_CACHE_ENTRIES"
-	defaultLeafPageReadCacheEntries   = 8192
+	defaultLeafPageReadCacheEntries   = 32768
 	maxLeafPageReadCacheEntries       = 1 << 18
 	leafPageReadCacheWays             = 4
 	leafPageReadCacheBackingSlabPages = 64
@@ -212,10 +212,18 @@ type leafPageReadCacheHitStripe struct {
 	_                          [104]byte // pad to 128-byte cache line (x86 64B + arm64 128B)
 }
 
-type leafPageReadCache struct {
+type leafPageReadCacheTable struct {
 	slots   []leafPageReadCacheSlot
 	buckets []leafPageReadCacheBucket
-	ways    int
+}
+
+type leafPageReadCache struct {
+	capacity    int
+	bucketCount int
+	ways        int
+
+	tableOnce sync.Once
+	table     atomic.Pointer[leafPageReadCacheTable]
 
 	writeAdmissionPolicy LeafPageReadCacheWriteAdmissionPolicy
 
@@ -309,15 +317,32 @@ func newLeafPageReadCacheWithWriteAdmission(entries int, writeAdmission LeafPage
 	}
 	bucketCount := (entries + ways - 1) / ways
 	c := &leafPageReadCache{
-		slots:                make([]leafPageReadCacheSlot, entries),
-		buckets:              make([]leafPageReadCacheBucket, bucketCount),
+		capacity:             entries,
+		bucketCount:          bucketCount,
 		ways:                 ways,
 		writeAdmissionPolicy: writeAdmission,
 	}
-	for i := range c.slots {
-		c.slots[i].owner = c
-	}
 	return c
+}
+
+func (c *leafPageReadCache) ensureTable() *leafPageReadCacheTable {
+	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 {
+		return nil
+	}
+	if tbl := c.table.Load(); tbl != nil {
+		return tbl
+	}
+	c.tableOnce.Do(func() {
+		tbl := &leafPageReadCacheTable{
+			slots:   make([]leafPageReadCacheSlot, c.capacity),
+			buckets: make([]leafPageReadCacheBucket, c.bucketCount),
+		}
+		for i := range tbl.slots {
+			tbl.slots[i].owner = c
+		}
+		c.table.Store(tbl)
+	})
+	return c.table.Load()
 }
 
 func (c *leafPageReadCache) store(ptr page.LeafLogPtr, leafPage []byte) {
@@ -329,15 +354,19 @@ func (c *leafPageReadCache) storeWrite(ptr page.LeafLogPtr, leafPage []byte) {
 }
 
 func (c *leafPageReadCache) storeWithRecordChecksumState(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified bool) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || len(leafPage) != page.PageSize {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(leafPage) != page.PageSize {
+		return
+	}
+	tbl := c.ensureTable()
+	if tbl == nil {
 		return
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex := c.bucketIndex(key)
-	bucket := &c.buckets[bucketIndex]
+	bucket := &tbl.buckets[bucketIndex]
 	bucket.mu.Lock()
-	result, _ := c.storeInBucketLocked(bucketIndex, key, leafPage, recordChecksumVerified, false)
-	c.resetReadMissCandidatesForStoreLocked(bucketIndex, key, result)
+	result, _ := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, false)
+	c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
 	bucket.mu.Unlock()
 	c.recordStore(result, key, recordChecksumVerified)
 }
@@ -354,23 +383,27 @@ func (c *leafPageReadCache) storeWriteWithRecordChecksumState(ptr page.LeafLogPt
 }
 
 func (c *leafPageReadCache) storeWriteAdaptiveWithRecordChecksumState(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified bool) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || len(leafPage) != page.PageSize {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(leafPage) != page.PageSize {
 		return
 	}
 	if !c.shouldAdmitWriteStoreAdaptive() {
 		c.writeAdmissionSkips.Add(1)
 		return
 	}
+	tbl := c.ensureTable()
+	if tbl == nil {
+		return
+	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex := c.bucketIndex(key)
-	bucket := &c.buckets[bucketIndex]
+	bucket := &tbl.buckets[bucketIndex]
 	if !bucket.mu.TryLock() {
 		c.recordWriteAdmissionLockSkip()
 		return
 	}
-	result, ok := c.storeInBucketLocked(bucketIndex, key, leafPage, recordChecksumVerified, true)
+	result, ok := c.storeInBucketLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, true)
 	if ok {
-		c.resetReadMissCandidatesForStoreLocked(bucketIndex, key, result)
+		c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
 	}
 	bucket.mu.Unlock()
 	if !ok {
@@ -383,7 +416,7 @@ func (c *leafPageReadCache) storeWriteAdaptiveWithRecordChecksumState(ptr page.L
 
 func (c *leafPageReadCache) shouldAdmitWriteStoreAdaptive() bool {
 	attempt := c.writeAdmissionAttempts.Add(1)
-	capacity := uint64(len(c.slots))
+	capacity := uint64(c.capacity)
 	if capacity == 0 {
 		return false
 	}
@@ -443,17 +476,21 @@ func (c *leafPageReadCache) storeReadMissWithAllocationPolicyAndCOWPolicy(ptr pa
 }
 
 func (c *leafPageReadCache) admitVerifiedWithShape(ptr page.LeafLogPtr, verifiedPage []byte, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) bool {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || len(verifiedPage) != page.PageSize {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(verifiedPage) != page.PageSize {
 		return false
 	}
 	if dictionary && !cowReadPolicyAllows(limits, limits) {
+		return false
+	}
+	tbl := c.ensureTable()
+	if tbl == nil {
 		return false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -477,23 +514,27 @@ func (c *leafPageReadCache) admitVerifiedWithShape(ptr page.LeafLogPtr, verified
 		}
 		slot.mu.Unlock()
 	}
-	return c.storeReadMissBucketWithCOWPolicyAndShape(bucketIndex, key, keyFP, verifiedPage, true, true, dictionary, limits, cert)
+	return c.storeReadMissBucketWithCOWPolicyAndShape(tbl, bucketIndex, key, keyFP, verifiedPage, true, true, dictionary, limits, cert)
 }
 
 func (c *leafPageReadCache) storeReadMissWithAllocationPolicyAndCOWPolicyAndShape(ptr page.LeafLogPtr, leafPage []byte, recordChecksumVerified, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) bool {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || len(leafPage) != page.PageSize {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(leafPage) != page.PageSize {
 		return false
 	}
 	if dictionary && !cowReadPolicyAllows(limits, limits) {
 		return false
 	}
+	tbl := c.ensureTable()
+	if tbl == nil {
+		return false
+	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
-	return c.storeReadMissBucketWithCOWPolicyAndShape(bucketIndex, key, keyFP, leafPage, recordChecksumVerified, allowAllocation, dictionary, limits, cert)
+	return c.storeReadMissBucketWithCOWPolicyAndShape(tbl, bucketIndex, key, keyFP, leafPage, recordChecksumVerified, allowAllocation, dictionary, limits, cert)
 }
 
-func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(bucketIndex int, key leafPageReadCacheKey, keyFP uint64, leafPage []byte, recordChecksumVerified, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) bool {
-	bucket := &c.buckets[bucketIndex]
+func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(tbl *leafPageReadCacheTable, bucketIndex int, key leafPageReadCacheKey, keyFP uint64, leafPage []byte, recordChecksumVerified, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) bool {
+	bucket := &tbl.buckets[bucketIndex]
 
 	fp := leafPageReadMissFingerprint(key)
 	epoch, repeated := bucket.observeReadMissCandidate(fp)
@@ -513,7 +554,7 @@ func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(bucketIndex
 
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -573,7 +614,7 @@ func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(bucketIndex
 	if c.disabled.Load() {
 		return false
 	}
-	slot, ok := c.lockVictimSlotLocked(bucketIndex, true)
+	slot, ok := c.lockVictimSlotLocked(tbl, bucketIndex, true)
 	if !ok {
 		c.recordReadMissAdmissionLockSkip()
 		return false
@@ -588,7 +629,7 @@ func (c *leafPageReadCache) storeReadMissBucketWithCOWPolicyAndShape(bucketIndex
 		}
 		return false
 	}
-	c.resetReadMissCandidatesForStoreLocked(bucketIndex, key, result)
+	c.resetReadMissCandidatesForStoreLocked(tbl, bucketIndex, key, result)
 	c.readMissAdmissionStores.Add(1)
 	c.recordStore(result, key, recordChecksumVerified)
 	return true
@@ -600,19 +641,19 @@ type leafPageReadCacheStoreResult struct {
 	prevKey            leafPageReadCacheKey
 }
 
-func (c *leafPageReadCache) storeInBucketLocked(bucketIndex int, key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, nonBlocking bool) (leafPageReadCacheStoreResult, bool) {
-	return c.storeInBucketWithAllocationPolicyAndCOWPolicyLocked(bucketIndex, key, leafPage, recordChecksumVerified, nonBlocking, true, false, valuelog.COWReadLimits{}, leafPageCOWShapeCert{})
+func (c *leafPageReadCache) storeInBucketLocked(tbl *leafPageReadCacheTable, bucketIndex int, key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, nonBlocking bool) (leafPageReadCacheStoreResult, bool) {
+	return c.storeInBucketWithAllocationPolicyAndCOWPolicyLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, nonBlocking, true, false, valuelog.COWReadLimits{}, leafPageCOWShapeCert{})
 }
 
-func (c *leafPageReadCache) storeInBucketWithAllocationPolicyLocked(bucketIndex int, key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, nonBlocking, allowAllocation bool) (leafPageReadCacheStoreResult, bool) {
-	return c.storeInBucketWithAllocationPolicyAndCOWPolicyLocked(bucketIndex, key, leafPage, recordChecksumVerified, nonBlocking, allowAllocation, false, valuelog.COWReadLimits{}, leafPageCOWShapeCert{})
+func (c *leafPageReadCache) storeInBucketWithAllocationPolicyLocked(tbl *leafPageReadCacheTable, bucketIndex int, key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, nonBlocking, allowAllocation bool) (leafPageReadCacheStoreResult, bool) {
+	return c.storeInBucketWithAllocationPolicyAndCOWPolicyLocked(tbl, bucketIndex, key, leafPage, recordChecksumVerified, nonBlocking, allowAllocation, false, valuelog.COWReadLimits{}, leafPageCOWShapeCert{})
 }
 
-func (c *leafPageReadCache) storeInBucketWithAllocationPolicyAndCOWPolicyLocked(bucketIndex int, key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, nonBlocking, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) (leafPageReadCacheStoreResult, bool) {
+func (c *leafPageReadCache) storeInBucketWithAllocationPolicyAndCOWPolicyLocked(tbl *leafPageReadCacheTable, bucketIndex int, key leafPageReadCacheKey, leafPage []byte, recordChecksumVerified, nonBlocking, allowAllocation, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) (leafPageReadCacheStoreResult, bool) {
 	keyFP := leafPageReadCacheKeyFingerprint(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -627,7 +668,7 @@ func (c *leafPageReadCache) storeInBucketWithAllocationPolicyAndCOWPolicyLocked(
 		slot.mu.Unlock()
 	}
 
-	slot, ok := c.lockVictimSlotLocked(bucketIndex, nonBlocking)
+	slot, ok := c.lockVictimSlotLocked(tbl, bucketIndex, nonBlocking)
 	if !ok {
 		return leafPageReadCacheStoreResult{}, false
 	}
@@ -636,11 +677,11 @@ func (c *leafPageReadCache) storeInBucketWithAllocationPolicyAndCOWPolicyLocked(
 	return result, ok
 }
 
-func (c *leafPageReadCache) lockVictimSlotLocked(bucketIndex int, nonBlocking bool) (*leafPageReadCacheSlot, bool) {
+func (c *leafPageReadCache) lockVictimSlotLocked(tbl *leafPageReadCacheTable, bucketIndex int, nonBlocking bool) (*leafPageReadCacheSlot, bool) {
 	start, end := c.bucketRange(bucketIndex)
-	bucket := &c.buckets[bucketIndex]
+	bucket := &tbl.buckets[bucketIndex]
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != 0 {
 			continue
 		}
@@ -663,7 +704,7 @@ func (c *leafPageReadCache) lockVictimSlotLocked(bucketIndex int, nonBlocking bo
 		firstVerifiedIdx := -1
 		for step := 0; step < n; step++ {
 			idx := start + (hand+step)%n
-			slot := &c.slots[idx]
+			slot := &tbl.slots[idx]
 			if pass == 0 && slot.recent.Swap(false) {
 				continue
 			}
@@ -680,7 +721,7 @@ func (c *leafPageReadCache) lockVictimSlotLocked(bucketIndex int, nonBlocking bo
 			}
 		}
 		if firstVerifiedIdx >= 0 {
-			slot := &c.slots[firstVerifiedIdx]
+			slot := &tbl.slots[firstVerifiedIdx]
 			if lockLeafPageReadCacheSlot(slot, nonBlocking) {
 				bucket.clockHand = uint32((firstVerifiedIdx - start + 1) % n)
 				return slot, true
@@ -691,7 +732,7 @@ func (c *leafPageReadCache) lockVictimSlotLocked(bucketIndex int, nonBlocking bo
 	if nonBlocking {
 		for step := 0; step < n; step++ {
 			idx := start + (hand+step)%n
-			slot := &c.slots[idx]
+			slot := &tbl.slots[idx]
 			if !slot.mu.TryLock() {
 				continue
 			}
@@ -702,7 +743,7 @@ func (c *leafPageReadCache) lockVictimSlotLocked(bucketIndex int, nonBlocking bo
 	}
 
 	idx := start + hand
-	slot := &c.slots[idx]
+	slot := &tbl.slots[idx]
 	slot.mu.Lock()
 	bucket.clockHand = uint32((hand + 1) % n)
 	return slot, true
@@ -731,8 +772,8 @@ func (c *leafPageReadCache) allocBackingPage() []byte {
 	c.slabMu.Lock()
 	if c.slabPos+page.PageSize > len(c.slab) {
 		slabPages := leafPageReadCacheBackingSlabPages
-		if len(c.slots) > 0 && len(c.slots) < slabPages {
-			slabPages = len(c.slots)
+		if c.capacity > 0 && c.capacity < slabPages {
+			slabPages = c.capacity
 		}
 		if slabPages < 1 {
 			slabPages = 1
@@ -786,8 +827,8 @@ func (c *leafPageReadCache) allocCOWShapeCert() *leafPageCOWShapeCert {
 	c.cowCertSlabMu.Lock()
 	if c.cowCertSlabPos >= len(c.cowCertSlab) {
 		slabLen := leafPageReadCacheBackingSlabPages
-		if len(c.slots) > 0 && len(c.slots) < slabLen {
-			slabLen = len(c.slots)
+		if c.capacity > 0 && c.capacity < slabLen {
+			slabLen = c.capacity
 		}
 		if slabLen < 1 {
 			slabLen = 1
@@ -967,22 +1008,22 @@ func (l *leafPageReadMissAdmissionLane) resetReadMissCandidateLocked() {
 	l.epoch.Store(start + 2)
 }
 
-func (c *leafPageReadCache) resetReadMissCandidatesForStoreLocked(bucketIndex int, key leafPageReadCacheKey, result leafPageReadCacheStoreResult) {
-	bucket := &c.buckets[bucketIndex]
+func (c *leafPageReadCache) resetReadMissCandidatesForStoreLocked(tbl *leafPageReadCacheTable, bucketIndex int, key leafPageReadCacheKey, result leafPageReadCacheStoreResult) {
+	bucket := &tbl.buckets[bucketIndex]
 	if result.wasValid && result.prevKey != key {
 		bucket.resetReadMissCandidateLocked()
 		return
 	}
 	bucket.resetReadMissCandidateFingerprintLocked(leafPageReadMissFingerprint(key))
-	if !result.wasValid && !c.bucketHasInvalidLocked(bucketIndex) {
+	if !result.wasValid && !c.bucketHasInvalidLocked(tbl, bucketIndex) {
 		bucket.resetReadMissCandidateLocked()
 	}
 }
 
-func (c *leafPageReadCache) bucketHasInvalidLocked(bucketIndex int) bool {
+func (c *leafPageReadCache) bucketHasInvalidLocked(tbl *leafPageReadCacheTable, bucketIndex int) bool {
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		if !c.slots[i].valid {
+		if !tbl.slots[i].valid {
 			return true
 		}
 	}
@@ -999,7 +1040,7 @@ func (c *leafPageReadCache) recordStore(result leafPageReadCacheStoreResult, key
 		c.entries.Add(1)
 	case result.prevKey != key:
 		c.evictions.Add(1)
-		if c.entries.Load() < uint64(len(c.slots)) {
+		if c.entries.Load() < uint64(c.capacity) {
 			c.conflictEvictions.Add(1)
 		} else {
 			c.capacityEvictions.Add(1)
@@ -1018,14 +1059,19 @@ func (c *leafPageReadCache) recordWriteAdmissionLockSkip() {
 }
 
 func (c *leafPageReadCache) get(ptr page.LeafLogPtr) ([]byte, bool) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 {
 		return nil, false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
+	tbl := c.table.Load()
+	if tbl == nil {
+		c.recordMiss(keyFP)
+		return nil, false
+	}
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1069,14 +1115,19 @@ func (c *leafPageReadCache) getToWithRecordPolicy(ptr page.LeafLogPtr, dst []byt
 // A nonzero caller policy additionally requires credit from an actual bounded
 // dictionary decode. No canonical-policy exception may bypass that credit.
 func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, requireVerified bool, limits valuelog.COWReadLimits) ([]byte, bool, leafPageReadCacheState, bool) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 {
 		return nil, false, leafPageReadCacheState{}, false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
+	tbl := c.table.Load()
+	if tbl == nil {
+		c.recordMiss(keyFP)
+		return nil, false, leafPageReadCacheState{}, false
+	}
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1118,14 +1169,18 @@ func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, 
 // markCopiedPageChecksumVerified follows CRC and type validation of a bounded
 // copy. Publish only if the current slot still owns those exact verified bytes.
 func (c *leafPageReadCache) markCopiedPageChecksumVerified(ptr page.LeafLogPtr, verifiedPage []byte) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || len(verifiedPage) != page.PageSize {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(verifiedPage) != page.PageSize {
+		return
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1155,14 +1210,18 @@ func cowReadPolicyAllows(credit, caller valuelog.COWReadLimits) bool {
 // An intervening overwrite can only lose credit: it must match both the exact
 // key and copied bytes, and the slot must still have record verification.
 func (c *leafPageReadCache) markCOWReadPolicy(ptr page.LeafLogPtr, verifiedPage []byte, limits valuelog.COWReadLimits) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || !cowReadPolicyAllows(limits, limits) {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || !cowReadPolicyAllows(limits, limits) {
+		return
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, fp := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != fp {
 			continue
 		}
@@ -1202,17 +1261,21 @@ func (c *leafPageReadCache) markRecordChecksumVerifiedAndCOWPolicyWithLockPolicy
 }
 
 func (c *leafPageReadCache) markRecordChecksumVerifiedAndCOWPolicyWithShape(ptr page.LeafLogPtr, verifiedPage []byte, nonBlocking, dictionary bool, limits valuelog.COWReadLimits, cert leafPageCOWShapeCert) bool {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || len(verifiedPage) != page.PageSize {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || len(verifiedPage) != page.PageSize {
 		return false
 	}
 	if dictionary && !cowReadPolicyAllows(limits, limits) {
+		return false
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1249,14 +1312,18 @@ func (c *leafPageReadCache) getVerifiedCOWViewLocked(
 	limits valuelog.COWReadLimits,
 	checkShape func(valuelog.COWRecordShape) bool,
 ) ([]byte, *leafPageReadCacheSlot, leafPageReadCacheState, bool) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 || file == nil {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 || file == nil {
+		return nil, nil, leafPageReadCacheState{}, false
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return nil, nil, leafPageReadCacheState{}, false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1307,14 +1374,18 @@ func (c *leafPageReadCache) getViewLocked(ptr page.LeafLogPtr) ([]byte, *leafPag
 }
 
 func (c *leafPageReadCache) getViewLockedWithState(ptr page.LeafLogPtr) ([]byte, *leafPageReadCacheSlot, leafPageReadCacheState, bool) {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 {
+		return nil, nil, leafPageReadCacheState{}, false
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return nil, nil, leafPageReadCacheState{}, false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1346,14 +1417,19 @@ func (c *leafPageReadCache) recordMiss(keyFP uint64) {
 }
 
 func (c *leafPageReadCache) markPageChecksumVerified(ptr page.LeafLogPtr) bool {
-	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.disabled.Load() || c.capacity <= 0 || c.bucketCount <= 0 {
+		return false
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
+		c.pageChecksumMarkMisses.Add(1)
 		return false
 	}
 	key := newLeafPageReadCacheKey(ptr)
 	bucketIndex, keyFP := c.bucketIndexAndKeyFP(key)
 	start, end := c.bucketRange(bucketIndex)
 	for i := start; i < end; i++ {
-		slot := &c.slots[i]
+		slot := &tbl.slots[i]
 		if slot.keyFP.Load() != keyFP {
 			continue
 		}
@@ -1399,7 +1475,7 @@ func (c *leafPageReadCache) totalMisses() uint64 {
 }
 
 func (c *leafPageReadCache) stats() leafPageReadCacheStats {
-	if c == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 {
 		return leafPageReadCacheStats{}
 	}
 	entries := c.entries.Load()
@@ -1412,12 +1488,12 @@ func (c *leafPageReadCache) stats() leafPageReadCacheStats {
 		ConflictEvictions:               c.conflictEvictions.Load(),
 		CapacityEvictions:               c.capacityEvictions.Load(),
 		Entries:                         entries,
-		Capacity:                        uint64(len(c.slots)),
-		Buckets:                         uint64(len(c.buckets)),
+		Capacity:                        uint64(c.capacity),
+		Buckets:                         uint64(c.bucketCount),
 		Ways:                            uint64(c.ways),
 		Bytes:                           entries * page.PageSize,
 		BackingBytes:                    c.backingBytes.Load(),
-		COWReadPolicyBytes:              uint64(len(c.slots)) * uint64(unsafe.Sizeof(valuelog.COWReadLimits{})),
+		COWReadPolicyBytes:              uint64(c.capacity) * uint64(unsafe.Sizeof(valuelog.COWReadLimits{})),
 		ReadMissAdmissionSkips:          c.readMissAdmissionSkips.Load(),
 		ReadMissAdmissionCandidateSkips: c.readMissAdmissionCandidateSkips.Load(),
 		ReadMissAdmissionLockSkips:      c.readMissAdmissionLockSkips.Load(),
@@ -1438,19 +1514,19 @@ func (c *leafPageReadCache) stats() leafPageReadCacheStats {
 func (c *leafPageReadCache) bucketRange(bucketIndex int) (int, int) {
 	start := bucketIndex * c.ways
 	end := start + c.ways
-	if end > len(c.slots) {
-		end = len(c.slots)
+	if end > c.capacity {
+		end = c.capacity
 	}
 	return start, end
 }
 
 func (c *leafPageReadCache) bucketIndex(key leafPageReadCacheKey) int {
-	return int(leafPageReadCacheHash(key) % uint64(len(c.buckets)))
+	return int(leafPageReadCacheHash(key) % uint64(c.bucketCount))
 }
 
 func (c *leafPageReadCache) bucketIndexAndKeyFP(key leafPageReadCacheKey) (int, uint64) {
 	h := leafPageReadCacheHash(key)
-	bucketIndex := int(h % uint64(len(c.buckets)))
+	bucketIndex := int(h % uint64(c.bucketCount))
 	if h == 0 {
 		return bucketIndex, 1
 	}
@@ -1541,14 +1617,14 @@ func (db *DB) disableLeafPageReadCacheForMaintenance() func() {
 }
 
 func (c *leafPageReadCache) evictFileID(fileID uint32) uint64 {
-	if c == nil || fileID == 0 || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || fileID == 0 || c.capacity <= 0 || c.bucketCount <= 0 {
 		return 0
 	}
 	return c.evictMatching(func(id uint32) bool { return id == fileID })
 }
 
 func (c *leafPageReadCache) evictFileIDs(fileIDs map[uint32]struct{}) uint64 {
-	if c == nil || len(fileIDs) == 0 || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || len(fileIDs) == 0 || c.capacity <= 0 || c.bucketCount <= 0 {
 		return 0
 	}
 	return c.evictMatching(func(id uint32) bool {
@@ -1558,17 +1634,21 @@ func (c *leafPageReadCache) evictFileIDs(fileIDs map[uint32]struct{}) uint64 {
 }
 
 func (c *leafPageReadCache) evictMatching(match func(fileID uint32) bool) uint64 {
-	if c == nil || match == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || match == nil || c.capacity <= 0 || c.bucketCount <= 0 {
+		return 0
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return 0
 	}
 	var evicted uint64
-	for bucketIndex := range c.buckets {
-		bucket := &c.buckets[bucketIndex]
+	for bucketIndex := range tbl.buckets {
+		bucket := &tbl.buckets[bucketIndex]
 		start, end := c.bucketRange(bucketIndex)
 		bucketEvicted := false
 		bucket.mu.Lock()
 		for i := start; i < end; i++ {
-			slot := &c.slots[i]
+			slot := &tbl.slots[i]
 			if slot.keyFP.Load() == 0 {
 				continue
 			}
@@ -1603,16 +1683,20 @@ func (c *leafPageReadCache) evictMatching(match func(fileID uint32) bool) uint64
 }
 
 func (c *leafPageReadCache) clearAndReleaseBacking() uint64 {
-	if c == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 {
+		return 0
+	}
+	tbl := c.table.Load()
+	if tbl == nil {
 		return 0
 	}
 	var evicted uint64
-	for bucketIndex := range c.buckets {
-		bucket := &c.buckets[bucketIndex]
+	for bucketIndex := range tbl.buckets {
+		bucket := &tbl.buckets[bucketIndex]
 		start, end := c.bucketRange(bucketIndex)
 		bucket.mu.Lock()
 		for i := start; i < end; i++ {
-			slot := &c.slots[i]
+			slot := &tbl.slots[i]
 			slot.mu.Lock()
 			slot.keyFP.Store(0)
 			if slot.valid {
@@ -1741,7 +1825,7 @@ func cloneLeafPageReadCacheData(data []byte) []byte {
 }
 
 func (c *leafPageReadCache) writeAdmissionPolicyName() string {
-	if c == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
+	if c == nil || c.capacity <= 0 || c.bucketCount <= 0 {
 		return "disabled"
 	}
 	return c.writeAdmissionPolicy.String()
