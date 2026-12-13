@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -420,4 +421,303 @@ func TestPagerAsyncPreGrow_DefaultChunkEnabled(t *testing.T) {
 	}
 
 	t.Fatalf("async pre-grow did not reach capacity=%d within timeout; got=%d", wantCapacity, p.currentCapacityBytes())
+}
+
+func findCollidingRoutePageIDs(targetSet uint64, count int) []uint64 {
+	out := make([]uint64, 0, count)
+	for id := uint64(2); len(out) < count; id++ {
+		if internalRouteSlot(id) == targetSet {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func TestInternalRouteCache_2WayCollisionCoexistence(t *testing.T) {
+	dir := t.TempDir()
+	p, err := Open(filepath.Join(dir, "route_2way.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer p.Close()
+
+	// Cache is lazily allocated: nil before first PutInternalRoute.
+	if p.internalRoutes.Load() != nil {
+		t.Fatalf("expected internalRoutes to be lazily allocated (nil initially)")
+	}
+	if got := p.GetInternalRoute(2); got != nil {
+		t.Fatalf("expected nil on cold GetInternalRoute, got %+v", got)
+	}
+	if p.internalRoutes.Load() != nil {
+		t.Fatalf("expected internalRoutes to remain nil after GetInternalRoute miss")
+	}
+	if !p.ShouldCacheInternalRoute(2) {
+		t.Fatalf("expected ShouldCacheInternalRoute(2)=true when cache is nil")
+	}
+
+	ids := findCollidingRoutePageIDs(42, 3)
+	e0 := &InternalRouteEntry{PageID: ids[0], Children: []uint64{100}}
+	e1 := &InternalRouteEntry{PageID: ids[1], Children: []uint64{200}}
+
+	p.PutInternalRoute(ids[0], e0)
+	if p.internalRoutes.Load() == nil {
+		t.Fatalf("expected internalRoutes to be allocated after first PutInternalRoute")
+	}
+	if !p.ShouldCacheInternalRoute(ids[1]) {
+		t.Fatalf("expected empty second way to admit immediately")
+	}
+	p.PutInternalRoute(ids[1], e1)
+
+	// Both colliding pageIDs must coexist in the 2-way set.
+	if got := p.GetInternalRoute(ids[0]); got != e0 {
+		t.Fatalf("GetInternalRoute(%d) = %p, want %p", ids[0], got, e0)
+	}
+	if got := p.GetInternalRoute(ids[1]); got != e1 {
+		t.Fatalf("GetInternalRoute(%d) = %p, want %p", ids[1], got, e1)
+	}
+
+	// Updating an existing pageID must update in place without duplicating across ways
+	// or evicting the sibling way.
+	e0Updated := &InternalRouteEntry{PageID: ids[0], Children: []uint64{101}}
+	p.PutInternalRoute(ids[0], e0Updated)
+	if got := p.GetInternalRoute(ids[0]); got != e0Updated {
+		t.Fatalf("updated GetInternalRoute(%d) = %p, want %p", ids[0], got, e0Updated)
+	}
+	if got := p.GetInternalRoute(ids[1]); got != e1 {
+		t.Fatalf("sibling GetInternalRoute(%d) = %p, want %p", ids[1], got, e1)
+	}
+	set := &p.internalRoutes.Load()[42]
+	if set.ways[0].Load() == set.ways[1].Load() {
+		t.Fatalf("duplicate entry stored across both ways")
+	}
+}
+
+func TestInternalRouteCache_2HitGhostTagAntiThrash(t *testing.T) {
+	dir := t.TempDir()
+	p, err := Open(filepath.Join(dir, "route_antithrash.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer p.Close()
+
+	// Fill every set (8192 x 2 = 16384 hot entries) so all sets are full.
+	hotBySet := make([][2]uint64, internalRouteCacheSets)
+	filledSets := 0
+	var nextID uint64 = 2
+	for filledSets < internalRouteCacheSets {
+		slot := internalRouteSlot(nextID)
+		if hotBySet[slot][0] == 0 {
+			hotBySet[slot][0] = nextID
+			p.PutInternalRoute(nextID, &InternalRouteEntry{PageID: nextID, Children: []uint64{nextID}})
+		} else if hotBySet[slot][1] == 0 {
+			hotBySet[slot][1] = nextID
+			p.PutInternalRoute(nextID, &InternalRouteEntry{PageID: nextID, Children: []uint64{nextID}})
+			filledSets++
+		}
+		nextID++
+	}
+
+	// Stream 20,000 cold distinct pages through full sets:
+	// 1st hit must NOT admit (returns false) and must NOT evict any hot page.
+	coldStart := nextID + 1000
+	for i := uint64(0); i < 20000; i++ {
+		coldID := coldStart + i
+		if p.ShouldCacheInternalRoute(coldID) {
+			t.Fatalf("cold 1-hit page %d should not be admitted on first miss", coldID)
+		}
+	}
+
+	// Verify 0 allocs on cold 1-hit misses.
+	probeID := coldStart + 50000
+	allocs := testing.AllocsPerRun(500, func() {
+		probeID++
+		if p.GetInternalRoute(probeID) != nil {
+			t.Fatalf("unexpected hit for cold page %d", probeID)
+		}
+		if p.ShouldCacheInternalRoute(probeID) {
+			t.Fatalf("unexpected 1-hit admission for cold page %d", probeID)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("cold 1-hit miss allocs = %v, want 0", allocs)
+	}
+
+	// Verify all 16,384 hot entries survived the 20,000-page cold scan untouched.
+	for s := 0; s < internalRouteCacheSets; s++ {
+		for w := 0; w < 2; w++ {
+			id := hotBySet[s][w]
+			if got := p.GetInternalRoute(id); got == nil || got.PageID != id {
+				t.Fatalf("hot page %d in set %d way %d was evicted by cold stream", id, s, w)
+			}
+		}
+	}
+
+	// Now prove 2-hit admission: probing the same cold page twice consecutively
+	// admits it on the 2nd hit and keeps the other hot way intact.
+	hotWarmID := coldStart + 100000
+	targetSet := internalRouteSlot(hotWarmID)
+	if p.ShouldCacheInternalRoute(hotWarmID) {
+		t.Fatalf("1st miss for %d should return false", hotWarmID)
+	}
+	if !p.ShouldCacheInternalRoute(hotWarmID) {
+		t.Fatalf("2nd consecutive miss for %d should return true (ghost-tag hit)", hotWarmID)
+	}
+	admitted := &InternalRouteEntry{PageID: hotWarmID, Children: []uint64{999}}
+	p.PutInternalRoute(hotWarmID, admitted)
+	if got := p.GetInternalRoute(hotWarmID); got != admitted {
+		t.Fatalf("expected admitted page %d to be cached", hotWarmID)
+	}
+	if p.ShouldCacheInternalRoute(hotWarmID) {
+		t.Fatalf("already-cached page %d should return false from ShouldCacheInternalRoute", hotWarmID)
+	}
+	// Exactly one of the two previous hot pages in targetSet must still be cached.
+	survivors := 0
+	for w := 0; w < 2; w++ {
+		if p.GetInternalRoute(hotBySet[targetSet][w]) != nil {
+			survivors++
+		}
+	}
+	if survivors != 1 {
+		t.Fatalf("expected 1 surviving hot sibling in set %d after 2-hit admission, got %d", targetSet, survivors)
+	}
+}
+
+func TestInternalRouteCache_PerWayInvalidationPreservesSibling(t *testing.T) {
+	dir := t.TempDir()
+	p, err := Open(filepath.Join(dir, "route_invalidate.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer p.Close()
+
+	ids := findCollidingRoutePageIDs(123, 3)
+	e0 := &InternalRouteEntry{PageID: ids[0], Children: []uint64{10}}
+	e1 := &InternalRouteEntry{PageID: ids[1], Children: []uint64{20}}
+	p.PutInternalRoute(ids[0], e0)
+	p.PutInternalRoute(ids[1], e1)
+
+	// Record ids[2] in ghostTag.
+	if p.ShouldCacheInternalRoute(ids[2]) {
+		t.Fatalf("expected first miss for ids[2] to return false")
+	}
+
+	// Invalidate ids[0] -> must clear ONLY ids[0] without evicting sibling ids[1].
+	p.InvalidateInternalRoute(ids[0])
+	if got := p.GetInternalRoute(ids[0]); got != nil {
+		t.Fatalf("expected ids[0] invalidated, got %+v", got)
+	}
+	if got := p.GetInternalRoute(ids[1]); got != e1 {
+		t.Fatalf("expected sibling ids[1] preserved, got %p want %p", got, e1)
+	}
+
+	// When way 0 is empty and way 1 holds ids[1], ShouldCacheInternalRoute(ids[1])
+	// must still return false (already cached).
+	if p.ShouldCacheInternalRoute(ids[1]) {
+		t.Fatalf("expected ShouldCacheInternalRoute(ids[1])=false when cached in way 1")
+	}
+
+	// Re-fill way 0 with ids[0], then invalidate ids[2] to clear its ghostTag.
+	p.PutInternalRoute(ids[0], e0)
+	p.InvalidateInternalRoute(ids[2])
+	if p.ShouldCacheInternalRoute(ids[2]) {
+		t.Fatalf("expected ids[2] ghostTag cleared by InvalidateInternalRoute")
+	}
+}
+
+func TestInternalRouteCache_PrimaryBankForwarding(t *testing.T) {
+	dir := t.TempDir()
+	mainPager, err := Open(filepath.Join(dir, "main.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("Open main: %v", err)
+	}
+	defer mainPager.Close()
+
+	bankPager, err := Open(filepath.Join(dir, "bank.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("Open bank: %v", err)
+	}
+	defer bankPager.Close()
+	mainPager.primaryBanks.Store(bankPager)
+
+	ids := findCollidingRoutePageIDs(77, 3)
+	global0 := page.PrimaryBankNamespace + ids[0]
+	global1 := page.PrimaryBankNamespace + ids[1]
+	global2 := page.PrimaryBankNamespace + ids[2]
+
+	if !mainPager.ShouldCacheInternalRoute(global0) {
+		t.Fatalf("expected ShouldCacheInternalRoute(global0)=true")
+	}
+	mainPager.PutInternalRoute(global0, &InternalRouteEntry{PageID: global0, Children: []uint64{1}})
+	mainPager.PutInternalRoute(global1, &InternalRouteEntry{PageID: global1, Children: []uint64{2}})
+
+	// Verify stored in companion bank pager under bank-local IDs.
+	if got := bankPager.GetInternalRoute(ids[0]); got == nil || got.PageID != ids[0] {
+		t.Fatalf("bankPager.GetInternalRoute(%d) = %+v", ids[0], got)
+	}
+	if got := mainPager.GetInternalRoute(global1); got == nil || got.PageID != ids[1] {
+		t.Fatalf("mainPager.GetInternalRoute(global1) = %+v", got)
+	}
+
+	// Both ways full in companion -> 1-hit miss on global2 returns false, 2nd returns true.
+	if mainPager.ShouldCacheInternalRoute(global2) {
+		t.Fatalf("expected 1st miss on global2 to return false")
+	}
+	if !mainPager.ShouldCacheInternalRoute(global2) {
+		t.Fatalf("expected 2nd miss on global2 to return true")
+	}
+
+	// Invalidate global0 via mainPager -> sibling global1 must remain cached.
+	mainPager.InvalidateInternalRoute(global0)
+	if got := mainPager.GetInternalRoute(global0); got != nil {
+		t.Fatalf("expected global0 invalidated, got %+v", got)
+	}
+	if got := mainPager.GetInternalRoute(global1); got == nil {
+		t.Fatalf("expected sibling global1 preserved")
+	}
+}
+
+func TestInternalRouteCache_ConcurrentGetPutInvalidateRace(t *testing.T) {
+	dir := t.TempDir()
+	p, err := Open(filepath.Join(dir, "route_race.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer p.Close()
+
+	// Use 8 pageIDs colliding on the exact same set to maximize contention.
+	ids := findCollidingRoutePageIDs(313, 8)
+	entries := make([]*InternalRouteEntry, len(ids))
+	for i, id := range ids {
+		entries[i] = &InternalRouteEntry{PageID: id, Children: []uint64{id * 10}}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 4000; i++ {
+				idx := (i + worker) % len(ids)
+				id := ids[idx]
+				if got := p.GetInternalRoute(id); got != nil && got.PageID != id {
+					t.Errorf("GetInternalRoute(%d) returned wrong PageID %d", id, got.PageID)
+					return
+				}
+				if p.ShouldCacheInternalRoute(id) {
+					p.PutInternalRoute(id, entries[idx])
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 2000; i++ {
+			p.InvalidateInternalRoute(ids[i%len(ids)])
+			if i%250 == 0 {
+				p.ClearInternalRouteCache()
+			}
+		}
+	}()
+	wg.Wait()
 }

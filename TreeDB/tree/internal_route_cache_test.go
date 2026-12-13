@@ -549,3 +549,206 @@ func BenchmarkTreeVarlenLookup(b *testing.B) {
 		})
 	}
 }
+
+func TestInternalRouteCacheWideKeyPrefixAndColdMissZeroAllocs(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "wide_cold.db"), 64*1024)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer p.Close()
+
+	// Wide keys (>256B, <=512B) exercise the widened 512B prefixStack in buildInternalRouteEntry.
+	widePrefix := string(bytes.Repeat([]byte("tenant-wide-key-prefix/"), 14)) // 322 bytes
+	seps := [][]byte{
+		[]byte(widePrefix + "0001"),
+		[]byte(widePrefix + "0002"),
+		[]byte(widePrefix + "0003"),
+		[]byte(widePrefix + "0004"),
+	}
+	children := []uint64{10, 20, 30, 40}
+	n := buildTestInternalNode(t, 50000, node.BuilderOptions{InternalBaseDelta: true}, seps, children, nil, nil, false)
+
+	entry := buildInternalRouteEntry(50000, n)
+	if entry == nil {
+		t.Fatalf("expected non-nil entry for wide-key internal node")
+	}
+	if len(entry.Prefix) != len(widePrefix)+3 {
+		t.Fatalf("unexpected prefix len=%d want %d", len(entry.Prefix), len(widePrefix)+3)
+	}
+	for i, k := range seps {
+		if got := searchInternalRoute(entry, k); got != children[i] {
+			t.Fatalf("searchInternalRoute(%d) = %d, want %d", i, got, children[i])
+		}
+	}
+
+	// Fill all 8192 x 2 = 16384 ways in the pager cache so every set is full.
+	// Use a deterministic pageID range well below 50000.
+	for id := uint64(2); id < 2+32768; id++ {
+		if p.ShouldCacheInternalRoute(id) {
+			p.PutInternalRoute(id, &pager.InternalRouteEntry{PageID: id, Children: []uint64{1}})
+		}
+	}
+
+	tr := New(p, nil, 2)
+	probeKey := seps[2]
+	var coldID uint64 = 100000
+	allocs := testing.AllocsPerRun(500, func() {
+		coldID++
+		if _, ok := tr.cacheInternalRouteAndSearch(coldID, n, probeKey, false); ok {
+			t.Fatalf("expected 1-hit cold page %d to skip route allocation", coldID)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("cold 1-hit cacheInternalRouteAndSearch allocs = %v, want 0", allocs)
+	}
+}
+
+func buildWideMultiLevelTree(b *testing.B, numL2 int) (*pager.Pager, *Tree, [][]byte) {
+	b.Helper()
+	dir := b.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "wide_tree.db"), 4*1024*1024)
+	if err != nil {
+		b.Fatalf("pager.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = p.Close() })
+
+	if _, err := p.Alloc(2); err != nil {
+		b.Fatalf("Alloc meta: %v", err)
+	}
+
+	// Build a 4-level tree: 1 root -> L1 pages -> numL2 L2 pages -> leaves.
+	// Keys are ~120B varlen_wide keys so internal pages have realistic fanout.
+	const (
+		keysPerLeaf   = 16
+		l2PerL1       = 16
+		l1FanoutLimit = 24
+	)
+	numLeaves := (numL2 + keysPerLeaf - 1) / keysPerLeaf
+	widePad := string(bytes.Repeat([]byte("w"), 88))
+	keys := make([][]byte, numL2)
+	leafIDs := make([]uint64, numLeaves)
+
+	for l := 0; l < numLeaves; l++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			b.Fatalf("Alloc leaf: %v", err)
+		}
+		buf := make([]byte, page.PageSize)
+		lb := node.NewBuilder(buf, page.PageTypeLeaf)
+		lb.SetPageID(pid)
+		start := l * keysPerLeaf
+		end := start + keysPerLeaf
+		if end > numL2 {
+			end = numL2
+		}
+		for i := start; i < end; i++ {
+			k := []byte(fmt.Sprintf("wide/tenant/%06d/%s", i, widePad))
+			v := []byte(fmt.Sprintf("v%06d", i))
+			if err := lb.AddLeafEntry(k, v, node.FlagInline, page.ValuePtr{}); err != nil {
+				b.Fatalf("AddLeafEntry(%d): %v", i, err)
+			}
+			keys[i] = k
+		}
+		lb.Finish()
+		if err := p.Write(pid, buf); err != nil {
+			b.Fatalf("Write leaf %d: %v", pid, err)
+		}
+		leafIDs[l] = pid
+	}
+
+	opts := node.BuilderOptions{InternalBaseDelta: true}
+	l2IDs := make([]uint64, numL2)
+	for i := 0; i < numL2; i++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			b.Fatalf("Alloc L2: %v", err)
+		}
+		buf := make([]byte, page.PageSize)
+		ib := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+		ib.SetPageID(pid)
+		if err := ib.AddInternalChildRef(keys[i], page.PageChildRef(leafIDs[i/keysPerLeaf])); err != nil {
+			b.Fatalf("AddInternalChildRef L2(%d): %v", i, err)
+		}
+		ib.Finish()
+		if err := p.Write(pid, buf); err != nil {
+			b.Fatalf("Write L2 %d: %v", pid, err)
+		}
+		l2IDs[i] = pid
+	}
+
+	// Build internal levels bottom-up until a single root remains.
+	currIDs := l2IDs
+	currMins := keys
+	for len(currIDs) > 1 {
+		fanout := l2PerL1
+		if len(currIDs) <= l1FanoutLimit {
+			fanout = len(currIDs)
+		}
+		nextCount := (len(currIDs) + fanout - 1) / fanout
+		nextIDs := make([]uint64, nextCount)
+		nextMins := make([][]byte, nextCount)
+		for g := 0; g < nextCount; g++ {
+			pid, err := p.Alloc(1)
+			if err != nil {
+				b.Fatalf("Alloc internal: %v", err)
+			}
+			buf := make([]byte, page.PageSize)
+			ib := node.NewBuilderWithOptions(buf, page.PageTypeInternal, opts)
+			ib.SetPageID(pid)
+			start := g * fanout
+			end := start + fanout
+			if end > len(currIDs) {
+				end = len(currIDs)
+			}
+			nextMins[g] = currMins[start]
+			for j := start; j < end; j++ {
+				if err := ib.AddInternalChildRef(currMins[j], page.PageChildRef(currIDs[j])); err != nil {
+					b.Fatalf("AddInternalChildRef internal: %v", err)
+				}
+			}
+			ib.Finish()
+			if err := p.Write(pid, buf); err != nil {
+				b.Fatalf("Write internal %d: %v", pid, err)
+			}
+			nextIDs[g] = pid
+		}
+		currIDs = nextIDs
+		currMins = nextMins
+	}
+
+	return p, New(p, nil, currIDs[0]), keys
+}
+
+func BenchmarkInternalRouteCacheWideWorkingSet(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		numL2 int
+	}{
+		{name: "6000_internal_pages", numL2: 6000},
+		{name: "20000_internal_pages", numL2: 20000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			_, tr, keys := buildWideMultiLevelTree(b, tc.numL2)
+			dst := make([]byte, 0, 64)
+			// Warmup pass across all keys.
+			for _, k := range keys {
+				var err error
+				dst, err = tr.GetAppend(k, dst[:0])
+				if err != nil {
+					b.Fatalf("warmup GetAppend: %v", err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				idx := (i * 1009) % len(keys)
+				var err error
+				dst, err = tr.GetAppend(keys[idx], dst[:0])
+				if err != nil {
+					b.Fatalf("GetAppend(%d): %v", idx, err)
+				}
+			}
+		})
+	}
+}

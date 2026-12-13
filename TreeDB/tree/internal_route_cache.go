@@ -44,7 +44,7 @@ func buildInternalRouteEntry(pageID uint64, n *node.Node) *pager.InternalRouteEn
 		return nil
 	}
 
-	var prefixStack [256]byte
+	var prefixStack [512]byte
 	var prefix []byte
 	if len(firstKey) <= len(prefixStack) {
 		prefix = prefixStack[:len(firstKey)]
@@ -226,6 +226,9 @@ func (t *Tree) cacheInternalRouteAndSearch(pageID uint64, n *node.Node, key []by
 	mappingID := pageID
 	if t.primaryLocal {
 		mappingID -= page.PrimaryBankNamespace
+	}
+	if !t.pager.ShouldCacheInternalRoute(mappingID) {
+		return 0, false
 	}
 	route := buildInternalRouteEntry(mappingID, n)
 	if route == nil {
