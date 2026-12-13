@@ -364,7 +364,12 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 0, d.valueLogIdentityPins)
 	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
 	d.SetLeafPageLog(leafLog)
-	t.Cleanup(func() { _ = leafLog.Close() })
+	t.Cleanup(func() {
+		if closer, ok := d.leafPageLog.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
+		_ = leafLog.Close()
+	})
 
 	writeBatch := func(start, end int, fill byte) {
 		b := d.NewBatch()
@@ -467,7 +472,13 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 		}
 	}
 
-	// Close writer and DB, reopen, and verify recovery from the pruned manifest.
+	// Close all cloned leaf-log lanes, the base writer, and DB, then reopen
+	// and verify recovery from the pruned manifest.
+	if closer, ok := d.leafPageLog.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			t.Fatalf("d.leafPageLog.Close: %v", err)
+		}
+	}
 	d.SetLeafPageLog(nil)
 	if err := leafLog.Close(); err != nil {
 		t.Fatalf("leafLog.Close: %v", err)
