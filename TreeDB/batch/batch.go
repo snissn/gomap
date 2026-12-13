@@ -978,28 +978,129 @@ func (b *Batch) SetOps(ops []Entry) error {
 	if err := b.ensureOpen(); err != nil {
 		return err
 	}
+	if len(ops) == 0 {
+		return nil
+	}
+
+	resolver := b.thresholdForKey
+	defaultThreshold := b.inlineThreshold
+	hasDeleteRange := false
+	needsFixup := false
+	hasMVCCInput := false
+	hasPtrs := false
+	byteSizeDelta := 0
+	sorted := b.sorted
+	compacted := b.compacted && sorted
+	lastKey := b.lastKey
 
 	for i := range ops {
-		op := ops[i]
+		op := &ops[i]
 		if op.Type == OpDeleteRange {
+			hasDeleteRange = true
 			continue
 		}
-		op.Key = normalizeRawKVPointKey(op.Key)
-		if op.Type == OpPut && !op.IsPtr {
-			op.Value = normalizeRawKVValue(op.Value)
+		key := op.Key
+		if key == nil {
+			key = rawKVEmptyPointKey
+			needsFixup = true
 		}
-		if op.Type != OpPut || op.IsPtr {
-			continue
+		if op.IsPtr {
+			if !page.IsValueLogFileID(op.ValuePtr.FileID) {
+				return fmt.Errorf("invalid value-log pointer in SetOps: file %d", op.ValuePtr.FileID)
+			}
+			hasPtrs = true
+			if op.Type == OpPut && op.MVCCInput.Present() {
+				hasMVCCInput = true
+			}
+			byteSizeDelta += len(key) + len(op.Value)
+		} else if op.Type == OpPut {
+			val := op.Value
+			if val == nil {
+				val = rawKVEmptyValue
+				needsFixup = true
+			}
+			threshold := defaultThreshold
+			if resolver != nil {
+				if t := resolver(key); t >= 0 {
+					threshold = t
+				}
+			}
+			if len(val) > threshold {
+				return ErrValueTooLarge
+			}
+			if op.MVCCInput.Present() {
+				hasMVCCInput = true
+			}
+			byteSizeDelta += len(key) + len(val)
+		} else {
+			byteSizeDelta += len(key) + len(op.Value)
 		}
-		if len(op.Value) > b.inlineThresholdForKey(op.Key) {
-			return ErrValueTooLarge
+		if sorted && !hasDeleteRange {
+			if lastKey != nil {
+				cmp := bytes.Compare(lastKey, key)
+				if cmp > 0 {
+					sorted = false
+					compacted = false
+				} else if cmp == 0 {
+					compacted = false
+				}
+			}
+			lastKey = key
 		}
+	}
+
+	if !hasDeleteRange {
+		oldLen := len(b.entries)
+		need := oldLen + len(ops)
+		if cap(b.entries) < need {
+			newCap := cap(b.entries) * 2
+			if newCap < need {
+				newCap = need
+			}
+			grown := make([]Entry, need, newCap)
+			copy(grown, b.entries)
+			b.entries = grown
+		} else {
+			b.entries = b.entries[:need]
+		}
+		dst := b.entries[oldLen:need]
+		copy(dst, ops)
+		if needsFixup {
+			for i := range dst {
+				if dst[i].Key == nil {
+					dst[i].Key = rawKVEmptyPointKey
+				}
+				if dst[i].Type == OpPut && !dst[i].IsPtr && dst[i].Value == nil {
+					dst[i].Value = rawKVEmptyValue
+				}
+			}
+		}
+		if hasPtrs {
+			b.hasValueLogPointers = true
+			for i := range dst {
+				if dst[i].IsPtr {
+					b.noteTouchedValueLog(dst[i].ValuePtr)
+				}
+			}
+		}
+		if hasMVCCInput {
+			for i := range dst {
+				b.observeMVCCInput(dst[i])
+			}
+		} else {
+			b.mvccSummary.Refuse()
+		}
+		b.byteSize += byteSizeDelta
+		b.sorted = sorted
+		b.compacted = compacted && sorted
+		if sorted {
+			b.lastKey = lastKey
+		}
+		return nil
 	}
 
 	// Just append them. Deduplication happens at Ops() time.
-	if len(ops) > 0 {
-		b.compacted = false
-	}
+	b.compacted = false
 	for _, op := range ops {
 		if op.Type == OpDeleteRange {
 			if IsDeleteRangeNoop(op.Key, op.Value) {
@@ -1016,9 +1117,6 @@ func (b *Batch) SetOps(ops []Entry) error {
 			op.Value = normalizeRawKVValue(op.Value)
 		}
 		if op.IsPtr {
-			if !page.IsValueLogFileID(op.ValuePtr.FileID) {
-				return fmt.Errorf("invalid value-log pointer in SetOps: file %d", op.ValuePtr.FileID)
-			}
 			b.hasValueLogPointers = true
 			b.noteTouchedValueLog(op.ValuePtr)
 		}
@@ -1057,16 +1155,21 @@ func (b *Batch) SortedEntries() []Entry {
 	} else if !b.compacted {
 		// Already sorted; compact duplicates in place (last write wins).
 		oldLen := len(b.entries)
-		out := b.entries[:0]
-		for i := 0; i < len(b.entries); i++ {
-			if i+1 < len(b.entries) && bytes.Equal(b.entries[i].Key, b.entries[i+1].Key) {
+		w := 0
+		for i := 0; i < oldLen; i++ {
+			if i+1 < oldLen && bytes.Equal(b.entries[i].Key, b.entries[i+1].Key) {
 				continue
 			}
-			out = append(out, b.entries[i])
+			if w != i {
+				b.entries[w] = b.entries[i]
+			}
+			w++
 		}
 		// Clear the now-unused tail to avoid pinning batch arenas via stale pointers.
-		clear(b.entries[len(out):oldLen])
-		b.entries = out
+		if w < oldLen {
+			clear(b.entries[w:oldLen])
+			b.entries = b.entries[:w]
+		}
 		b.compacted = true
 	}
 	if len(b.entries) > 0 {
