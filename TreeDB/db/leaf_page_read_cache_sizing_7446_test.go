@@ -35,23 +35,21 @@ func TestLeafPageReadCache7446_DefaultSizingAndMetadataOverhead(t *testing.T) {
 	t.Logf("defaultEntries=%d slotSize=%dB bucketSize=%dB keySize=%dB eagerMetaBytes=%d (%.2f MiB)",
 		got, slotSize, bucketSize, keySize, metaBytes, float64(metaBytes)/(1<<20))
 
-	if got != 8192 {
-		t.Fatalf("configuredLeafPageReadCacheEntries(0)=%d, want 8192", got)
+	if got != 32768 {
+		t.Fatalf("configuredLeafPageReadCacheEntries(0)=%d, want 32768", got)
 	}
 	if slotSize > 144 {
 		t.Fatalf("leafPageReadCacheSlot size=%dB (>144B); expected lazy cowCert slab + compact layout", slotSize)
 	}
-	if metaBytes > 2<<20 {
-		t.Fatalf("default eager metadata=%d bytes (%.2f MiB), want <= 2 MiB", metaBytes, float64(metaBytes)/(1<<20))
-	}
-	const semanticEntries = 65536
-	semanticMetaBytes := uint64(semanticEntries)*uint64(slotSize) + uint64((semanticEntries+leafPageReadCacheWays-1)/leafPageReadCacheWays)*uint64(bucketSize)
-	if semanticMetaBytes > 10<<20 {
-		t.Fatalf("semantic(65536) eager metadata=%d bytes (%.2f MiB), want <= 10 MiB", semanticMetaBytes, float64(semanticMetaBytes)/(1<<20))
+	if metaBytes > 6<<20 {
+		t.Fatalf("default populated metadata=%d bytes (%.2f MiB), want <= 6 MiB", metaBytes, float64(metaBytes)/(1<<20))
 	}
 
-	// Small DB must lazily allocate only the backing slabs it actually populates.
+	// Fresh cache must not allocate its slot/bucket table until first store.
 	cache := newLeafPageReadCache(got)
+	if cache.table.Load() != nil {
+		t.Fatalf("fresh default cache eagerly allocated slot/bucket table")
+	}
 	if st := cache.stats(); st.Capacity != uint64(got) || st.Entries != 0 || st.BackingBytes != 0 {
 		t.Fatalf("fresh default cache stats=%+v, want capacity=%d entries=0 backing=0", st, got)
 	}

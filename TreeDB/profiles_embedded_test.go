@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/db"
 )
 
 func TestOptionsForEmbedded_ProductionProfiles(t *testing.T) {
@@ -64,6 +66,9 @@ func TestOptionsForEmbedded_ProductionProfiles(t *testing.T) {
 			}
 			if opts.ValueLog.GroupedFrameCacheEntries != embeddedGroupedFrameCacheEntries {
 				t.Fatalf("GroupedFrameCacheEntries=%d want %d", opts.ValueLog.GroupedFrameCacheEntries, embeddedGroupedFrameCacheEntries)
+			}
+			if opts.ValueLog.GroupedFrameCacheMaxBytes != embeddedGroupedFrameCacheMaxBytes {
+				t.Fatalf("GroupedFrameCacheMaxBytes=%d want %d", opts.ValueLog.GroupedFrameCacheMaxBytes, embeddedGroupedFrameCacheMaxBytes)
 			}
 
 			// Caller override precedence after construction.
@@ -213,5 +218,49 @@ func TestAdaptiveDefaultAndEmbeddedFootprint(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOptionsForServerAndEmbeddedLeafPageReadCacheGuardrail(t *testing.T) {
+	t.Setenv(db.LeafPageReadCacheEntriesEnvKey, "")
+
+	serverOpts := OptionsFor(ProfileCommandWALDurable, t.TempDir())
+	resolvedServer, err := db.ResolveLeafPageReadCacheEntries(serverOpts.LeafPageReadCacheEntries)
+	if err != nil {
+		t.Fatalf("ResolveLeafPageReadCacheEntries(server): %v", err)
+	}
+	if resolvedServer != 32768 {
+		t.Fatalf("server OptionsFor(ProfileCommandWALDurable) resolved LeafPageReadCacheEntries=%d, want 32768", resolvedServer)
+	}
+
+	embeddedOpts := OptionsForEmbedded(ProfileCommandWALDurable, t.TempDir())
+	if embeddedOpts.LeafPageReadCacheEntries != 256 {
+		t.Fatalf("OptionsForEmbedded LeafPageReadCacheEntries=%d, want 256", embeddedOpts.LeafPageReadCacheEntries)
+	}
+	resolvedEmbedded, err := db.ResolveLeafPageReadCacheEntries(embeddedOpts.LeafPageReadCacheEntries)
+	if err != nil {
+		t.Fatalf("ResolveLeafPageReadCacheEntries(embedded): %v", err)
+	}
+	if resolvedEmbedded != 256 {
+		t.Fatalf("embedded resolved LeafPageReadCacheEntries=%d, want 256", resolvedEmbedded)
+	}
+
+	// Opening a fresh server DB should report 32768 capacity while keeping
+	// backing allocation at 0 until outer-leaf pages are actually cached.
+	d, err := Open(serverOpts)
+	if err != nil {
+		t.Fatalf("Open(serverOpts): %v", err)
+	}
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+	stats := d.Stats()
+	if got := stats["treedb.process.read_path.outer_leaf.cache.capacity"]; got != "32768" {
+		t.Fatalf("outer_leaf.cache.capacity=%q, want 32768", got)
+	}
+	if got := stats["treedb.process.read_path.outer_leaf.cache.backing_bytes"]; got != "0" {
+		t.Fatalf("fresh server DB outer_leaf.cache.backing_bytes=%q, want 0", got)
 	}
 }

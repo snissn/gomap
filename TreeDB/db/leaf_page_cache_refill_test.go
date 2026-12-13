@@ -23,14 +23,14 @@ func TestLeafPageReadCacheNoAllocRefillColdDeclines(t *testing.T) {
 	}); n != 0 {
 		t.Fatalf("cold refusal allocated %g objects", n)
 	}
-	if admitted || cache.slots[0].data != nil || cache.slots[0].valid || cache.slots[0].keyFP.Load() != 0 || cache.slots[0].recordChecksumVerified || cache.slots[0].pageChecksumVerified.Load() {
+	if admitted || cache.ensureTable().slots[0].data != nil || cache.ensureTable().slots[0].valid || cache.ensureTable().slots[0].keyFP.Load() != 0 || cache.ensureTable().slots[0].recordChecksumVerified || cache.ensureTable().slots[0].pageChecksumVerified.Load() {
 		t.Fatal("cold refusal mutated page ownership or verification")
 	}
 	if stats := cache.stats(); stats.Entries != 0 || stats.Stores != 0 || stats.ReadMissAdmissionStores != 0 || stats.ReadMissAdmissionSkips == 0 || stats.ReadMissAdmissionLockSkips != 0 {
 		t.Fatalf("cold refusal changed store accounting: %+v", stats)
 	}
 	// Exercise the capacity fence even when a selected slot has stale metadata.
-	slot := &cache.slots[0]
+	slot := &cache.ensureTable().slots[0]
 	slot.data = make([]byte, 32)
 	copy(slot.data, leaf)
 	slot.key = newLeafPageReadCacheKey(ptr)
@@ -55,13 +55,13 @@ func TestLeafPageReadCacheNoAllocRefillReusesBacking(t *testing.T) {
 	if !cache.markPageChecksumVerified(old) {
 		t.Fatal("old page checksum not marked")
 	}
-	backing := &cache.slots[0].data[0]
+	backing := &cache.ensureTable().slots[0].data[0]
 	if cache.storeReadMissNoAlloc(next, nextPage, true) || !cache.storeReadMissNoAlloc(next, nextPage, true) {
 		t.Fatal("refill did not preserve repeated-miss probation")
 	}
 	var dst [page.PageSize]byte
 	got, used, state, hit := cache.getToWithRecordPolicy(next, dst[:0], true)
-	if !hit || !used || !state.RecordChecksumVerified || state.PageChecksumVerified || !bytes.Equal(got, nextPage) || &cache.slots[0].data[0] != backing {
+	if !hit || !used || !state.RecordChecksumVerified || state.PageChecksumVerified || !bytes.Equal(got, nextPage) || &cache.ensureTable().slots[0].data[0] != backing {
 		t.Fatalf("refill changed backing or verification state: hit=%t used=%t state=%+v", hit, used, state)
 	}
 	nextPage[0] ^= 1
@@ -88,7 +88,7 @@ func TestLeafPageReadCacheNoAllocRefillReusesBacking(t *testing.T) {
 	}); n != 0 || failed {
 		t.Fatalf("warm replacement allocated %g objects or declined=%t", n, failed)
 	}
-	if &cache.slots[0].data[0] != backing {
+	if &cache.ensureTable().slots[0].data[0] != backing {
 		t.Fatal("warm replacement changed backing")
 	}
 	cache.disabled.Store(true)
@@ -166,7 +166,7 @@ func TestSnapshotStoreVerifiedCachedLeafPageIdentityAndState(t *testing.T) {
 	other.Offset++
 	cache.storeWithRecordChecksumState(other, leaf, true)
 	cache.markPageChecksumVerified(other)
-	backing := &cache.slots[0].data[0]
+	backing := &cache.ensureTable().slots[0].data[0]
 	wrong := identity
 	wrong.Generation++
 	if err := s.StoreVerifiedCachedLeafPage(ptr, inspected, wrong, leaf); !errors.Is(err, rootpublication.ErrResourceConflict) {
@@ -185,7 +185,7 @@ func TestSnapshotStoreVerifiedCachedLeafPageIdentityAndState(t *testing.T) {
 	}
 	var dst [page.PageSize]byte
 	got, hit, err := s.CopyVerifiedCachedLeafPage(ptr, inspected, identity, dst[:0])
-	if err != nil || !hit || !bytes.Equal(got, leaf) || &cache.slots[0].data[0] != backing || cache.slots[0].pageChecksumVerified.Load() {
+	if err != nil || !hit || !bytes.Equal(got, leaf) || &cache.ensureTable().slots[0].data[0] != backing || cache.ensureTable().slots[0].pageChecksumVerified.Load() {
 		t.Fatalf("verified snapshot refill: hit=%t err=%v", hit, err)
 	}
 	// A verified-record upgrade preserves the independent page CRC state.
@@ -195,7 +195,7 @@ func TestSnapshotStoreVerifiedCachedLeafPageIdentityAndState(t *testing.T) {
 		if s.StoreVerifiedCachedLeafPage(ptr, inspected, identity, leaf) != nil {
 			failed = true
 		}
-	}); n != 0 || failed || !cache.slots[0].pageChecksumVerified.Load() {
+	}); n != 0 || failed || !cache.ensureTable().slots[0].pageChecksumVerified.Load() {
 		t.Fatalf("snapshot upgrade allocated=%g failed=%t or lost page verification", n, failed)
 	}
 	cache.disabled.Store(true)
@@ -218,7 +218,7 @@ func TestSnapshotStoreVerifiedCachedLeafPageColdAndMismatchedBytes(t *testing.T)
 		if s.StoreVerifiedCachedLeafPage(ptr, inspected, identity, leaf) != nil {
 			failed = true
 		}
-	}); n != 0 || failed || cache.slots[0].data != nil || cache.stats().Stores != 0 {
+	}); n != 0 || failed || cache.ensureTable().slots[0].data != nil || cache.stats().Stores != 0 {
 		t.Fatalf("cold snapshot refill allocated=%g failed=%t or populated backing", n, failed)
 	}
 	mismatch := append([]byte(nil), leaf...)
@@ -229,7 +229,7 @@ func TestSnapshotStoreVerifiedCachedLeafPageColdAndMismatchedBytes(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	if cache.slots[0].recordChecksumVerified || !bytes.Equal(cache.slots[0].data, mismatch) {
+	if cache.ensureTable().slots[0].recordChecksumVerified || !bytes.Equal(cache.ensureTable().slots[0].data, mismatch) {
 		t.Fatal("different cached bytes gained record verification")
 	}
 }
@@ -247,7 +247,7 @@ func TestSnapshotStoreVerifiedCachedLeafPageBorrowAndClose(t *testing.T) {
 	go func() { done <- s.StoreVerifiedCachedLeafPage(ptr, inspected, identity, leaf) }()
 	select {
 	case err := <-done:
-		if err != nil || cache.slots[0].recordChecksumVerified {
+		if err != nil || cache.ensureTable().slots[0].recordChecksumVerified {
 			t.Fatalf("borrowed same-key upgrade: %v", err)
 		}
 	case <-time.After(time.Second):
@@ -409,7 +409,7 @@ func TestLeafPageDictionaryPolicyDoesNotSynthesizeCredit(t *testing.T) {
 	if _, _, _, hit := cache.getToWithCOWPolicy(ptr, dst[:0], true, imagined); hit {
 		t.Fatal("incomparable successful policies synthesized stricter credit")
 	}
-	if cache.slots[0].cowReadPolicy != second {
+	if cache.ensureTable().slots[0].cowReadPolicy != second {
 		t.Fatal("slot did not retain one complete successful policy")
 	}
 }

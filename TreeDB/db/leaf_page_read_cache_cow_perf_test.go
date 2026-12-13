@@ -145,8 +145,12 @@ func TestAdmitVerifiedCachedLeafPageFusedConcurrentNoPolicyWindow(t *testing.T) 
 					key := newLeafPageReadCacheKey(ptrs[i])
 					keyFP := leafPageReadCacheKeyFingerprint(key)
 					bStart, bEnd := cache.bucketRange(cache.bucketIndex(key))
+					tbl := cache.table.Load()
+					if tbl == nil {
+						continue
+					}
 					for sIdx := bStart; sIdx < bEnd; sIdx++ {
-						slot := &cache.slots[sIdx]
+						slot := &tbl.slots[sIdx]
 						if slot.keyFP.Load() != keyFP {
 							continue
 						}

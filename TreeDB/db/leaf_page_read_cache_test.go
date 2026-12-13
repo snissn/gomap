@@ -822,7 +822,7 @@ func findDirectSlotCollidingLeafPagePtrsWithDistinctAdmissionLanes(t *testing.T,
 }
 
 func leafPageReadCacheDirectSlotIndex(cache *leafPageReadCache, key leafPageReadCacheKey) int {
-	return int(leafPageReadCacheHash(key) % uint64(len(cache.slots)))
+	return int(leafPageReadCacheHash(key) % uint64(cache.capacity))
 }
 
 func findBucketLeafPagePtrs(t *testing.T, cache *leafPageReadCache, bucketIndex, want int) []page.LeafLogPtr {
@@ -981,7 +981,7 @@ func TestLeafPageReadCacheVerifiedStateEvictedAndRewriteFallback(t *testing.T) {
 
 func TestLeafPageReadCacheReadMissCandidateEpochPreventsStaleAdmission(t *testing.T) {
 	cache := newLeafPageReadCache(1)
-	bucket := &cache.buckets[0]
+	bucket := &cache.ensureTable().buckets[0]
 	keyA := newLeafPageReadCacheKey(page.LeafLogPtr{FileID: 7, Offset: 128, RecordLengthHint: 4096})
 	keyB := newLeafPageReadCacheKey(page.LeafLogPtr{FileID: 9, Offset: 512, RecordLengthHint: 4096})
 	fpA := leafPageReadMissFingerprint(keyA)
@@ -1012,7 +1012,7 @@ func TestLeafPageReadCacheReadMissCandidateEpochPreventsStaleAdmission(t *testin
 
 func TestLeafPageReadCacheReadMissCandidateEpochTokenRejectsStaleCAS(t *testing.T) {
 	cache := newLeafPageReadCache(1)
-	bucket := &cache.buckets[0]
+	bucket := &cache.ensureTable().buckets[0]
 	keyA := newLeafPageReadCacheKey(page.LeafLogPtr{FileID: 11, Offset: 64, RecordLengthHint: 4096})
 	keyB := newLeafPageReadCacheKey(page.LeafLogPtr{FileID: 12, Offset: 96, RecordLengthHint: 4096})
 	fpA := leafPageReadMissFingerprint(keyA)
@@ -1059,7 +1059,7 @@ func TestLeafPageReadCacheReadMissCandidateEpochTokenRejectsStaleCAS(t *testing.
 
 func TestLeafPageReadCacheReadMissCandidateOddEpochSpinBound(t *testing.T) {
 	cache := newLeafPageReadCache(1)
-	bucket := &cache.buckets[0]
+	bucket := &cache.ensureTable().buckets[0]
 	key := newLeafPageReadCacheKey(page.LeafLogPtr{FileID: 13, Offset: 4096, RecordLengthHint: 4096})
 	fp := leafPageReadMissFingerprint(key)
 	bucket.readMissCandidateLane(fp).epoch.Store(1) // odd epoch simulates reset in progress
@@ -1254,7 +1254,7 @@ func TestLeafPageReadCacheAdaptiveWriteAdmissionSkipsWhenSlotLockContended(t *te
 	key := newLeafPageReadCacheKey(ptr)
 	// With a one-entry cache there is only one victim slot; holding it ensures the
 	// adaptive write path records a non-blocking lock skip instead of waiting.
-	slot := &cache.slots[leafPageReadCacheDirectSlotIndex(cache, key)]
+	slot := &cache.ensureTable().slots[leafPageReadCacheDirectSlotIndex(cache, key)]
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 
@@ -1304,7 +1304,7 @@ func TestLeafPageReadCacheStoreReadMissSkipsWhenSlotLockContended(t *testing.T) 
 	ptr := page.LeafLogPtr{FileID: 9, Offset: 512, RecordLengthHint: 4096}
 	leaf := bytes.Repeat([]byte{0x66}, page.PageSize)
 	key := newLeafPageReadCacheKey(ptr)
-	slot := &cache.slots[leafPageReadCacheDirectSlotIndex(cache, key)]
+	slot := &cache.ensureTable().slots[leafPageReadCacheDirectSlotIndex(cache, key)]
 
 	// First read miss only arms the admission fingerprint and should skip.
 	cache.storeReadMiss(ptr, leaf, false)
@@ -1363,11 +1363,11 @@ func TestConfiguredLeafPageReadCacheEntriesDefaultCapsRetainedBytes(t *testing.T
 	t.Setenv(LeafPageReadCacheEntriesEnvKey, "")
 
 	got := configuredLeafPageReadCacheEntries(0)
-	if got != 8192 {
-		t.Fatalf("configuredLeafPageReadCacheEntries()=%d, want 8192", got)
+	if got != 32768 {
+		t.Fatalf("configuredLeafPageReadCacheEntries()=%d, want 32768", got)
 	}
-	if got*page.PageSize != 32<<20 {
-		t.Fatalf("default leaf-page read cache data bytes=%d, want 32MiB", got*page.PageSize)
+	if got*page.PageSize != 128<<20 {
+		t.Fatalf("default leaf-page read cache data bytes=%d, want 128MiB", got*page.PageSize)
 	}
 }
 

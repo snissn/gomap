@@ -355,3 +355,201 @@ func TestIterator_BackendOnlyFastPathAvoidsViewLease(t *testing.T) {
 		}
 	}
 }
+
+func TestIterator_EmptyMemtableFastPathConcurrentWriterIsolation(t *testing.T) {
+	backend := NewMockBackend()
+	for i := 0; i < 64; i++ {
+		k := []byte(string([]byte{'k', byte('0' + i/10), byte('0' + i%10)}))
+		backend.Set(k, []byte("init"))
+	}
+
+	db, err := Open(t.TempDir(), backend, Options{
+		DisableWAL:     true,
+		AllowUnsafe:    true,
+		FlushThreshold: 1 << 20,
+		MemtableShards: 4,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	// Verify we start in the empty-memtable fast-path state.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("initial checkpoint: %v", err)
+	}
+
+	// Verify pre-existing key visibility and snapshot isolation against a
+	// subsequent write while an iterator opened via the empty-memtable fast path
+	// is still alive.
+	for _, reverse := range []bool{false, true} {
+		if err := db.Checkpoint(); err != nil {
+			t.Fatalf("checkpoint before reverse=%v: %v", reverse, err)
+		}
+		var it interface {
+			Valid() bool
+			Next()
+			Key() []byte
+			Value() []byte
+			Error() error
+			Close() error
+		}
+		if reverse {
+			it, err = db.ReverseIterator(nil, nil)
+		} else {
+			it, err = db.Iterator(nil, nil)
+		}
+		if err != nil {
+			t.Fatalf("open iterator reverse=%v: %v", reverse, err)
+		}
+		// Write a new key AFTER the iterator opened. The iterator must NOT see it.
+		lateKey := []byte("zzz_after_open")
+		if err := db.Set(lateKey, []byte("late")); err != nil {
+			_ = it.Close()
+			t.Fatalf("Set(lateKey): %v", err)
+		}
+		seen := 0
+		for it.Valid() {
+			if bytes.Equal(it.Key(), lateKey) {
+				_ = it.Close()
+				t.Fatalf("iterator (reverse=%v) saw write committed after open", reverse)
+			}
+			seen++
+			it.Next()
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			t.Fatalf("iterator error (reverse=%v): %v", reverse, err)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("iterator close (reverse=%v): %v", reverse, err)
+		}
+		if seen < 64 {
+			t.Fatalf("iterator (reverse=%v) saw %d keys, want >= 64", reverse, seen)
+		}
+		if err := db.Delete(lateKey); err != nil {
+			t.Fatalf("Delete(lateKey): %v", err)
+		}
+	}
+
+	// Concurrent writers + periodic checkpoints + concurrent forward/reverse
+	// iterators under -race. Each writer writes a paired key ("p/%04d/a" and
+	// "p/%04d/b") in a single batch; readers verify no errors, strict key order,
+	// and paired batch atomicity.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint before race phase: %v", err)
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	reportErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+		stop.Store(true)
+	}
+
+	// Writer goroutine performing atomic 2-key batches and periodic checkpoints
+	// so readers repeatedly cross the empty-memtable <-> non-empty boundary.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for seq := 0; seq < 120 && !stop.Load(); seq++ {
+			b := db.NewBatch()
+			k1 := []byte("p/" + string([]byte{byte('0' + (seq/100)%10), byte('0' + (seq/10)%10), byte('0' + seq%10)}) + "/a")
+			k2 := []byte("p/" + string([]byte{byte('0' + (seq/100)%10), byte('0' + (seq/10)%10), byte('0' + seq%10)}) + "/b")
+			val := []byte("v")
+			if err := b.Set(k1, val); err != nil {
+				_ = b.Close()
+				reportErr(err)
+				return
+			}
+			if err := b.Set(k2, val); err != nil {
+				_ = b.Close()
+				reportErr(err)
+				return
+			}
+			if err := b.Write(); err != nil {
+				_ = b.Close()
+				reportErr(err)
+				return
+			}
+			_ = b.Close()
+			if seq%10 == 0 {
+				if err := db.Checkpoint(); err != nil {
+					reportErr(err)
+					return
+				}
+			}
+		}
+		stop.Store(true)
+	}()
+
+	// Concurrent forward & reverse readers.
+	for r := 0; r < 4; r++ {
+		reverse := r%2 == 1
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				var (
+					it interface {
+						Valid() bool
+						Next()
+						Key() []byte
+						Value() []byte
+						Error() error
+						Close() error
+					}
+					err error
+				)
+				if reverse {
+					it, err = db.ReverseIterator([]byte("p/"), []byte("p0"))
+				} else {
+					it, err = db.Iterator([]byte("p/"), []byte("p0"))
+				}
+				if err != nil {
+					reportErr(err)
+					return
+				}
+				var prev []byte
+				pairCount := 0
+				for it.Valid() {
+					k := append([]byte(nil), it.Key()...)
+					if prev != nil {
+						cmp := bytes.Compare(prev, k)
+						if (!reverse && cmp >= 0) || (reverse && cmp <= 0) {
+							_ = it.Close()
+							reportErr(bytes.ErrTooLarge)
+							return
+						}
+					}
+					prev = k
+					pairCount++
+					it.Next()
+				}
+				if err := it.Error(); err != nil {
+					_ = it.Close()
+					reportErr(err)
+					return
+				}
+				if err := it.Close(); err != nil {
+					reportErr(err)
+					return
+				}
+				if pairCount%2 != 0 {
+					reportErr(bytes.ErrTooLarge)
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent iterator isolation failure: %v", err)
+	}
+}
