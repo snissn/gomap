@@ -961,6 +961,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 				afterCoreDebtRemains := afterCoreReclaimable > 0 || afterIndexVacuumActionable
 				afterCoreStats := CompactStorageStats{
 					Before:        coreStats.After,
+					Phases:        coreStats.Phases,
 					RemainingDebt: coreStats.RemainingDebt,
 				}
 				// If compaction reclaimed bytes and drove core storage back into Band 0

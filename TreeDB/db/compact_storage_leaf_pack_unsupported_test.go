@@ -381,8 +381,13 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 	}
 
 	// Create a partially-dead sealed generation (gen 1, so pack runs and hits
-	// unsupported) and a fully-dead sealed generation (gen 2) whose alternate
-	// durable fallback root is already converged past gen 2 before CompactStorage.
+	// unsupported) and a fully-dead sealed generation (gen 2). Pin gen 2 while
+	// it is still live so a pre-compaction LeafGenerationGC moves it to
+	// State == retiring, then release the snapshot. When CompactStorage acquires
+	// indexVacuumLeafGuard, retiring gen 2 is excluded from leafGenerationPins
+	// (so leaf-generation-gc marks it deleted and index-vacuum stays not_required
+	// on all platforms including Windows) while still pinned in the guard's
+	// ValueLogSet until guard release.
 	writeBatch(0, 600, 'a')
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf 1: %v", err)
@@ -391,13 +396,31 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf 2: %v", err)
 	}
+	pin := d.AcquireSnapshot()
+	if pin == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
 	writeBatch(0, 450, 'c')
 	writeBatch(1000, 1400, 'd')
 	if err := d.Checkpoint(); err != nil {
+		_ = pin.Close()
 		t.Fatalf("Checkpoint 1: %v", err)
 	}
 	if err := d.refreshDurableRootFallback(); err != nil {
+		_ = pin.Close()
 		t.Fatalf("refreshDurableRootFallback: %v", err)
+	}
+	preGC, err := d.LeafGenerationGC(context.Background(), LeafGenerationGCOptions{})
+	if err != nil {
+		_ = pin.Close()
+		t.Fatalf("pre-retire LeafGenerationGC: %v", err)
+	}
+	if preGC.GenerationsRetiring == 0 {
+		_ = pin.Close()
+		t.Fatalf("expected pinned gen 2 to transition to retiring, got %+v", preGC)
+	}
+	if err := pin.Close(); err != nil {
+		t.Fatalf("close pre-retire snapshot: %v", err)
 	}
 
 	stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{
@@ -410,13 +433,20 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 	}
 
 	sawUnsupportedPack := false
+	sawIndexVacuumNotRequired := false
 	for _, phase := range stats.Phases {
 		if strings.HasPrefix(phase.Name, "leaf-generation-pack-") && phase.Status == CompactStoragePhaseStatusUnsupported {
 			sawUnsupportedPack = true
 		}
+		if phase.Name == "index-vacuum" && phase.Status == CompactStoragePhaseStatusNotRequired {
+			sawIndexVacuumNotRequired = true
+		}
 	}
 	if !sawUnsupportedPack {
 		t.Fatalf("expected unsupported leaf-generation-pack phase, phases=%+v", stats.Phases)
+	}
+	if !sawIndexVacuumNotRequired {
+		t.Fatalf("expected index-vacuum not_required so guard release directly exercises post-guard prune, phases=%+v", stats.Phases)
 	}
 	if stats.LeafGenerationGC.GenerationsDeleted == 0 || stats.LeafGenerationGC.FilesDeleted == 0 || stats.LeafGenerationGC.BytesDeleted == 0 {
 		t.Fatalf("expected post-guard prune to credit dead leaf generation deletion, gc=%+v phases=%+v", stats.LeafGenerationGC, stats.Phases)
@@ -434,6 +464,37 @@ func TestCompactStoragePrunesDeletedLeafGenerationsAfterGuardRelease(t *testing.
 		got, err := d.Get([]byte(key))
 		if err != nil || len(got) != 220 {
 			t.Fatalf("Get(%s) after CompactStorage = (%d bytes, %v), want 220 bytes", key, len(got), err)
+		}
+	}
+
+	// Close writer and DB, reopen, and verify recovery from the pruned manifest.
+	d.SetLeafPageLog(nil)
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+	reopened, err := Open(Options{
+		Dir:                        dir,
+		IndexOuterLeavesInValueLog: true,
+		KeepRecent:                 1,
+		DisableBackgroundPrune:     true,
+	})
+	if err != nil {
+		t.Fatalf("Reopen after CompactStorage: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	reopened.mu.RLock()
+	reopenedHasDeleted := manifestHasDeletedLeafGenerationRecord(reopened.leafGenerationManifest)
+	reopened.mu.RUnlock()
+	if reopenedHasDeleted {
+		t.Fatalf("expected no deleted leaf-generation records after reopen")
+	}
+	for _, key := range []string{"k/000000", "k/000599", "k/001000", "k/001399"} {
+		got, err := reopened.Get([]byte(key))
+		if err != nil || len(got) != 220 {
+			t.Fatalf("Reopened Get(%s) = (%d bytes, %v), want 220 bytes", key, len(got), err)
 		}
 	}
 }
