@@ -9,6 +9,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Document) (wire.Document, error) {
@@ -89,17 +90,9 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
 	if len(query) == 0 {
-		emptyDoc, marshalErr := marshalDocument(bson.D{})
-		if marshalErr != nil {
-			return commandError(commandCodeBadValue, "BadValue", marshalErr.Error())
-		}
-		query = emptyDoc
+		query = emptyBSONDocument
 	}
-	itemDoc, err := marshalDocument(bson.D{{Key: "q", Value: bson.Raw(query)}, {Key: "u", Value: bson.Raw(update)}, {Key: "upsert", Value: upsert}})
-	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
-	}
-	item, err := parseMongoUpdateItem(0, itemDoc)
+	item, err := parseMongoUpdateFieldsInto(0, query, update, false, upsert, nil, nil)
 	if err != nil {
 		return mongoUpdateParseCommandError(err)
 	}
@@ -200,15 +193,41 @@ func preflightFindAndModifyUpsertResponse(item mongoUpdateItem, newImage bool, p
 	return validateFindAndModifyResponse(doc, false, true, item.id, projection, maxMessageLength)
 }
 
+func projectionIsEmpty(p compiledProjection) bool {
+	return !p.present || (p.mode == projectionNone && !p.idSpecified)
+}
+
+func findAndModifyResponseFastLen(value wire.Document, upserted bool, id bson.RawValue) int {
+	// Outer document: 4-byte length + 1-byte terminator.
+	// "lastErrorObject": 1 (type) + 15 (key) + 1 (nul) + leoLen
+	//   leoLen: 5 (doc) + 7 ("n" int32) + 18 ("updatedExisting" bool) [+ 10 + len(id.Value) ("upserted")]
+	// "value": 1 (type) + 5 (key) + 1 (nul) [+ len(value) if non-nil]
+	// "ok": 1 (type) + 2 (key) + 1 (nul) + 8 (float64) = 12
+	respLen := 5 + 17 + 30 + 7 + 12
+	if upserted {
+		respLen += 10 + len(id.Value)
+	}
+	if value != nil {
+		respLen += len(value)
+	}
+	return respLen
+}
+
 func validateFindAndModifyResponse(value wire.Document, updatedExisting, upserted bool, id bson.RawValue, projection compiledProjection, maxMessageLength int32) error {
-	response, err := marshalFindAndModifyResponse(value, updatedExisting, upserted, id, projection)
-	if err != nil {
-		return err
+	var respLen int
+	if projectionIsEmpty(projection) {
+		respLen = findAndModifyResponseFastLen(value, upserted, id)
+	} else {
+		response, err := marshalFindAndModifyResponse(value, updatedExisting, upserted, id, projection)
+		if err != nil {
+			return err
+		}
+		respLen = len(response)
 	}
 	// OP_MSG is a fixed 16-byte header, four flag bytes, one kind-0 section
 	// discriminator, and the already validated BSON response. Avoid allocating
 	// a potentially huge temporary message merely to reject it by size.
-	if wire.HeaderLen+4+1+len(response) > int(maxMessageLength) {
+	if wire.HeaderLen+4+1+respLen > int(maxMessageLength) {
 		// Keep the known pre-mutation rejection representable at the gateway's
 		// minimum response envelope as well.
 		return errors.New("findAndModify response too large")
@@ -397,22 +416,66 @@ func (s *Server) findAndModifyExisting(col *collections.Collection, item mongoUp
 		}
 		return item.selector.findAndModifyFilterExisting(col, item, newImage, projection, maxResponseLen)
 	}
-	materializer, err := storedDocumentMaterializerForCollection(col)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if materializer != nil {
-		defer materializer.Close()
+	format := normalizedMongoUpdateDocumentFormat(col)
+	var (
+		materializer *collections.StoredDocumentJSONMaterializer
+		fastPlan     rawBSONSetIncPlan
+		hasFastPlan  bool
+	)
+	if format == collections.DocumentFormatBSON {
+		fastPlan, hasFastPlan = buildRawBSONSetIncPlan(item)
+	} else {
+		materializer, err = storedDocumentMaterializerForCollection(col)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if materializer != nil {
+			defer materializer.Close()
+		}
 	}
 	matched, _, err = col.Update(item.key, func(stored []byte) ([]byte, bool, error) {
-		raw, err := storedDocumentToBSON(col, materializer, stored)
+		before = nil
+		after = nil
+		raw, err := storedDocumentToBSONWithFormat(col, format, materializer, stored)
 		if err != nil {
 			return nil, false, err
 		}
-		matched, before = true, bytes.Clone(raw)
+		matched = true
+		if !newImage {
+			before = bytes.Clone(raw)
+		}
+		if hasFastPlan {
+			updated, changed, fallback, err := applyRawBSONSetInc(stored, &fastPlan)
+			if err != nil {
+				return nil, false, err
+			}
+			if !fallback {
+				var value wire.Document
+				if newImage {
+					if changed {
+						after = wire.Document(updated)
+					} else {
+						after = bytes.Clone(raw)
+					}
+					value = after
+				} else {
+					value = before
+				}
+				if s.findAndModifyExactAdmissionHook != nil {
+					s.findAndModifyExactAdmissionHook()
+				}
+				if err := validateFindAndModifyResponse(value, true, false, bson.RawValue{}, projection, maxResponseLen); err != nil {
+					return nil, false, err
+				}
+				if !changed {
+					return nil, false, nil
+				}
+				return updated, true, nil
+			}
+		}
 		var updated wire.Document
 		var changed bool
-		if item.pureSet && normalizedMongoUpdateDocumentFormat(col) == collections.DocumentFormatBSON && item.bsonSetFieldsOK {
+		if item.pureSet && format == collections.DocumentFormatBSON && item.bsonSetFieldsOK {
 			updated, changed, err = applyBSONSetUpdate(raw, item.bsonSetFields)
 		} else if item.pureSet {
 			updated, changed, err = applySetUpdate(raw, item.updateDoc)
@@ -422,16 +485,16 @@ func (s *Server) findAndModifyExisting(col *collections.Collection, item mongoUp
 		if err != nil {
 			return nil, false, err
 		}
-		updatedKey, encoded, err := prepareInsertDocument(updated, col.MetaView().Options.DocumentFormat)
+		updatedKey, encoded, err := prepareInsertDocument(updated, format)
 		if err != nil {
 			return nil, false, err
 		}
 		if !bytes.Equal(updatedKey, item.key) {
 			return nil, false, errors.New("Mongo gateway update cannot modify _id")
 		}
-		after = bytes.Clone(updated)
 		value := before
 		if newImage {
+			after = bytes.Clone(updated)
 			value = after
 		}
 		if s.findAndModifyExactAdmissionHook != nil {
@@ -458,7 +521,42 @@ func finalizeFindAndModifyImages(before, after wire.Document, matched bool, err 
 	return before, after, matched, nil
 }
 
+func marshalFindAndModifyResponseFast(value wire.Document, updatedExisting, upserted bool, id bson.RawValue) (wire.Document, error) {
+	n := int32(0)
+	if updatedExisting || upserted {
+		n = 1
+	}
+	buf := make([]byte, 0, findAndModifyResponseFastLen(value, upserted, id))
+	idx, buf := bsoncore.AppendDocumentStart(buf)
+	var leoIdx int32
+	leoIdx, buf = bsoncore.AppendDocumentElementStart(buf, "lastErrorObject")
+	buf = bsoncore.AppendInt32Element(buf, "n", n)
+	buf = bsoncore.AppendBooleanElement(buf, "updatedExisting", updatedExisting)
+	if upserted {
+		buf = bsoncore.AppendValueElement(buf, "upserted", bsoncore.Value{Type: bsoncore.Type(id.Type), Data: id.Value})
+	}
+	var err error
+	buf, err = bsoncore.AppendDocumentEnd(buf, leoIdx)
+	if err != nil {
+		return nil, err
+	}
+	if value != nil {
+		buf = bsoncore.AppendDocumentElement(buf, "value", value)
+	} else {
+		buf = bsoncore.AppendNullElement(buf, "value")
+	}
+	buf = bsoncore.AppendDoubleElement(buf, "ok", 1.0)
+	buf, err = bsoncore.AppendDocumentEnd(buf, idx)
+	if err != nil {
+		return nil, err
+	}
+	return wire.Document(buf), nil
+}
+
 func marshalFindAndModifyResponse(value wire.Document, updatedExisting, upserted bool, id bson.RawValue, projection compiledProjection) (wire.Document, error) {
+	if projectionIsEmpty(projection) {
+		return marshalFindAndModifyResponseFast(value, updatedExisting, upserted, id)
+	}
 	var output any
 	if value != nil {
 		var err error
