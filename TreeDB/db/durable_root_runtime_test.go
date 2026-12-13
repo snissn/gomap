@@ -94,6 +94,19 @@ func TestScanCandidateExternalReferencesPreservesMultiRootAndUnregisteredRetry(t
 		// triggers registerValuePointers + rebind + retry and succeeds.
 		origSet := snap.state.ValueLogSet
 		if origSet != nil {
+			if snap.vlogPinned {
+				// Keep origSet pinned for the duration of this test so its
+				// *valuelog.File entries remain valid while snap temporarily
+				// holds the synthetic filtered set, and clear snap.vlogPinned
+				// so rebindCandidateValueLogSetWithLimitsV1 does not try to
+				// release the synthetic set back to valueLogManager.
+				defer func(s *valuelog.Set) {
+					if err := db.valueLogManager.Release(s); err != nil {
+						t.Errorf("Release origSet: %v", err)
+					}
+				}(origSet)
+				snap.vlogPinned = false
+			}
 			stateCopy := *snap.state
 			filteredFiles := make(map[uint32]*valuelog.File, len(origSet.Files))
 			for id, f := range origSet.Files {
