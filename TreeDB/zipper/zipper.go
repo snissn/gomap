@@ -2591,7 +2591,7 @@ func (z *Zipper) writeRecursive(ref page.ChildRef, ops []batch.Entry, ranges []b
 				return page.ChildRef{}, nil, fmt.Errorf("zipper: merge leaf ref=%+v count=%d ops=%d low_len=%d high_len=%d: %w", ref, oldNode.Count(), len(ops), len(low), len(high), err)
 			}
 			if cfg.rawLeaves != nil {
-				if err := cfg.rawLeaves.replacement(ref, newRef, splits); err != nil {
+				if err := recordRawLeafReplacement(cfg.rawLeaves, ref, newRef, splits); err != nil {
 					return page.ChildRef{}, nil, err
 				}
 			}
@@ -3088,7 +3088,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 	opIdx := 0
 
 	gomaxprocs := runtime.GOMAXPROCS(0)
-	useParallel := len(ranges) == 0 && shouldUseParallelInternalMerge(int(count), len(ops), gomaxprocs, maintenance, ParallelMergePressureNormal)
+	useParallel := cfg.maxParallelWorkers != 1 && len(ranges) == 0 && shouldUseParallelInternalMerge(int(count), len(ops), gomaxprocs, maintenance, ParallelMergePressureNormal)
 	if !useParallel && cfg.maxParallelWorkers > 1 && len(ranges) == 0 && !maintenance && gomaxprocs > 1 && count >= 2 {
 		// The M2 opt-in path is already gated by the read-only leaf-span plan at
 		// the DB boundary. Allow smaller internal fan-out than the legacy auto path
@@ -3184,6 +3184,47 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 	// large childWork slice.
 	if !maintenance && !useParallel {
 		firstEntry := true
+		canBatchOuterLeaves := z.outerLeavesInValueLog && cfg.leafPagePersister == nil && z.leafPageLogSupportsBatch()
+		var leafBatcher *serialLeafBatcher
+		defer func() {
+			releaseSerialLeafBatcher(leafBatcher)
+		}()
+		flushStaged := func() error {
+			if leafBatcher == nil || (leafBatcher.count == 0 && len(leafBatcher.staged) == 0) {
+				return nil
+			}
+			refs, flushErr := leafBatcher.flush(z, metrics, cfg.rawLeaves)
+			if flushErr != nil {
+				leafBatcher.resetStaged()
+				return flushErr
+			}
+			for _, entry := range leafBatcher.staged {
+				ref := entry.ref
+				if isSerialDeferredLeafRef(ref) {
+					slot := int(ref.Log.SubIndex)
+					if slot < 0 || slot >= len(refs) {
+						leafBatcher.resetStaged()
+						return fmt.Errorf("zipper: invalid deferred leaf ref slot %d (refs=%d)", slot, len(refs))
+					}
+					ref = refs[slot]
+				}
+				if entry.existing {
+					if err := appendExistingInternal(entry.sourceIndex, entry.key, ref, firstEntry); err != nil {
+						leafBatcher.resetStaged()
+						return err
+					}
+				} else {
+					if err := appendInternal(entry.key, ref, firstEntry); err != nil {
+						leafBatcher.resetStaged()
+						return err
+					}
+				}
+				firstEntry = false
+			}
+			leafBatcher.resetStaged()
+			return nil
+		}
+
 		var curKey []byte
 		var curChild page.ChildRef
 		if count > 0 {
@@ -3230,34 +3271,71 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 			childLowKey := childLowKeyForOps(lowKey, childOps)
 			childRanges := deleteRangesForSpan(ranges, childLowKey, childHigh)
 
-			newChildRef := curChild
-			var childSplits []Split
-			if len(childOps) > 0 || len(childRanges) > 0 {
-				newChildRef, childSplits, err = z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, childLowKey, childHigh, retired, scratch, false, cfg)
-				if err != nil {
-					return page.ChildRef{}, nil, err
-				}
-			}
-
 			if len(childOps) == 0 && len(childRanges) == 0 {
-				if err := appendExistingInternal(i, lowKey, newChildRef, firstEntry); err != nil {
-					return page.ChildRef{}, nil, err
+				if leafBatcher != nil && (leafBatcher.count > 0 || len(leafBatcher.staged) > 0) {
+					leafBatcher.staged = append(leafBatcher.staged, serialStagedInternalEntry{
+						key:         lowKey,
+						ref:         curChild,
+						sourceIndex: i,
+						existing:    true,
+					})
+				} else {
+					if err := appendExistingInternal(i, lowKey, curChild, firstEntry); err != nil {
+						return page.ChildRef{}, nil, err
+					}
+					firstEntry = false
+				}
+			} else if canBatchOuterLeaves && curChild.Kind == page.ChildRefLeafLog {
+				if leafBatcher == nil {
+					leafBatcher = acquireSerialLeafBatcher()
+				}
+				if leafBatcher.count >= serialLeafBatchFlushThreshold {
+					if err := flushStaged(); err != nil {
+						return page.ChildRef{}, nil, err
+					}
+				}
+				childCfg := cfg
+				childCfg.leafPagePersister = leafBatcher
+				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, childLowKey, childHigh, retired, scratch, false, childCfg)
+				if writeErr != nil {
+					return page.ChildRef{}, nil, writeErr
+				}
+				leafBatcher.staged = append(leafBatcher.staged, serialStagedInternalEntry{
+					key: childLowKey,
+					ref: newChildRef,
+				})
+				for _, s := range childSplits {
+					leafBatcher.staged = append(leafBatcher.staged, serialStagedInternalEntry{
+						key: s.Key,
+						ref: s.Ref,
+					})
 				}
 			} else {
+				if err := flushStaged(); err != nil {
+					return page.ChildRef{}, nil, err
+				}
+				newChildRef, childSplits, writeErr := z.writeRecursive(curChild, childOps, childRanges, maintenance, budget, metrics, childLowKey, childHigh, retired, scratch, false, cfg)
+				if writeErr != nil {
+					return page.ChildRef{}, nil, writeErr
+				}
 				if err := appendInternal(childLowKey, newChildRef, firstEntry); err != nil {
 					return page.ChildRef{}, nil, err
 				}
-			}
-			firstEntry = false
-			for _, s := range childSplits {
-				if err := appendInternal(s.Key, s.Ref, firstEntry); err != nil {
-					return page.ChildRef{}, nil, err
-				}
 				firstEntry = false
+				for _, s := range childSplits {
+					if err := appendInternal(s.Key, s.Ref, firstEntry); err != nil {
+						return page.ChildRef{}, nil, err
+					}
+					firstEntry = false
+				}
 			}
 
 			curKey = nextKey
 			curChild = nextChild
+		}
+
+		if err := flushStaged(); err != nil {
+			return page.ChildRef{}, nil, err
 		}
 
 		if target != builder {
@@ -3475,9 +3553,65 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 			}
 		}
 	} else {
+		canBatchOuterLeaves := z.outerLeavesInValueLog && cfg.leafPagePersister == nil && z.leafPageLogSupportsBatch()
+		var leafBatcher *serialLeafBatcher
+		defer func() {
+			releaseSerialLeafBatcher(leafBatcher)
+		}()
+		batchStartIdx := 0
+		flushChildrenBatch := func(endIdx int) error {
+			if leafBatcher == nil || leafBatcher.count == 0 {
+				batchStartIdx = endIdx
+				return nil
+			}
+			refs, flushErr := leafBatcher.flush(z, metrics, cfg.rawLeaves)
+			if flushErr != nil {
+				return flushErr
+			}
+			for idx := batchStartIdx; idx < endIdx; idx++ {
+				if len(children[idx].ops) == 0 {
+					continue
+				}
+				if isSerialDeferredLeafRef(children[idx].newChild) {
+					slot := int(children[idx].newChild.Log.SubIndex)
+					if slot < 0 || slot >= len(refs) {
+						return fmt.Errorf("zipper: invalid deferred leaf ref slot %d (refs=%d)", slot, len(refs))
+					}
+					children[idx].newChild = refs[slot]
+				}
+				for sIdx := range children[idx].splits {
+					if isSerialDeferredLeafRef(children[idx].splits[sIdx].Ref) {
+						slot := int(children[idx].splits[sIdx].Ref.Log.SubIndex)
+						if slot < 0 || slot >= len(refs) {
+							return fmt.Errorf("zipper: invalid deferred split leaf ref slot %d (refs=%d)", slot, len(refs))
+						}
+						children[idx].splits[sIdx].Ref = refs[slot]
+					}
+				}
+			}
+			batchStartIdx = endIdx
+			return nil
+		}
 		for i := range children {
 			if len(children[i].ops) > 0 {
-				ncID, cs, err := z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, metrics, children[i].low, children[i].high, retired, scratch, false, cfg)
+				childCfg := cfg
+				if canBatchOuterLeaves && children[i].child.Kind == page.ChildRefLeafLog {
+					if leafBatcher == nil {
+						leafBatcher = acquireSerialLeafBatcher()
+						batchStartIdx = i
+					}
+					if leafBatcher.count >= serialLeafBatchFlushThreshold {
+						if err := flushChildrenBatch(i); err != nil {
+							return page.ChildRef{}, nil, err
+						}
+					}
+					childCfg.leafPagePersister = leafBatcher
+				} else if leafBatcher != nil && leafBatcher.count > 0 {
+					if err := flushChildrenBatch(i); err != nil {
+						return page.ChildRef{}, nil, err
+					}
+				}
+				ncID, cs, err := z.writeRecursive(children[i].child, children[i].ops, nil, maintenance, budget, metrics, children[i].low, children[i].high, retired, scratch, false, childCfg)
 				if err != nil {
 					return page.ChildRef{}, nil, err
 				}
@@ -3486,6 +3620,9 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 			} else {
 				children[i].newChild = children[i].child
 			}
+		}
+		if err := flushChildrenBatch(len(children)); err != nil {
+			return page.ChildRef{}, nil, err
 		}
 	}
 
