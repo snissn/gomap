@@ -328,6 +328,8 @@ type CommandJournal struct {
 	lane                        int
 	segmentSeq                  uint64
 	activeSegmentMaxLSN         uint64
+	activeSummary               activeSegmentSummaryTracker
+	sealedSummaries             sealedCommandWALSummaryCache
 	cleanupEpoch                uint64
 	namespaceGeneration         uint64
 	segmentTargetBytes          int64
@@ -484,6 +486,8 @@ func openCommandJournalWithOwner(
 		activeSegmentMaxLSN = scannedMaxLSN
 	}
 	initialCapacity := min(int64(fixedWALDefaultCapacity), budget)
+	_, preOpenStatErr := os.Stat(path)
+	initialInProcess := errors.Is(preOpenStatErr, os.ErrNotExist) && activeSegmentMaxLSN == 0
 	writer, err := NewWriterWithOptions(path, Options{
 		fixedCapacity:                   initialCapacity,
 		productionMediumPolicy:          productionMediumPolicy,
@@ -532,6 +536,7 @@ func openCommandJournalWithOwner(
 		stableResourcePins:     rootpublication.NewIdentityPinRegistry(),
 	}
 	writer.journalFileSync = &journal.fileSync
+	journal.activeSummary.reset(initialInProcess)
 	journal.syncAdvisoryActiveBytesLocked()
 	return journal, nil
 }
@@ -916,6 +921,7 @@ func (j *CommandJournal) rotateActiveSegmentLockedObserved(syncCurrent, observe 
 		return j.writer.poisonCommandBuffer(err)
 	}
 	defer func() { retErr = errors.Join(retErr, j.disposeFixedWALAheadLocked(ahead)) }()
+	closedSeq := j.segmentSeq
 	closedBytes := j.writer.ActiveBytes()
 	outcome, rotateErr := j.writer.rotateToWithSyncObservedAhead(nextPath, syncCurrent, j.root, observe, ahead)
 	if !outcome.Installed {
@@ -926,6 +932,18 @@ func (j *CommandJournal) rotateActiveSegmentLockedObserved(syncCurrent, observe 
 		}
 		return rotateErr
 	}
+	if outcome.ClosedValid {
+		j.publishSealedSummaryLocked(
+			closedSeq,
+			outcome.ClosedIdentity,
+			outcome.ClosedFileSize,
+			outcome.ClosedModTime,
+			outcome.ClosedLogicalSize,
+			outcome.ClosedFixed,
+			outcome.ClosedEmptyFixed,
+		)
+	}
+	j.activeSummary.reset(true)
 	stableParent, stableParentErr := captureStableCommandWALParent(j.walDir, j.writer.f)
 	oldStableParent := j.stableParent
 	j.stableParent = stableParent
@@ -1163,6 +1181,7 @@ func (j *CommandJournal) recordAppendedLSNLocked(lsn uint64) {
 	if lsn > j.activeSegmentMaxLSN {
 		j.activeSegmentMaxLSN = lsn
 	}
+	j.activeSummary.recordLSN(lsn)
 	j.cleanupEpoch++
 	j.syncAdvisoryActiveBytesLocked()
 }
@@ -1415,6 +1434,17 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	}
 	closedBytes := j.writer.ActiveBytes()
 	old := j.writer.f
+	closedSummaryID, closedSummaryIDErr := rootpublication.StableIdentityFromFile(old)
+	closedSummaryInfo, closedSummaryStatErr := old.Stat()
+	closedSummaryFixed := j.writer.fixed != nil
+	closedSummaryLogical := closedBytes
+	closedSummaryEmptyFixed := false
+	if j.writer.fixed != nil {
+		closedSummaryLogical = j.writer.fixed.logical
+		closedSummaryEmptyFixed = j.writer.fixed.logical == 0 && j.writer.fixed.physical == fixedWALHeaderSize
+	} else if closedSummaryStatErr == nil {
+		closedSummaryLogical = closedSummaryInfo.Size()
+	}
 	if err := j.writer.closeRotatedResource(old); err != nil {
 		if deferredSharedDup != nil {
 			_ = deferredSharedDup.Close()
@@ -1463,6 +1493,18 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 		j.capturedFile = nil
 	}
 	j.activeSegmentMaxLSN = 0
+	if closedSummaryIDErr == nil && closedSummaryStatErr == nil {
+		j.publishSealedSummaryLocked(
+			closedSeq,
+			closedSummaryID,
+			closedSummaryInfo.Size(),
+			closedSummaryInfo.ModTime(),
+			closedSummaryLogical,
+			closedSummaryFixed,
+			closedSummaryEmptyFixed,
+		)
+	}
+	j.activeSummary.reset(true)
 	j.namespaceGeneration++
 	j.cleanupEpoch++
 	j.syncAdvisoryActiveBytesLocked()
@@ -2940,6 +2982,7 @@ func (j *CommandJournal) Close() error {
 	}
 	closeErrs = append(closeErrs, j.fixedAheadErr, j.fileSync.err())
 	j.fixedAhead = nil
+	j.sealedSummaries.clear()
 	j.closeErr = errors.Join(closeErrs...)
 	j.closed = true
 	j.syncCond.Broadcast()

@@ -162,6 +162,7 @@ func writeCommandWALStatsZeroCounters(stats map[string]string) {
 	stats["treedb.command_wal.cleanup.scan.ns_total"] = "0"
 	stats["treedb.command_wal.cleanup.scanned_bytes_total"] = "0"
 	stats["treedb.command_wal.cleanup.scanned_frames_total"] = "0"
+	stats["treedb.command_wal.cleanup.cached_summary_hits_total"] = "0"
 	stats["treedb.command_wal.cleanup.ns_total"] = "0"
 	stats["treedb.command_wal.cleanup.proof.count_total"] = "0"
 	stats["treedb.command_wal.cleanup.proof.ns_total"] = "0"
@@ -261,6 +262,7 @@ func writeCommandWALLifecycleStats(stats map[string]string, db *DB) {
 	stats["treedb.command_wal.cleanup.scan.ns_total"] = fmt.Sprintf("%d", db.commandWALCleanupScanNs.Load())
 	stats["treedb.command_wal.cleanup.scanned_bytes_total"] = fmt.Sprintf("%d", db.commandWALCleanupScanBytes.Load())
 	stats["treedb.command_wal.cleanup.scanned_frames_total"] = fmt.Sprintf("%d", db.commandWALCleanupScanFrames.Load())
+	stats["treedb.command_wal.cleanup.cached_summary_hits_total"] = fmt.Sprintf("%d", db.commandWALCleanupCachedSummaryHits.Load())
 	stats["treedb.command_wal.cleanup.ns_total"] = fmt.Sprintf("%d", db.commandWALCleanupNs.Load())
 	stats["treedb.command_wal.cleanup.proof.count_total"] = fmt.Sprintf("%d", db.commandWALCleanupProofs.Load())
 	stats["treedb.command_wal.cleanup.proof.ns_total"] = fmt.Sprintf("%d", db.commandWALCleanupProofNs.Load())

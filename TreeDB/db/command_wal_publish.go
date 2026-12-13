@@ -1028,15 +1028,17 @@ func scanCommandWALSegmentsForCleanupProof(dir string, cleanupThrough uint64, du
 }
 
 type commandWALCleanupScan struct {
-	capturedJournal    *commitlog.CommandJournalCleanupSnapshot
-	options            commandWALSegmentScanOptions
-	maxSegmentBytes    int64
-	cipher             *crypto.FrameCipher
-	beforeSegment      func(string)
-	decisions          []commandWALSegmentCleanupDecision
-	lineageErr         error
-	hardErr            error
-	closedStreamBuffer *commitlog.CleanupReadBuffer
+	capturedJournal     *commitlog.CommandJournalCleanupSnapshot
+	options             commandWALSegmentScanOptions
+	maxSegmentBytes     int64
+	cipher              *crypto.FrameCipher
+	beforeSegment       func(string)
+	lookupSealedSummary func(lane int, seq uint64, identity rootpublication.StableIdentity, fileSize int64) (commitlog.SealedCommandWALSegmentSummary, bool)
+	cachedSummaryHits   uint64
+	decisions           []commandWALSegmentCleanupDecision
+	lineageErr          error
+	hardErr             error
+	closedStreamBuffer  *commitlog.CleanupReadBuffer
 }
 
 func newCommandWALCleanupScan(cleanupThrough, durableWALLSN uint64, maxSegmentBytes int64, beforeSegment func(string), captured *commitlog.CommandJournalCleanupSnapshot) *commandWALCleanupScan {
@@ -1076,11 +1078,12 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 		workers = len(cmdSegments)
 	}
 	type segResult struct {
-		decision    commandWALSegmentCleanupDecision
-		hasDecision bool
-		hardErr     error
-		lineageErr  error
-		seenLSNs    *commandWALSeenLSNSet
+		decision          commandWALSegmentCleanupDecision
+		hasDecision       bool
+		cachedSummaryHits uint64
+		hardErr           error
+		lineageErr        error
+		seenLSNs          *commandWALSeenLSNSet
 	}
 	results := make([]segResult, len(cmdSegments))
 	var wg sync.WaitGroup
@@ -1101,11 +1104,12 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 				seg := cmdSegments[idx]
 				active := seg.seq == activeByLane[seg.lane]
 				local := commandWALCleanupScan{
-					maxSegmentBytes:    s.maxSegmentBytes,
-					options:            s.options,
-					capturedJournal:    s.capturedJournal,
-					closedStreamBuffer: workerBuf,
-					cipher:             s.cipher,
+					maxSegmentBytes:     s.maxSegmentBytes,
+					options:             s.options,
+					capturedJournal:     s.capturedJournal,
+					closedStreamBuffer:  workerBuf,
+					cipher:              s.cipher,
+					lookupSealedSummary: s.lookupSealedSummary,
 				}
 				if s.options.seenLSNs != nil {
 					local.options.seenLSNs = new(commandWALSeenLSNSet)
@@ -1114,9 +1118,10 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 					local.hardErr = errors.Join(local.hardErr, err)
 				}
 				res := segResult{
-					hardErr:    local.hardErr,
-					lineageErr: local.lineageErr,
-					seenLSNs:   local.options.seenLSNs,
+					cachedSummaryHits: local.cachedSummaryHits,
+					hardErr:           local.hardErr,
+					lineageErr:        local.lineageErr,
+					seenLSNs:          local.options.seenLSNs,
 				}
 				if len(local.decisions) == 1 {
 					res.decision = local.decisions[0]
@@ -1132,6 +1137,7 @@ func (s *commandWALCleanupScan) scanLockedDirectory(dir string) error {
 		if res.hasDecision {
 			s.decisions = append(s.decisions, res.decision)
 		}
+		s.cachedSummaryHits += res.cachedSummaryHits
 		if res.hardErr != nil {
 			s.hardErr = errors.Join(s.hardErr, res.hardErr)
 		}
@@ -1175,6 +1181,12 @@ func (s *commandWALCleanupScan) scanFile(seg logSegment, file *os.File, active b
 	if expected != nil && !rootpublication.SamePhysicalIdentity(identity, *expected) {
 		s.hardErr = errors.Join(s.hardErr, fmt.Errorf("%w: active command WAL segment identity changed: %s", ErrRecoveryRequired, filepath.Base(seg.path)))
 		return false
+	}
+	if !active && s.lookupSealedSummary != nil && s.cipher == nil && s.beforeSegment == nil {
+		if summary, ok := s.lookupSealedSummary(seg.lane, seg.seq, identity, info.Size()); ok &&
+			summary.ContiguousLSNs && (summary.Fixed || summary.ModTime.IsZero() || info.ModTime().Equal(summary.ModTime)) {
+			return s.applyCachedSummary(seg, file, info, identity, summary)
+		}
 	}
 	readBuffer := s.closedStreamBuffer
 	if active {
@@ -1221,6 +1233,49 @@ func (s *commandWALCleanupScan) scanFile(seg logSegment, file *os.File, active b
 	if decision.Covered && !decision.Active {
 		// A rotation since proof capture can leave a sealed, covered file in
 		// the protected suffix. Validate it as sealed, then release its reader.
+		if s.capturedJournal != nil && decision.protectedByCapture(s.capturedJournal) {
+			decision.Active = true
+		} else {
+			decision.file = file
+		}
+	}
+	s.decisions = append(s.decisions, decision)
+	return decision.file != nil
+}
+
+func (s *commandWALCleanupScan) applyCachedSummary(
+	seg logSegment,
+	file *os.File,
+	info os.FileInfo,
+	identity rootpublication.StableIdentity,
+	summary commitlog.SealedCommandWALSegmentSummary,
+) bool {
+	s.cachedSummaryHits++
+	if s.options.seenLSNs != nil && summary.Frames > 0 && summary.MinLSN > 0 && summary.MaxLSN >= summary.MinLSN {
+		first := summary.MinLSN
+		last := summary.MaxLSN
+		if s.options.seenLSNAppliedLSN != 0 && first <= s.options.seenLSNAppliedLSN {
+			first = s.options.seenLSNAppliedLSN + 1
+		}
+		if s.options.seenLSNMax != 0 && last > s.options.seenLSNMax {
+			last = s.options.seenLSNMax
+		}
+		if first <= last {
+			if _, ok := s.options.seenLSNs.addRange(first, last); !ok {
+				s.lineageErr = errors.Join(s.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(seg.path), commitlog.ErrCommandWALDuplicateLSN))
+			}
+		}
+	}
+	if !summary.Typed && !summary.EmptyFixed {
+		return false
+	}
+	decision := commandWALSegmentCleanupDecision{
+		Path: seg.path, Size: info.Size(), LogicalSize: summary.LogicalSize,
+		ScannedBytes: 0, Frames: summary.Frames, MinLSN: summary.MinLSN, MaxLSN: summary.MaxLSN,
+		Active: false, identity: identity, lane: seg.lane, seq: seg.seq, generationKnown: true,
+	}
+	decision.Covered = summary.MaxLSN <= s.options.seenLSNAppliedLSN
+	if decision.Covered {
 		if s.capturedJournal != nil && decision.protectedByCapture(s.capturedJournal) {
 			decision.Active = true
 		} else {
