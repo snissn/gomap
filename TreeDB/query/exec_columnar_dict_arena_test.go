@@ -442,6 +442,43 @@ func TestSameDictLocalGroupTable_BudgetPreCheck(t *testing.T) {
 	if len(local.keyHashes) != 0 || len(local.keyArena) != 0 {
 		t.Fatalf("oversized local key mutated table: keys=%d arenaLen=%d", len(local.keyHashes), len(local.keyArena))
 	}
+
+	// Verify combined (local + worker tbl) memory is enforced during flush (both with and without sharedMem).
+	bigDictVal := bytes.Repeat([]byte("a"), 600*1024)
+	batch := &collections.ProjectedColumnBatch{
+		Rows: 1,
+		Columns: []collections.ProjectedColumnSlice{{
+			Kind:      collections.ProjectedColumnString,
+			DictBytes: [][]byte{bigDictVal},
+			DictCodes: []int64{0},
+		}},
+	}
+	plan := columnarDictEvalPlan{
+		keyKind:     dictEvalKeyRegexpReplace,
+		keySlot:     0,
+		keyExpr:     &CompiledExpr{fastURLHostExtract: true},
+		sameColOnly: true,
+		aggs:        []dictEvalAggSpec{{op: AggCountStar, kind: dictEvalAggCountStar}},
+	}
+	for _, useShared := range []bool{false, true} {
+		var shared atomic.Int64
+		var sharedPtr *atomic.Int64
+		if useShared {
+			sharedPtr = &shared
+		}
+		scr := AcquireExecutorScratch(0)
+		scr.GroupKeys = make([]Value, 1)
+		t2, err := newArenaGroupTable(1, aggSpecs, NullSemanticsSQL, &scr.Bytes, &scr.Values, 1<<20, sharedPtr)
+		if err != nil {
+			scr.Release()
+			t.Fatalf("newArenaGroupTable (shared=%v): %v", useShared, err)
+		}
+		_, err = accumulateSameDictColPart(context.Background(), batch, plan, false, nil, t2, scr)
+		scr.Release()
+		if !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("flush combined budget (shared=%v): got err=%v want ErrMemoryLimitExceeded", useShared, err)
+		}
+	}
 }
 
 func BenchmarkDictEvalSameDictRegexpCollapse(b *testing.B) {

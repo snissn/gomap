@@ -1471,13 +1471,34 @@ func accumulateSameDictColPart(
 		}
 
 		// Flush unique per-part output groups into worker's arenaGroupTable.
+		// Keep local workspace bytes reserved against the query memory budget
+		// throughout the flush so combined (tbl + local) memory never exceeds maxMemBytes.
+		localBytes := local.approxBytes()
+		if tbl.maxMemBytes > 0 && tbl.sharedMem != nil && localBytes > 0 {
+			if tbl.sharedMem.Add(localBytes) > tbl.maxMemBytes {
+				tbl.sharedMem.Add(-localBytes)
+				return true, ErrMemoryLimitExceeded
+			}
+			defer tbl.sharedMem.Add(-localBytes)
+		}
+		// When sharedMem == nil, tbl.checkMemory only sees tbl.memoryUsed(), so pass localBytes explicitly.
+		unsharedLocalBytes := int64(0)
+		if tbl.sharedMem == nil {
+			unsharedLocalBytes = localBytes
+		}
 		for gi := range local.keyHashes {
 			if gi&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return true, err
 				}
 			}
-			scratch.GroupKeys[0] = StringBytesValue(local.keyBytes(gi))
+			kb := local.keyBytes(gi)
+			if tbl.maxMemBytes > 0 {
+				if err := tbl.checkMemory(unsharedLocalBytes + int64(len(kb))); err != nil {
+					return true, err
+				}
+			}
+			scratch.GroupKeys[0] = StringBytesValue(kb)
 			entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
 			if err != nil {
 				return true, err
@@ -1495,7 +1516,13 @@ func accumulateSameDictColPart(
 						st.count += local.aggs[lBase+ai].count
 					case AggMin, AggMax:
 						if best := local.minMaxCodes[lBase+ai]; best >= 0 {
-							if err := tbl.updateAggState(st, StringBytesValue(dictColumnBytesAt(keyCol, int(best)))); err != nil {
+							raw := dictColumnBytesAt(keyCol, int(best))
+							if tbl.maxMemBytes > 0 {
+								if err := tbl.checkMemory(unsharedLocalBytes + int64(len(raw))); err != nil {
+									return true, err
+								}
+							}
+							if err := tbl.updateAggState(st, StringBytesValue(raw)); err != nil {
 								return true, err
 							}
 						}
@@ -1509,6 +1536,11 @@ func accumulateSameDictColPart(
 							return true, err
 						}
 					}
+				}
+			}
+			if tbl.maxMemBytes > 0 && unsharedLocalBytes > 0 {
+				if err := tbl.checkMemory(unsharedLocalBytes); err != nil {
+					return true, err
 				}
 			}
 			if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
