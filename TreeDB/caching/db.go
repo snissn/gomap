@@ -39375,182 +39375,6 @@ func batchShardFirstLast(entries []batch.Entry, shardIdxs []int, shardIndex int)
 	return first, last
 }
 
-func (b *Batch) canApplySmallSelectedSortedShard(shardCounts []int, allowBatchArenaBorrow, allowStableViewValueBorrow bool) bool {
-	if b == nil || b.db == nil || !b.streamEligible || len(b.entries) == 0 || len(b.entries) > batchSelectedSortedShardMaxEntries {
-		return false
-	}
-	activeShards := 0
-	for _, count := range shardCounts {
-		if count > 0 {
-			activeShards++
-			if activeShards > 2 {
-				// Avoid O(Shards * N) repeated scanning across many shards.
-				return false
-			}
-		}
-	}
-	for i, count := range shardCounts {
-		if count <= 0 {
-			continue
-		}
-		shard := &b.db.mutableShards[i]
-		// Iterator rotation replaces shard.mem while holding db.mu then shard.mu.
-		// This precheck takes only shard.mu, releases it before returning, and the
-		// apply phase below locks the shard and rechecks the selected interface.
-		shard.mu.Lock()
-		mem := shard.mem
-		useSteal, _ := cachedBatchWriteUseSteal(b.db, mem)
-		useSteal = allowBatchArenaBorrow && useSteal
-		eligible := false
-		if !useSteal {
-			switch {
-			case allowStableViewValueBorrow:
-				_, eligible = mem.(memtable.CopySelectedSortedBatchApplier)
-			case !allowBatchArenaBorrow:
-				_, eligible = mem.(memtable.CopySelectedSortedBatchValueCopier)
-			default:
-				_, eligible = mem.(memtable.CopySelectedSortedBatchApplier)
-			}
-		}
-		shard.mu.Unlock()
-		if !eligible {
-			return false
-		}
-	}
-	return true
-}
-
-func (b *Batch) tryApplySmallSelectedSortedShard(
-	shardCounts []int,
-	shardIdxs []int,
-	allowBatchArenaBorrow bool,
-	allowStableViewValueBorrow bool,
-	retainMainMems *[]memtable.Table,
-	retainStableViewValueMems *[]memtable.Table,
-	failMemtableApply func(error) error,
-) (bool, error) {
-	if !b.canApplySmallSelectedSortedShard(shardCounts, allowBatchArenaBorrow, allowStableViewValueBorrow) {
-		return false, nil
-	}
-	var firstStack [batchParallelStackShardCap][]byte
-	var lastStack [batchParallelStackShardCap][]byte
-	var shardFirst, shardLast [][]byte
-	if len(shardCounts) <= len(firstStack) {
-		shardFirst = firstStack[:len(shardCounts)]
-		shardLast = lastStack[:len(shardCounts)]
-	} else {
-		shardFirst = make([][]byte, len(shardCounts))
-		shardLast = make([][]byte, len(shardCounts))
-	}
-	// Compute per-shard first and last keys in a single O(N) pass.
-	for idx := range b.entries {
-		if idx >= len(shardIdxs) {
-			break
-		}
-		s := shardIdxs[idx]
-		if s < 0 || s >= len(shardFirst) {
-			continue
-		}
-		key := b.entries[idx].Key
-		if shardFirst[s] == nil {
-			shardFirst[s] = key
-		}
-		shardLast[s] = key
-	}
-	const storeInlinePtrValues = false
-	var lockedShards [2]*memShard
-	lockedCount := 0
-	for i, count := range shardCounts {
-		if count <= 0 || shardFirst[i] == nil {
-			continue
-		}
-		shard := &b.db.mutableShards[i]
-		shard.mu.Lock()
-		lockedShards[lockedCount] = shard
-		lockedCount++
-	}
-	unlockLockedShards := func() {
-		for k := lockedCount - 1; k >= 0; k-- {
-			lockedShards[k].mu.Unlock()
-		}
-		lockedCount = 0
-	}
-	for i, count := range shardCounts {
-		if count <= 0 {
-			continue
-		}
-		first, last := shardFirst[i], shardLast[i]
-		if first == nil {
-			continue
-		}
-		shard := &b.db.mutableShards[i]
-		reserveMemtableEntries(b.db, shard.mem, count)
-		applyFallback := func() error {
-			for idx, op := range b.entries {
-				if idx >= len(shardIdxs) || shardIdxs[idx] != i {
-					continue
-				}
-				if op.Type == batch.OpDelete {
-					if err := memtableBatchDelete(shard.mem, false, op.Key, op.Revision); err != nil {
-						return err
-					}
-				} else {
-					memtableBatchSet(shard.mem, false, false, storeInlinePtrValues, op)
-				}
-			}
-			return nil
-		}
-		accountPartialAndFail := func(err error) (bool, error) {
-			newBytes := shard.mem.Size()
-			b.db.noteMutableShardWrittenLocked(shard)
-			b.db.mutableBytes.Add(newBytes - shard.bytes)
-			shard.bytes = newBytes
-			unlockLockedShards()
-			return true, failMemtableApply(err)
-		}
-		if allowStableViewValueBorrow {
-			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
-			if !ok {
-				if err := applyFallback(); err != nil {
-					return accountPartialAndFail(err)
-				}
-			} else if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, true, storeInlinePtrValues, nil); borrowed {
-				*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
-			}
-		} else if !allowBatchArenaBorrow {
-			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueCopier)
-			if !ok {
-				if err := applyFallback(); err != nil {
-					return accountPartialAndFail(err)
-				}
-			} else {
-				applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, i, count, first, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
-			}
-		} else {
-			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
-			if !ok {
-				if err := applyFallback(); err != nil {
-					return accountPartialAndFail(err)
-				}
-			} else if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
-				*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
-			}
-		}
-		shard.rng.add(first)
-		if count > 1 {
-			shard.rng.add(last)
-		}
-		b.db.noteWriteSortedRun(first, last, count)
-		newBytes := shard.mem.Size()
-		delta := newBytes - shard.bytes
-		shard.bytes = newBytes
-		b.db.noteMutableShardWrittenLocked(shard)
-		b.db.mutableBytes.Add(delta)
-	}
-	unlockLockedShards()
-	return true, nil
-}
-
 func (b *Batch) appendOnlyDirectValueCopierForShard(shard *memShard) func([]byte) []byte {
 	if b == nil || shard == nil {
 		return nil
@@ -42308,19 +42132,20 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			return failMemtableApplyAfterUnlock(err)
 		}
 	} else {
-		appliedSmallSorted, err := b.tryApplySmallSelectedSortedShard(
+		appliedSmall, err := b.tryApplySmallFlatIndexedBatch(
 			shardCounts,
 			shardIdxs,
+			shardHashes,
+			allFullKeyHashes,
 			allowBatchArenaBorrow,
 			allowStableViewValueBorrow,
 			&retainMainMems,
 			&retainStableViewValueMems,
-			failMemtableApplyAfterUnlock,
 		)
 		if err != nil {
-			return err
+			return failMemtableApplyAfterUnlock(err)
 		}
-		if !appliedSmallSorted {
+		if !appliedSmall {
 			shardEntries := b.shardEntries
 			if cap(shardEntries) < shardCount {
 				if cap(shardEntries) > 0 {

@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
+	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -913,4 +915,154 @@ func TestAppendOnlyApplyCopyEntryFuncAndHasAnySortedLiveFunc(t *testing.T) {
 	if m.HasAnySortedLiveFunc(2, func(i int) []byte { return [][]byte{[]byte("k02"), []byte("k99")}[i] }) {
 		t.Fatal("unordered fallback reported tombstoned/missing keys as live")
 	}
+}
+
+func TestAppendOnlyApplyIndexedBatch(t *testing.T) {
+	t.Run("trusted-sorted-ordered-and-order-break", func(t *testing.T) {
+		m := NewAppendOnlyWithCapacity(0)
+		entries := []batchpkg.Entry{
+			{Type: batchpkg.OpPut, Key: []byte("varlen/a-01"), Value: []byte("va1"), Revision: 11},
+			{Type: batchpkg.OpPut, Key: []byte("other-shard/skip"), Value: []byte("skip"), Revision: 12},
+			{Type: batchpkg.OpPut, Key: []byte("varlen/b-02"), Value: []byte("vb2"), Revision: 13},
+			{Type: batchpkg.OpPut, Key: []byte("varlen/c-03"), Value: []byte("vc3"), ValuePtr: page.ValuePtr{FileID: 7, Offset: 42, Length: 3}, IsPtr: true, Revision: 14},
+			{Type: batchpkg.OpDelete, Key: []byte("varlen/d-04"), Revision: 15},
+		}
+		idxs := []int{0, 2, 3, 4}
+		hashes := make([]uint64, len(entries))
+		for i := range entries {
+			hashes[i] = xxhash.Sum64(entries[i].Key)
+		}
+
+		// First sorted batch on empty table keeps m.ordered == true and borrows values.
+		borrowed := m.ApplyIndexedBatch(entries, idxs, hashes, true, true, true, nil, false)
+		if !borrowed {
+			t.Fatal("expected borrowed=true for inline values with borrowValues=true")
+		}
+		if !m.ordered {
+			t.Fatal("expected m.ordered=true after strictly sorted batch on empty table")
+		}
+		if !m.HasPointerEntries() {
+			t.Fatal("expected HasPointerEntries=true after pointer entry")
+		}
+
+		// Verify skipped entry was not written.
+		if _, _, _, found := m.GetEntry([]byte("other-shard/skip")); found {
+			t.Fatal("unexpected skipped entry present in memtable")
+		}
+		// Verify inline, pointer (without inline value), tombstone, and revisions.
+		val, _, flags, rev, ok := m.GetEntryWithRevision([]byte("varlen/a-01"))
+		if !ok || flags != node.FlagInline || !bytes.Equal(val, []byte("va1")) || rev != 11 {
+			t.Fatalf("a-01 = (%q, flags=%d, rev=%d, ok=%v)", val, flags, rev, ok)
+		}
+		val, ptr, flags, rev, ok := m.GetEntryWithRevision([]byte("varlen/c-03"))
+		if !ok || flags != node.FlagPointer || val != nil || ptr != (page.ValuePtr{FileID: 7, Offset: 42, Length: 3}) || rev != 14 {
+			t.Fatalf("c-03 = (%q, ptr=%+v, flags=%d, rev=%d, ok=%v)", val, ptr, flags, rev, ok)
+		}
+		_, _, flags, rev, ok = m.GetEntryWithRevision([]byte("varlen/d-04"))
+		if !ok || flags&node.FlagTombstone == 0 || rev != 15 {
+			t.Fatalf("d-04 = (flags=%d, rev=%d, ok=%v), want tombstone rev=15", flags, rev, ok)
+		}
+
+		// Second strictly greater sorted batch stays ordered.
+		entries2 := []batchpkg.Entry{
+			{Type: batchpkg.OpPut, Key: []byte("varlen/e-05"), Value: []byte("ve5"), Revision: 21},
+			{Type: batchpkg.OpPut, Key: []byte("varlen/f-06"), Value: []byte("vf6"), ValuePtr: page.ValuePtr{FileID: 9, Offset: 100, Length: 3}, IsPtr: true, Revision: 22},
+		}
+		borrowed2 := m.ApplyIndexedBatch(entries2, []int{0, 1}, nil, false, true, false, nil, true)
+		if borrowed2 {
+			t.Fatal("expected borrowed=false when borrowValues=false")
+		}
+		if !m.ordered {
+			t.Fatal("expected m.ordered=true after strictly greater sorted batch")
+		}
+		val, ptr, flags, rev, ok = m.GetEntryWithRevision([]byte("varlen/f-06"))
+		if !ok || flags != node.FlagPointer || !bytes.Equal(val, []byte("vf6")) || ptr.FileID != 9 || rev != 22 {
+			t.Fatalf("f-06 with storeInlinePtrValues=true = (%q, ptr=%+v, flags=%d, rev=%d, ok=%v)", val, ptr, flags, rev, ok)
+		}
+
+		// Overlapping batch breaks order and updates keys via sortedRuns/hash index.
+		entries3 := []batchpkg.Entry{
+			{Type: batchpkg.OpPut, Key: []byte("varlen/b-02"), Value: []byte("vb2-updated"), Revision: 31},
+			{Type: batchpkg.OpDelete, Key: []byte("varlen/a-01"), Revision: 32},
+		}
+		hashes3 := []uint64{xxhash.Sum64(entries3[0].Key), xxhash.Sum64(entries3[1].Key)}
+		m.ApplyIndexedBatch(entries3, []int{0, 1}, hashes3, true, true, false, nil, false)
+		if m.ordered {
+			t.Fatal("expected m.ordered=false after overlapping batch")
+		}
+		val, _, flags, rev, ok = m.GetEntryWithRevision([]byte("varlen/b-02"))
+		if !ok || flags != node.FlagInline || !bytes.Equal(val, []byte("vb2-updated")) || rev != 31 {
+			t.Fatalf("b-02 updated = (%q, flags=%d, rev=%d, ok=%v)", val, flags, rev, ok)
+		}
+		_, _, flags, rev, ok = m.GetEntryWithRevision([]byte("varlen/a-01"))
+		if !ok || flags&node.FlagTombstone == 0 || rev != 32 {
+			t.Fatalf("a-01 deleted = (flags=%d, rev=%d, ok=%v)", flags, rev, ok)
+		}
+	})
+
+	t.Run("unsorted-hash-index-and-value-copier", func(t *testing.T) {
+		m := NewAppendOnlyWithCapacity(0)
+		// Force hash-index mode by exceeding appendOnlySortedRunMaxCount order breaks.
+		for i := appendOnlySortedRunMaxCount + 10; i >= 0; i-- {
+			k := []byte{byte('z'), byte(i >> 8), byte(i)}
+			m.Set(k, []byte("seed"))
+		}
+		if m.ordered || len(m.sortedRuns) != 0 {
+			t.Fatalf("expected hash-index mode (ordered=%v sortedRuns=%d)", m.ordered, len(m.sortedRuns))
+		}
+
+		srcVals := [][]byte{
+			[]byte("copied-val-0"),
+			[]byte("copied-val-1"),
+			[]byte("copied-val-2"),
+		}
+		entries := []batchpkg.Entry{
+			{Type: batchpkg.OpPut, Key: []byte("unsorted-key-ccc"), Value: srcVals[0], Revision: 101},
+			{Type: batchpkg.OpPut, Key: []byte("unsorted-key-aaa"), Value: srcVals[1], Revision: 102},
+			{Type: batchpkg.OpDelete, Key: []byte("unsorted-key-ccc"), Revision: 103},
+			{Type: batchpkg.OpPut, Key: []byte("unsorted-key-bbb"), Value: srcVals[2], Revision: 104},
+		}
+		hashes := make([]uint64, len(entries))
+		for i := range entries {
+			hashes[i] = xxhash.Sum64(entries[i].Key)
+		}
+		var arena []byte
+		copier := func(v []byte) []byte {
+			start := len(arena)
+			arena = append(arena, v...)
+			return arena[start:len(arena):len(arena)]
+		}
+		borrowed := m.ApplyIndexedBatch(entries, []int{0, 1, 2, 3}, hashes, true, false, false, copier, false)
+		if borrowed {
+			t.Fatal("expected borrowed=false when using copyValue")
+		}
+		// Mutate caller buffers to prove copyValue isolated stored values.
+		for i := range srcVals {
+			srcVals[i][0] = 'X'
+		}
+
+		val, _, flags, rev, ok := m.GetEntryWithRevisionHash([]byte("unsorted-key-aaa"), hashes[1])
+		if !ok || flags != node.FlagInline || !bytes.Equal(val, []byte("copied-val-1")) || rev != 102 {
+			t.Fatalf("aaa = (%q, flags=%d, rev=%d, ok=%v)", val, flags, rev, ok)
+		}
+		val, _, flags, rev, ok = m.GetEntryWithRevisionHash([]byte("unsorted-key-bbb"), hashes[3])
+		if !ok || flags != node.FlagInline || !bytes.Equal(val, []byte("copied-val-2")) || rev != 104 {
+			t.Fatalf("bbb = (%q, flags=%d, rev=%d, ok=%v)", val, flags, rev, ok)
+		}
+		_, _, flags, rev, ok = m.GetEntryWithRevisionHash([]byte("unsorted-key-ccc"), hashes[2])
+		if !ok || flags&node.FlagTombstone == 0 || rev != 103 {
+			t.Fatalf("ccc = (flags=%d, rev=%d, ok=%v), want tombstone rev=103", flags, rev, ok)
+		}
+	})
+
+	t.Run("borrow-false-on-delete-only", func(t *testing.T) {
+		m := NewAppendOnlyWithCapacity(0)
+		entries := []batchpkg.Entry{
+			{Type: batchpkg.OpDelete, Key: []byte("del-1"), Revision: 1},
+			{Type: batchpkg.OpDelete, Key: []byte("del-2"), Revision: 2},
+		}
+		if borrowed := m.ApplyIndexedBatch(entries, []int{0, 1}, nil, false, true, true, nil, false); borrowed {
+			t.Fatal("expected borrowed=false when no non-empty values were written")
+		}
+	})
 }

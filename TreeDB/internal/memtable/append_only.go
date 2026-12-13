@@ -2215,6 +2215,68 @@ func (m *AppendOnly) ApplyCopySortedBatchTrusted(entries []batchpkg.Entry, borro
 	return borrowedValues
 }
 
+func (m *AppendOnly) ApplyIndexedBatch(
+	entries []batchpkg.Entry,
+	idxs []int,
+	hashes []uint64,
+	hasHashes bool,
+	trustedSorted bool,
+	borrowValues bool,
+	copyValue func([]byte) []byte,
+	storeInlinePtrValues bool,
+) (borrowed bool) {
+	if m == nil || len(idxs) == 0 {
+		return false
+	}
+	m.mu.Lock()
+	m.reserveAdditionalEntriesLocked(len(idxs))
+	trustedOrdered := trustedSorted && m.canAppendTrustedSortedFirstKeyLocked(entries[idxs[0]].Key)
+	if trustedOrdered {
+		for _, idx := range idxs {
+			op := entries[idx]
+			value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+			borrowValue := false
+			if len(value) > 0 {
+				if borrowValues {
+					borrowValue = true
+					borrowed = true
+				} else if copyValue != nil {
+					if copied := copyValue(value); len(copied) == len(value) {
+						value = copied
+						borrowValue = true
+					}
+				}
+			}
+			m.appendEntryTrustedOrderedLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue)
+		}
+	} else {
+		for _, idx := range idxs {
+			op := entries[idx]
+			value, ptr, flags := appendOnlyBatchEntryPayload(op, storeInlinePtrValues)
+			borrowValue := false
+			if len(value) > 0 {
+				if borrowValues {
+					borrowValue = true
+					borrowed = true
+				} else if copyValue != nil {
+					if copied := copyValue(value); len(copied) == len(value) {
+						value = copied
+						borrowValue = true
+					}
+				}
+			}
+			var keyHash uint64
+			useHash := hasHashes && idx < len(hashes)
+			if useHash {
+				keyHash = hashes[idx]
+			}
+			m.appendEntryWithHashLocked(op.Key, value, ptr, flags, op.Revision, false, borrowValue, keyHash, useHash)
+		}
+	}
+	m.mu.Unlock()
+	return borrowed
+}
+
 func (m *AppendOnly) ApplyCopySelectedSortedBatchTrusted(entries []batchpkg.Entry, selectors []int, selector int, count int, firstKey []byte, borrowValues bool, storeInlinePtrValues bool, onKey func(key []byte)) bool {
 	if count <= 0 {
 		return false
