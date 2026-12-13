@@ -16,10 +16,10 @@ import (
 	"sync/atomic"
 
 	"github.com/minio/minlz"
+	"github.com/pierrec/lz4/v4"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
-	"github.com/snissn/lz4/v4"
 )
 
 // ColumnMetadataAggOp identifies an aggregate answerable directly from

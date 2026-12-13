@@ -20,6 +20,7 @@ import (
 
 	"github.com/buger/jsonparser"
 	"github.com/minio/minlz"
+	"github.com/pierrec/lz4/v4"
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -27,7 +28,6 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
-	"github.com/snissn/lz4/v4"
 	"github.com/tidwall/gjson"
 )
 
