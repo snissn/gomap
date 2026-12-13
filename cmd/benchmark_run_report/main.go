@@ -2255,11 +2255,15 @@ func rawTestOrder(test string) string {
 		"batch_small_seq":                       8,
 		"random_delete":                         9,
 		"random_read":                           10,
-		"random_read_parallel":                  11,
-		"random_read_parallel_acquire_snapshot": 12,
-		"random_read_batch":                     13,
-		"full_scan":                             14,
-		"prefix_scan":                           15,
+		"random_read_mixed":                     11,
+		"random_read_low_hit":                   12,
+		"random_read_miss":                      13,
+		"random_read_parallel":                  14,
+		"random_read_parallel_acquire_snapshot": 15,
+		"random_read_batch":                     16,
+		"full_scan":                             17,
+		"prefix_scan":                           18,
+		"prefix_scan_keys_only":                 19,
 	}
 	if idx, ok := order[test]; ok {
 		return fmt.Sprintf("%03d_%s", idx, test)

@@ -1,0 +1,574 @@
+package main
+
+import (
+	"bytes"
+	"math"
+	"math/rand"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/snissn/gomap/kvstore"
+)
+
+type mockRecordingDB struct {
+	name string
+
+	mu   sync.RWMutex
+	data map[string][]byte
+
+	// Phase tracking
+	writesTotal  atomic.Int64
+	overwrites   atomic.Int64
+	getHits      atomic.Int64
+	getMisses    atomic.Int64
+	iterKeyCalls atomic.Int64
+	iterValCalls atomic.Int64
+
+	// Batch API tracking
+	batchNewCount         atomic.Int64
+	batchNewWithSizeCount atomic.Int64
+	batchSetCount         atomic.Int64
+	batchSetViewCount     atomic.Int64
+	batchResetCount       atomic.Int64
+	batchCommitCount      atomic.Int64
+	batchCloseCount       atomic.Int64
+}
+
+func newMockRecordingDB(name string) *mockRecordingDB {
+	return &mockRecordingDB{
+		name: name,
+		data: make(map[string][]byte),
+	}
+}
+
+func (m *mockRecordingDB) Name() string { return m.name }
+func (m *mockRecordingDB) Close() error { return nil }
+
+func (m *mockRecordingDB) Get(key []byte) ([]byte, error) {
+	m.mu.RLock()
+	v, ok := m.data[string(key)]
+	m.mu.RUnlock()
+	if !ok {
+		m.getMisses.Add(1)
+		return nil, nil
+	}
+	m.getHits.Add(1)
+	return append([]byte(nil), v...), nil
+}
+
+func (m *mockRecordingDB) GetAppend(key, dst []byte) ([]byte, error) {
+	m.mu.RLock()
+	v, ok := m.data[string(key)]
+	m.mu.RUnlock()
+	if !ok {
+		m.getMisses.Add(1)
+		return nil, nil
+	}
+	m.getHits.Add(1)
+	return append(dst, v...), nil
+}
+
+func (m *mockRecordingDB) Set(key, value []byte) error {
+	m.mu.Lock()
+	if _, exists := m.data[string(key)]; exists {
+		m.overwrites.Add(1)
+	}
+	m.data[string(key)] = append([]byte(nil), value...)
+	m.mu.Unlock()
+	m.writesTotal.Add(1)
+	return nil
+}
+
+func (m *mockRecordingDB) Delete(key []byte) error {
+	m.mu.Lock()
+	delete(m.data, string(key))
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *mockRecordingDB) GetManyView(keys [][]byte, fn kvstore.MultiGetViewFunc) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i, k := range keys {
+		v, ok := m.data[string(k)]
+		if ok {
+			m.getHits.Add(1)
+			if err := fn(i, k, v, true); err != nil {
+				return err
+			}
+		} else {
+			m.getMisses.Add(1)
+			if err := fn(i, k, nil, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (m *mockRecordingDB) AcquireReadSnapshot() (kvstore.ReadSnapshot, error) {
+	return &mockReadSnapshot{db: m}, nil
+}
+
+type mockReadSnapshot struct {
+	db *mockRecordingDB
+}
+
+func (s *mockReadSnapshot) Get(key []byte) ([]byte, error) { return s.db.Get(key) }
+func (s *mockReadSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
+	return s.db.GetAppend(key, dst)
+}
+func (s *mockReadSnapshot) Close() error { return nil }
+
+func (m *mockRecordingDB) NewBatch() (kvstore.Batch, error) {
+	m.batchNewCount.Add(1)
+	return &mockRecordingBatch{db: m}, nil
+}
+
+func (m *mockRecordingDB) NewBatchWithSize(size int) (kvstore.Batch, error) {
+	m.batchNewWithSizeCount.Add(1)
+	return &mockRecordingBatch{db: m, ops: make([]mockBatchOp, 0, size)}, nil
+}
+
+type mockBatchOp struct {
+	key []byte
+	val []byte
+	del bool
+}
+
+type mockRecordingBatch struct {
+	db  *mockRecordingDB
+	ops []mockBatchOp
+}
+
+func (b *mockRecordingBatch) Set(key, value []byte) error {
+	b.db.batchSetCount.Add(1)
+	b.ops = append(b.ops, mockBatchOp{
+		key: append([]byte(nil), key...),
+		val: append([]byte(nil), value...),
+	})
+	return nil
+}
+
+func (b *mockRecordingBatch) SetView(key, value []byte) error {
+	b.db.batchSetViewCount.Add(1)
+	b.ops = append(b.ops, mockBatchOp{
+		key: append([]byte(nil), key...),
+		val: append([]byte(nil), value...),
+	})
+	return nil
+}
+
+func (b *mockRecordingBatch) Delete(key []byte) error {
+	b.ops = append(b.ops, mockBatchOp{
+		key: append([]byte(nil), key...),
+		del: true,
+	})
+	return nil
+}
+
+func (b *mockRecordingBatch) Reset() {
+	b.db.batchResetCount.Add(1)
+	b.ops = b.ops[:0]
+}
+
+func (b *mockRecordingBatch) Commit() error {
+	b.db.batchCommitCount.Add(1)
+	b.db.mu.Lock()
+	for _, op := range b.ops {
+		if op.del {
+			delete(b.db.data, string(op.key))
+		} else {
+			if _, exists := b.db.data[string(op.key)]; exists {
+				b.db.overwrites.Add(1)
+			}
+			b.db.data[string(op.key)] = op.val
+			b.db.writesTotal.Add(1)
+		}
+	}
+	b.db.mu.Unlock()
+	return nil
+}
+
+func (b *mockRecordingBatch) CommitSync() error { return b.Commit() }
+func (b *mockRecordingBatch) Close() error {
+	b.db.batchCloseCount.Add(1)
+	return nil
+}
+
+type mockKV struct {
+	k []byte
+	v []byte
+}
+
+type mockIterator struct {
+	db    *mockRecordingDB
+	items []mockKV
+	idx   int
+}
+
+func (it *mockIterator) Valid() bool { return it.idx >= 0 && it.idx < len(it.items) }
+func (it *mockIterator) Next()       { it.idx++ }
+func (it *mockIterator) Key() []byte {
+	it.db.iterKeyCalls.Add(1)
+	return it.items[it.idx].k
+}
+func (it *mockIterator) Value() []byte {
+	it.db.iterValCalls.Add(1)
+	return it.items[it.idx].v
+}
+func (it *mockIterator) KeyCopy(dst []byte) []byte {
+	return append(dst, it.Key()...)
+}
+func (it *mockIterator) ValueCopy(dst []byte) []byte {
+	return append(dst, it.Value()...)
+}
+func (it *mockIterator) Error() error { return nil }
+func (it *mockIterator) Close() error { return nil }
+
+func (m *mockRecordingDB) Iterator(start, end []byte) (kvstore.Iterator, error) {
+	m.mu.RLock()
+	items := make([]mockKV, 0, len(m.data))
+	for k, v := range m.data {
+		kb := []byte(k)
+		if start != nil && bytes.Compare(kb, start) < 0 {
+			continue
+		}
+		if end != nil && bytes.Compare(kb, end) >= 0 {
+			continue
+		}
+		items = append(items, mockKV{k: kb, v: v})
+	}
+	m.mu.RUnlock()
+	sort.Slice(items, func(i, j int) bool {
+		return bytes.Compare(items[i].k, items[j].k) < 0
+	})
+	return &mockIterator{db: m, items: items}, nil
+}
+
+func (m *mockRecordingDB) ReverseIterator(start, end []byte) (kvstore.Iterator, error) {
+	it, err := m.Iterator(start, end)
+	if err != nil {
+		return nil, err
+	}
+	mi := it.(*mockIterator)
+	for i, j := 0, len(mi.items)-1; i < j; i, j = i+1, j-1 {
+		mi.items[i], mi.items[j] = mi.items[j], mi.items[i]
+	}
+	return mi, nil
+}
+
+func registerMockDBForTest(t *testing.T, name string) *mockRecordingDB {
+	t.Helper()
+	mock := newMockRecordingDB(name)
+	orig := dbFactories
+	copied := make(map[string]DBFactory, len(orig)+1)
+	for k, v := range orig {
+		copied[k] = v
+	}
+	copied[name] = func(string) (kvstore.DB, error) {
+		return mock, nil
+	}
+	dbFactories = copied
+	t.Cleanup(func() {
+		dbFactories = orig
+	})
+	return mock
+}
+
+func TestReadKeyOracle_FourRegimesAndOverride(t *testing.T) {
+	const dbName = "mock_oracle_regimes"
+	registerMockDBForTest(t, dbName)
+
+	run, err := runBenchmark(BenchConfig{
+		Keys:         1000,
+		ValueSize:    64,
+		BatchSize:    200,
+		RangeQueries: 10,
+		RangeSpan:    10,
+		DBsArg:       dbName,
+		TestsArg:     "batch_random,batch_write,random_read,random_read_mixed,random_read_low_hit,random_read_miss",
+		SeedUsed:     42,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+
+	checkRegime := func(testName string, wantTarget float64, tol float64) {
+		t.Helper()
+		rep, ok := run.ReadHitReports[testName][dbName]
+		if !ok {
+			t.Fatalf("missing ReadHitReports[%q][%q]", testName, dbName)
+		}
+		if math.Abs(rep.TargetHitRate-wantTarget) > 1e-9 {
+			t.Fatalf("%s target=%v, want %v", testName, rep.TargetHitRate, wantTarget)
+		}
+		if rep.Hits+rep.Misses != 1000 {
+			t.Fatalf("%s hits+misses=%d, want 1000", testName, rep.Hits+rep.Misses)
+		}
+		if wantTarget == 1.0 && rep.Misses != 0 {
+			t.Fatalf("%s had %d misses, want 0", testName, rep.Misses)
+		}
+		if wantTarget == 0.0 && rep.Hits != 0 {
+			t.Fatalf("%s had %d hits, want 0", testName, rep.Hits)
+		}
+		if math.Abs(rep.HitRate-wantTarget) > tol {
+			t.Fatalf("%s hit_rate=%.4f (hits=%d misses=%d), want %.4f±%.4f", testName, rep.HitRate, rep.Hits, rep.Misses, wantTarget, tol)
+		}
+	}
+
+	checkRegime("random_read", 1.0, 0.0)
+	checkRegime("random_read_mixed", 0.50, 0.06)
+	checkRegime("random_read_low_hit", 0.10, 0.05)
+	checkRegime("random_read_miss", 0.0, 0.0)
+
+	// Override with -read-hit-rate=0.25 across random_read, parallel, snapshot, batch.
+	const dbOverride = "mock_oracle_override"
+	registerMockDBForTest(t, dbOverride)
+	run2, err := runBenchmark(BenchConfig{
+		Keys:           1000,
+		ValueSize:      64,
+		BatchSize:      200,
+		ReadWorkers:    2,
+		ReadHitRate:    0.25,
+		ReadHitRateSet: true,
+		DBsArg:         dbOverride,
+		TestsArg:       "batch_write,random_read,random_read_parallel,random_read_parallel_acquire_snapshot,random_read_batch",
+		SeedUsed:       99,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark override: %v", err)
+	}
+	for _, tn := range []string{"random_read", "random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch"} {
+		rep, ok := run2.ReadHitReports[tn][dbOverride]
+		if !ok {
+			t.Fatalf("missing ReadHitReports[%q][%q]", tn, dbOverride)
+		}
+		if math.Abs(rep.HitRate-0.25) > 0.06 {
+			t.Fatalf("%s override hit_rate=%.4f, want 0.25±0.06", tn, rep.HitRate)
+		}
+	}
+}
+
+func TestReadKeyOracle_MissKeyInDistributionAllShapes(t *testing.T) {
+	shapes := []string{"varlen_mixed", "varlen_wide", "hex32", "be8", "be8_prefix4"}
+	for _, shapeName := range shapes {
+		shape, err := parseBenchKeyShape(shapeName)
+		if err != nil {
+			t.Fatalf("parseBenchKeyShape(%q): %v", shapeName, err)
+		}
+
+		// 1. Dense sequential interval only: [0, 1000)
+		denseOracle := newReadKeyOracle(shape, 1000, 123)
+		denseOracle.addInterval(0, 1000)
+		liveSet := make(map[string]struct{}, 1000)
+		var minLive, maxLive []byte
+		for id := uint64(0); id < 1000; id++ {
+			k := string(shape.appendEncode(nil, id))
+			liveSet[k] = struct{}{}
+			if minLive == nil || bytes.Compare([]byte(k), minLive) < 0 {
+				minLive = []byte(k)
+			}
+			if maxLive == nil || bytes.Compare([]byte(k), maxLive) > 0 {
+				maxLive = []byte(k)
+			}
+		}
+		rng := rand.New(rand.NewSource(7))
+		distinctMisses := make(map[string]struct{})
+		for i := 0; i < 200; i++ {
+			mk := denseOracle.missKey(nil, rng)
+			if _, isLive := liveSet[string(mk)]; isLive {
+				t.Fatalf("shape=%s dense missKey collided with live key %q", shapeName, mk)
+			}
+			distinctMisses[string(mk)] = struct{}{}
+			if shape == benchKeyShapeVarlenMixed || shape == benchKeyShapeVarlenWide || shape == benchKeyShapeHex32 {
+				if mk[len(mk)-1] != '!' {
+					t.Fatalf("shape=%s dense missKey %q does not end with '!'", shapeName, mk)
+				}
+				if bytes.Compare(mk, minLive) <= 0 {
+					t.Fatalf("shape=%s dense missKey %q not > minLive %q", shapeName, mk, minLive)
+				}
+			}
+		}
+		if len(distinctMisses) < 50 {
+			t.Fatalf("shape=%s dense missKey collapsed to %d distinct keys", shapeName, len(distinctMisses))
+		}
+
+		// 2. Sparse random domain: [2000, 12000)
+		sparseOracle := newReadKeyOracle(shape, 1000, 123)
+		sparseOracle.addSparseRandom("batch_random", 2000, 10000, 1000)
+		distinctSparse := make(map[string]struct{})
+		for i := 0; i < 200; i++ {
+			mk := sparseOracle.missKey(nil, rng)
+			distinctSparse[string(mk)] = struct{}{}
+		}
+		if len(distinctSparse) < 50 {
+			t.Fatalf("shape=%s sparse missKey collapsed to %d distinct keys", shapeName, len(distinctSparse))
+		}
+	}
+}
+
+func TestKeyspaceDisjoint_BatchRandomAndBatchWrite(t *testing.T) {
+	const dbDisjoint = "mock_disjoint"
+	mockDisjoint := registerMockDBForTest(t, dbDisjoint)
+
+	// Measure unique keys from batch_random alone first.
+	const dbRandOnly = "mock_rand_only"
+	mockRandOnly := registerMockDBForTest(t, dbRandOnly)
+	if _, err := runBenchmark(BenchConfig{
+		Keys:      500,
+		ValueSize: 32,
+		BatchSize: 100,
+		DBsArg:    dbRandOnly,
+		TestsArg:  "batch_random",
+		SeedUsed:  7,
+	}); err != nil {
+		t.Fatalf("batch_random only: %v", err)
+	}
+	randUnique := len(mockRandOnly.data)
+
+	// Now run batch_random + batch_write with default disjoint keyspaces.
+	if _, err := runBenchmark(BenchConfig{
+		Keys:      500,
+		ValueSize: 32,
+		BatchSize: 100,
+		DBsArg:    dbDisjoint,
+		TestsArg:  "batch_random,batch_write",
+		SeedUsed:  7,
+	}); err != nil {
+		t.Fatalf("disjoint batch_random,batch_write: %v", err)
+	}
+	if got, want := len(mockDisjoint.data), randUnique+500; got != want {
+		t.Fatalf("disjoint total unique keys = %d, want %d (batch_random=%d + batch_write=500)", got, want, randUnique)
+	}
+}
+
+func TestPrefixScan_ReadsValuesAndKeysOnlySkipsValues(t *testing.T) {
+	const dbVal = "mock_prefix_val"
+	mockVal := registerMockDBForTest(t, dbVal)
+	if _, err := runBenchmark(BenchConfig{
+		Keys:         200,
+		ValueSize:    32,
+		BatchSize:    50,
+		RangeQueries: 10,
+		RangeSpan:    10,
+		DBsArg:       dbVal,
+		TestsArg:     "batch_write,prefix_scan",
+		SeedUsed:     1,
+	}); err != nil {
+		t.Fatalf("prefix_scan: %v", err)
+	}
+	if mockVal.iterKeyCalls.Load() == 0 {
+		t.Fatalf("prefix_scan: expected iter.Key() calls > 0")
+	}
+	if mockVal.iterValCalls.Load() != mockVal.iterKeyCalls.Load() {
+		t.Fatalf("prefix_scan: iter.Value() calls=%d != iter.Key() calls=%d", mockVal.iterValCalls.Load(), mockVal.iterKeyCalls.Load())
+	}
+
+	const dbKeysOnly = "mock_prefix_keys_only"
+	mockKeysOnly := registerMockDBForTest(t, dbKeysOnly)
+	if _, err := runBenchmark(BenchConfig{
+		Keys:         200,
+		ValueSize:    32,
+		BatchSize:    50,
+		RangeQueries: 10,
+		RangeSpan:    10,
+		DBsArg:       dbKeysOnly,
+		TestsArg:     "batch_write,prefix_scan_keys_only",
+		SeedUsed:     1,
+	}); err != nil {
+		t.Fatalf("prefix_scan_keys_only: %v", err)
+	}
+	if mockKeysOnly.iterKeyCalls.Load() == 0 {
+		t.Fatalf("prefix_scan_keys_only: expected iter.Key() calls > 0")
+	}
+	if mockKeysOnly.iterValCalls.Load() != 0 {
+		t.Fatalf("prefix_scan_keys_only: expected iter.Value() calls=0, got %d", mockKeysOnly.iterValCalls.Load())
+	}
+
+	// Verify >=200ms / >=2000 query floor when -range-queries is unset and -keys >= 100_000.
+	minQ, minDur := effectivePrefixScanFloor(BenchConfig{
+		Keys:                 100_000,
+		RangeQueries:         200,
+		RangeQueriesExplicit: false,
+	})
+	if minQ < 2000 || minDur < 200*time.Millisecond {
+		t.Fatalf("effectivePrefixScanFloor(unset, 100k) = (%d, %v), want (>=2000, >=200ms)", minQ, minDur)
+	}
+	expQ, expDur := effectivePrefixScanFloor(BenchConfig{
+		Keys:                 100_000,
+		RangeQueries:         200,
+		RangeQueriesExplicit: true,
+	})
+	if expQ != 200 || expDur != 0 {
+		t.Fatalf("effectivePrefixScanFloor(explicit, 100k) = (%d, %v), want (200, 0)", expQ, expDur)
+	}
+}
+
+func TestBatchRandom_UsesNewBatchWithSizeSetViewReset(t *testing.T) {
+	const dbName = "mock_batch_random_api"
+	mock := registerMockDBForTest(t, dbName)
+	if _, err := runBenchmark(BenchConfig{
+		Keys:      500,
+		ValueSize: 32,
+		BatchSize: 100,
+		DBsArg:    dbName,
+		TestsArg:  "batch_random",
+		SeedUsed:  1,
+	}); err != nil {
+		t.Fatalf("batch_random: %v", err)
+	}
+	if got := mock.batchNewWithSizeCount.Load(); got != 1 {
+		t.Fatalf("batch_random NewBatchWithSize calls=%d, want 1", got)
+	}
+	if got := mock.batchNewCount.Load(); got != 0 {
+		t.Fatalf("batch_random NewBatch calls=%d, want 0", got)
+	}
+	if got := mock.batchSetViewCount.Load(); got != 500 {
+		t.Fatalf("batch_random SetView calls=%d, want 500", got)
+	}
+	if got := mock.batchSetCount.Load(); got != 0 {
+		t.Fatalf("batch_random Set calls=%d, want 0", got)
+	}
+	if got := mock.batchResetCount.Load(); got != 4 {
+		t.Fatalf("batch_random Reset calls=%d, want 4", got)
+	}
+	if got := mock.batchCloseCount.Load(); got != 1 {
+		t.Fatalf("batch_random Close calls=%d, want 1", got)
+	}
+}
+
+func TestValuePattern_UniqueAndDefaultPoolSizePreserved(t *testing.T) {
+	pool, err := makeWriteValuePool(1, "repeat_tail64", 256, 0)
+	if err != nil {
+		t.Fatalf("makeWriteValuePool: %v", err)
+	}
+	if len(pool) != defaultWriteValuePoolSize {
+		t.Fatalf("poolSize=0 resolved to %d, want %d", len(pool), defaultWriteValuePoolSize)
+	}
+
+	src, err := newWriteValueSource(1, "repeat_tail64", 256, 0, true)
+	if err != nil {
+		t.Fatalf("newWriteValueSource(unique=true): %v", err)
+	}
+	seenTails := make(map[string]struct{}, 2500)
+	for i := 0; i < 2500; i++ {
+		v := src.valueFor(uint64(i), nil)
+		if len(v) != 256 {
+			t.Fatalf("valueFor(%d) len=%d, want 256", i, len(v))
+		}
+		seenTails[string(v[len(v)-64:])] = struct{}{}
+	}
+	if len(seenTails) != 2500 {
+		t.Fatalf("val-unique generated only %d distinct tails out of 2500", len(seenTails))
+	}
+
+	banner := formatValuePoolBanner("repeat_tail64", 256, 0, false, benchKeyShapeVarlenMixed)
+	if !strings.Contains(banner, "2048") || !strings.Contains(banner, "32 KiB") || !strings.Contains(banner, "entropy") {
+		t.Fatalf("unexpected value pool banner: %q", banner)
+	}
+}

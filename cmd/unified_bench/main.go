@@ -46,10 +46,13 @@ var (
 	valSize                   = flag.Int("valsize", 128, "Value size in bytes")
 	valPattern                = flag.String("val-pattern", "zero", "Value pattern for write tests (zero|repeat|repeat_tail64|ultra_compressible_repeat|highly_compressible_notail|half_repeat_half_random|medium_compressible_sparse|celestia_height_prefix_fill|random)")
 	valPoolSize               = flag.Int("val-pool-size", 0, "Number of distinct values to cycle through for -val-pattern (0=auto)")
+	valUnique                 = flag.Bool("val-unique", false, "Generate unique per-key random tails/values instead of cycling a fixed value pool")
 	batchSize                 = flag.Int("batchsize", 8000, "Size of batches")
 	writeWorkers              = flag.Int("write-workers", 1, "Number of goroutines for *_parallel write tests (default 1)")
 	readWorkers               = flag.Int("read-workers", runtime.GOMAXPROCS(0), "Number of goroutines for random_read_parallel and random_read_parallel_acquire_snapshot (default GOMAXPROCS)")
 	readRequireHit            = flag.Bool("read-require-hit", false, "Fail read benchmarks on misses and validate value length matches -valsize")
+	readHitRate               = flag.Float64("read-hit-rate", -1, "Target hit rate in [0.0, 1.0] for random_read* benchmarks (-1 = use each test's canonical target)")
+	allowCrossPhaseOverlap    = flag.Bool("allow-cross-phase-overlap", false, "Allow batch_random and batch_write key ranges to overlap (default: disjoint keyspaces)")
 	rangeQueries              = flag.Int("range-queries", 200, "number of range queries")
 	rangeSpan                 = flag.Int("range-span", 100, "number of keys per range")
 	batchDeleteRangeWidth     = flag.Int("batch-delete-range-width", 100, "batch_delete_range: affected keys per DeleteRange call")
@@ -62,7 +65,7 @@ var (
 	keysMax                   = flag.Int("keys-max", 10000000, "Maximum key count for -keyscale")
 	dbsArg                    = flag.String("dbs", "all", "Comma-separated list of DBs to run. Use 'all' for the default set.")
 	dbsExcludeArg             = flag.String("exclude-dbs", "", "Comma-separated list of DBs to exclude")
-	testArg                   = flag.String("test", "all", "Comma-separated list of tests (sequential_write,random_read,random_read_parallel,random_read_parallel_acquire_snapshot,random_read_batch,random_write,random_write_parallel,dataset_write_random,dataset_write_sorted,dataset_update_fork_choice,dataset_read_random,random_delete,full_scan,prefix_scan,batch_write,batch_write_steady,batch_random,batch_delete,batch_delete_range,update_fork_choice); aliases: write_seq->sequential_write, write_rand->random_write, write_sorted->dataset_write_sorted, write_dataset->dataset_write_random, read_rand->random_read, read_rand_parallel->random_read_parallel, read_rand_batch->random_read_batch, read_random_batch->random_read_batch, delete_rand->random_delete, scan->full_scan, range_scan->prefix_scan, batch_write_ss->batch_write_steady, batch_range_delete->batch_delete_range, delete_range->batch_delete_range, forkchoice->update_fork_choice")
+	testArg                   = flag.String("test", "all", "Comma-separated list of tests (sequential_write,random_read,random_read_mixed,random_read_low_hit,random_read_miss,random_read_parallel,random_read_parallel_acquire_snapshot,random_read_batch,random_write,random_write_parallel,dataset_write_random,dataset_write_sorted,dataset_update_fork_choice,dataset_read_random,random_delete,full_scan,prefix_scan,prefix_scan_keys_only,batch_write,batch_write_steady,batch_random,batch_delete,batch_delete_range,update_fork_choice); aliases: write_seq->sequential_write, write_rand->random_write, write_sorted->dataset_write_sorted, write_dataset->dataset_write_random, read_rand->random_read, read_rand_parallel->random_read_parallel, read_rand_batch->random_read_batch, read_random_batch->random_read_batch, delete_rand->random_delete, scan->full_scan, range_scan->prefix_scan, batch_write_ss->batch_write_steady, batch_range_delete->batch_delete_range, delete_range->batch_delete_range, forkchoice->update_fork_choice")
 	formatArg                 = flag.String("format", "table", "Output format: table or markdown")
 	suiteArg                  = flag.String("suite", "", "Named benchmark suite (e.g. readme)")
 	outDirArg                 = flag.String("outdir", "", "Write plots/results to this directory (used by -suite readme)")
@@ -150,6 +153,7 @@ type BenchConfig struct {
 	WriteWorkers              int
 	ReadWorkers               int
 	RangeQueries              int
+	RangeQueriesExplicit      bool
 	RangeSpan                 int
 	BatchDeleteRangeWidth     int
 	BatchDeleteRangesPerBatch int
@@ -157,13 +161,17 @@ type BenchConfig struct {
 	BatchDeleteRangeRefill    bool
 	ValuePattern              string
 	ValuePoolSize             int
+	ValueUnique               bool
 	// ReadRequireHit makes read benchmarks fail fast when a read misses.
 	// It is intended for correctness guardrails, not throughput reporting.
 	//
 	// When enabled, read paths assert both:
 	//   - no error (or miss) is returned
 	//   - the returned value length equals ValueSize
-	ReadRequireHit bool
+	ReadRequireHit         bool
+	ReadHitRate            float64
+	ReadHitRateSet         bool
+	AllowCrossPhaseOverlap bool
 
 	DBsArg        string
 	DBsExcludeArg string
@@ -250,6 +258,7 @@ type BenchRun struct {
 	TreeDBStats               map[string]map[string]string
 	DiskUsage                 map[string]dirDiskUsage
 	BatchDeleteRange          map[string]map[string]batchDeleteRangeReport
+	ReadHitReports            map[string]map[string]readHitReport
 	CompactionReport          map[string]dbCompactionReport
 	MemoryUsage               map[string]dbMemoryReport
 	TestAllocs                map[string]map[string]testAllocMetrics
@@ -327,6 +336,7 @@ type benchprofExportRun struct {
 	TreeDBPerf                 map[string]map[string]treeDBPerfMetrics      `json:"treedb_perf,omitempty"`
 	TreeDBStats                map[string]map[string]string                 `json:"treedb_stats,omitempty"`
 	BatchDeleteRange           map[string]map[string]batchDeleteRangeReport `json:"batch_delete_range,omitempty"`
+	ReadHitReports             map[string]map[string]readHitReport          `json:"read_hit_reports,omitempty"`
 	CompactionReport           map[string]dbCompactionReport                `json:"compaction_report,omitempty"`
 	MemoryUsage                map[string]dbMemoryReport                    `json:"memory_usage,omitempty"`
 	TestAllocs                 map[string]map[string]testAllocMetrics       `json:"test_allocs,omitempty"`
@@ -709,8 +719,15 @@ func main() {
 		}
 	} else {
 		fmt.Fprintf(os.Stderr, "Settings:    keys=%d valsize=%d batchsize=%d val_pattern=%s\n", *numKeys, *valSize, *batchSize, *valPattern)
+		if parsedShape, shapeErr := parseBenchKeyShape(*keyShapeArg); shapeErr == nil {
+			fmt.Fprintf(os.Stderr, "             %s\n", formatValuePoolBanner(*valPattern, *valSize, *valPoolSize, *valUnique, parsedShape))
+		}
 		fmt.Fprintf(os.Stderr, "             read_workers=%d\n", resolveReadWorkers(*readWorkers))
+		if isSet["read-hit-rate"] || *readHitRate >= 0 {
+			fmt.Fprintf(os.Stderr, "             read_hit_rate=%.4f\n", *readHitRate)
+		}
 		fmt.Fprintf(os.Stderr, "             key_shape=%s\n", strings.TrimSpace(*keyShapeArg))
+		fmt.Fprintf(os.Stderr, "Keyspaces:   %s\n", formatKeyspacePlanBanner(planBenchKeyspaces(*numKeys, *allowCrossPhaseOverlap), selectedTests, *numKeys, *allowCrossPhaseOverlap))
 		if *rangeQueries > 0 {
 			fmt.Fprintf(os.Stderr, "             range_queries=%d range_span=%d\n", *rangeQueries, *rangeSpan)
 		}
@@ -753,6 +770,7 @@ func main() {
 		WriteWorkers:                     *writeWorkers,
 		ReadWorkers:                      effectiveReadWorkers,
 		RangeQueries:                     *rangeQueries,
+		RangeQueriesExplicit:             isSet["range-queries"],
 		RangeSpan:                        *rangeSpan,
 		BatchDeleteRangeWidth:            effectiveBatchDeleteRangeWidth,
 		BatchDeleteRangesPerBatch:        effectiveBatchDeleteRangesPerBatch,
@@ -760,7 +778,11 @@ func main() {
 		BatchDeleteRangeRefill:           *batchDeleteRangeRefill,
 		ValuePattern:                     *valPattern,
 		ValuePoolSize:                    *valPoolSize,
+		ValueUnique:                      *valUnique,
 		ReadRequireHit:                   *readRequireHit,
+		ReadHitRate:                      *readHitRate,
+		ReadHitRateSet:                   isSet["read-hit-rate"] || *readHitRate >= 0,
+		AllowCrossPhaseOverlap:           *allowCrossPhaseOverlap,
 		DBsArg:                           *dbsArg,
 		DBsExcludeArg:                    *dbsExcludeArg,
 		TestsArg:                         *testArg,
@@ -1085,6 +1107,11 @@ func main() {
 			fmt.Println()
 			fmt.Println("Batch DeleteRange Metrics")
 			fmt.Println(details)
+		}
+		if readHits := strings.TrimSpace(renderReadHitReportsString(run.Instances, run.TestOrder, run.DisplayNames, run.ReadHitReports)); readHits != "" {
+			fmt.Println()
+			fmt.Println("Read Hit/Miss Verification")
+			fmt.Println(readHits)
 		}
 		if len(run.CheckpointDurations) > 0 {
 			fmt.Println()
@@ -1714,6 +1741,7 @@ func writeBenchprofArtifactsToPaths(jsonPath, markdownPath, executionPath string
 			TreeDBPerf:                 run.TreeDBPerf,
 			TreeDBStats:                selectedBenchprofTreeDBStats(run.TreeDBStats),
 			BatchDeleteRange:           run.BatchDeleteRange,
+			ReadHitReports:             run.ReadHitReports,
 			CompactionReport:           run.CompactionReport,
 			MemoryUsage:                run.MemoryUsage,
 			TestAllocs:                 run.TestAllocs,
@@ -2798,8 +2826,23 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	treeDBPerf := make(map[string]map[string]treeDBPerfMetrics)
 	snapshotPerfByTest := make(map[string]map[string]treeDBSnapshotPerfMetrics)
 	batchDeleteRangeReports := make(map[string]map[string]batchDeleteRangeReport)
+	readHitReports := make(map[string]map[string]readHitReport)
 	testAllocs := make(map[string]map[string]testAllocMetrics)
 	var lastTestActualOps int
+
+	keyspacePlan := planBenchKeyspaces(cfg.Keys, cfg.AllowCrossPhaseOverlap)
+	oracle := newReadKeyOracle(keyShape, cfg.Keys, cfg.SeedUsed)
+	recordReadHitReport := func(testName string, db kvstore.DB, rep readHitReport) {
+		if db == nil {
+			return
+		}
+		perDB := readHitReports[testName]
+		if perDB == nil {
+			perDB = make(map[string]readHitReport)
+			readHitReports[testName] = perDB
+		}
+		perDB[db.Name()] = rep
+	}
 
 	// dataset_write_* mirrors op-geth's Write1M when -keys=1_000_000 and -valsize=32 (32B keys).
 	datasetKeySize := 32
@@ -2857,6 +2900,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		writeValuePool     [][]byte
 		writeValuePoolErr  error
 		writeValuePoolInit bool
+		writeValSource     *writeValueSource
+		writeValSourceErr  error
+		writeValSourceInit bool
 	)
 	getWriteValuePool := func() ([][]byte, error) {
 		if writeValuePoolInit {
@@ -2865,6 +2911,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		writeValuePoolInit = true
 		writeValuePool, writeValuePoolErr = makeWriteValuePool(cfg.SeedUsed, cfg.ValuePattern, cfg.ValueSize, cfg.ValuePoolSize)
 		return writeValuePool, writeValuePoolErr
+	}
+	getWriteValueSource := func() (*writeValueSource, error) {
+		if writeValSourceInit {
+			return writeValSource, writeValSourceErr
+		}
+		writeValSourceInit = true
+		writeValSource, writeValSourceErr = newWriteValueSource(cfg.SeedUsed, cfg.ValuePattern, cfg.ValueSize, cfg.ValuePoolSize, cfg.ValueUnique)
+		return writeValSource, writeValSourceErr
 	}
 	var (
 		batchWriteSteadyCPUProfileStart func() error
@@ -2886,12 +2940,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if steady {
 			testLabel = "batch_write_steady"
 		}
-		values, err := getWriteValuePool()
+		valSrc, err := getWriteValueSource()
 		if err != nil {
 			return 0, fmt.Errorf("%s values: %w", testLabel, err)
 		}
 		total := cfg.Keys
-		valPos := 0
+		valPos := uint64(0)
 		// Keep the precomputed-key optimization bounded so very large runs do
 		// not retain a huge contiguous key buffer for the whole benchmark.
 		const maxPrecomputedKeyBytes = 128 << 20 // 128 MiB
@@ -2902,7 +2956,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			data := make([]byte, 0, total*maxKeyBytes)
 			ends := make([]int, total)
 			for j := 0; j < total; j++ {
-				data = encodeKey(data, uint64(j+cfg.Keys))
+				data = encodeKey(data, keyspacePlan.BatchWriteBase+uint64(j))
 				ends[j] = len(data)
 			}
 			keyPack = packedBenchKeys{data: data, ends: ends}
@@ -2990,10 +3044,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			// Keep warmup writes disjoint from measured keys so throughput/IO
 			// remains comparable across modes.
-			warmupBase := uint64(cfg.Keys) * 2
-			if uint64(cfg.Keys) > math.MaxUint64/2 {
-				warmupBase = math.MaxUint64
-			}
+			warmupBase := keyspacePlan.WarmupBase
 			warmupKeys = clampWarmupKeyCount(keyShape, warmupBase, warmupKeys)
 			var warmupKeyPack packedBenchKeys
 			if precomputeKeys && warmupKeys > 0 {
@@ -3027,10 +3078,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					end = warmupKeys
 				}
 				if setView != nil {
+					var valSlab []byte
+					if valSrc.unique && cfg.ValueSize > 0 {
+						valSlab = make([]byte, (end-i)*cfg.ValueSize)
+					}
 					if precomputeKeys {
 						for j := i; j < end; j++ {
 							keyView := warmupKeyPack.at(j)
-							value := values[valPos%len(values)]
+							var dst []byte
+							if valSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = valSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
 							valPos++
 							if err := setView(keyView, value); err != nil {
 								return 0, fmt.Errorf("%s warmup: set: %w", testLabel, err)
@@ -3043,7 +3103,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							startOff := len(keysView)
 							keysView = encodeKey(keysView, uint64(j)+warmupBase)
 							keyView := keysView[startOff:len(keysView):len(keysView)]
-							value := values[valPos%len(values)]
+							var dst []byte
+							if valSlab != nil {
+								off := (j - i) * cfg.ValueSize
+								dst = valSlab[off : off+cfg.ValueSize]
+							}
+							value := valSrc.valueFor(valPos, dst)
 							valPos++
 							if err := setView(keyView, value); err != nil {
 								return 0, fmt.Errorf("%s warmup: set: %w", testLabel, err)
@@ -3052,6 +3117,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 				} else {
 					var key [maxBenchKeyBytes]byte
+					var valBuf []byte
+					if valSrc.unique && cfg.ValueSize > 0 {
+						valBuf = make([]byte, cfg.ValueSize)
+					}
 					for j := i; j < end; j++ {
 						var keyView []byte
 						if precomputeKeys {
@@ -3059,7 +3128,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						} else {
 							keyView = encodeKey(key[:0], uint64(j)+warmupBase)
 						}
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := batch.Set(keyView, value); err != nil {
 							return 0, fmt.Errorf("%s warmup: set: %w", testLabel, err)
@@ -3142,13 +3211,23 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			var batchKeyBytes int64
 			if setView != nil {
+				var valSlab []byte
+				if valSrc.unique && cfg.ValueSize > 0 {
+					valSlab = make([]byte, (end-i)*cfg.ValueSize)
+				}
 				if precomputeKeys {
-					// batch_write uses immutable values from a prebuilt pool and
-					// precomputed immutable keys.
+					// batch_write uses immutable values from a prebuilt pool (or
+					// owned per-batch slab in -val-unique mode) and precomputed
+					// immutable keys.
 					for j := i; j < end; j++ {
 						keyView := keyPack.at(j)
 						batchKeyBytes += int64(len(keyView))
-						value := values[valPos%len(values)]
+						var dst []byte
+						if valSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = valSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
 						valPos++
 						if err := setView(keyView, value); err != nil {
 							return 0, fmt.Errorf("%s: set: %w", testLabel, err)
@@ -3160,10 +3239,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					keysView := make([]byte, 0, (end-i)*maxKeyBytes)
 					for j := i; j < end; j++ {
 						startOff := len(keysView)
-						keysView = encodeKey(keysView, uint64(j+cfg.Keys))
+						keysView = encodeKey(keysView, keyspacePlan.BatchWriteBase+uint64(j))
 						keyView := keysView[startOff:len(keysView):len(keysView)]
 						batchKeyBytes += int64(len(keyView))
-						value := values[valPos%len(values)]
+						var dst []byte
+						if valSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = valSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
 						valPos++
 						if err := setView(keyView, value); err != nil {
 							return 0, fmt.Errorf("%s: set: %w", testLabel, err)
@@ -3172,15 +3256,19 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			} else {
 				var key [maxBenchKeyBytes]byte
+				var valBuf []byte
+				if valSrc.unique && cfg.ValueSize > 0 {
+					valBuf = make([]byte, cfg.ValueSize)
+				}
 				for j := i; j < end; j++ {
 					var keyView []byte
 					if precomputeKeys {
 						keyView = keyPack.at(j)
 					} else {
-						keyView = encodeKey(key[:0], uint64(j+cfg.Keys))
+						keyView = encodeKey(key[:0], keyspacePlan.BatchWriteBase+uint64(j))
 					}
 					batchKeyBytes += int64(len(keyView))
-					value := values[valPos%len(values)]
+					value := valSrc.valueFor(valPos, valBuf)
 					valPos++
 					if err := batch.Set(keyView, value); err != nil {
 						return 0, fmt.Errorf("%s: set: %w", testLabel, err)
@@ -3491,6 +3579,85 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		perDB[db.Name()] = perf
 	}
+	runRandomReadRegime := func(testName string, db kvstore.DB, rng *rand.Rand) (float64, error) {
+		targetHitRate, err := resolveReadHitRate(cfg, testName)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", testName, err)
+		}
+		oracle.ensurePrepared()
+		if targetHitRate > 0 && oracle.liveCount() == 0 {
+			return 0, fmt.Errorf("%s: cannot satisfy target hit rate %.2f with 0 live keys", testName, targetHitRate)
+		}
+		start := time.Now()
+		var k [maxBenchKeyBytes]byte
+		appendGetter, hasAppendGetter := db.(interface {
+			GetAppend(key, dst []byte) ([]byte, error)
+		})
+		buf := make([]byte, 0, cfg.ValueSize)
+		var hits, misses uint64
+		for i := 0; i < cfg.Keys; i++ {
+			if i&8191 == 0 {
+				if err := guard.Checkpoint(); err != nil {
+					return 0, err
+				}
+			}
+			wantHit := targetHitRate >= 1.0 || (targetHitRate > 0.0 && rng.Float64() < targetHitRate)
+			var key []byte
+			if wantHit {
+				var ok bool
+				key, ok = oracle.hitKey(k[:0], rng)
+				if !ok {
+					return 0, fmt.Errorf("%s: oracle has no live keys", testName)
+				}
+			} else {
+				key = oracle.missKey(k[:0], rng)
+			}
+			var (
+				val []byte
+				err error
+			)
+			if hasAppendGetter {
+				val, err = appendGetter.GetAppend(key, buf[:0])
+				if val != nil {
+					buf = val
+				}
+			} else {
+				val, err = db.Get(key)
+			}
+			isHit := false
+			if err != nil {
+				if !isReadNotFoundErr(err) {
+					return 0, fmt.Errorf("%s: get error: %w", testName, err)
+				}
+			} else if cfg.ValueSize > 0 {
+				isHit = len(val) > 0
+			} else {
+				isHit = val != nil
+			}
+			if isHit {
+				hits++
+				if len(val) != cfg.ValueSize {
+					return 0, fmt.Errorf("%s: value length mismatch: got=%d want=%d", testName, len(val), cfg.ValueSize)
+				}
+				if !wantHit {
+					return 0, fmt.Errorf("%s: unexpected hit on planned miss key %q", testName, key)
+				}
+			} else {
+				misses++
+				if wantHit {
+					return 0, fmt.Errorf("%s: unexpected miss on planned live key %q", testName, key)
+				}
+			}
+		}
+		if targetHitRate >= 1.0 && misses > 0 {
+			return 0, fmt.Errorf("%s: expected 100%% hits, got %d misses", testName, misses)
+		}
+		if targetHitRate <= 0.0 && hits > 0 {
+			return 0, fmt.Errorf("%s: expected 0%% hits, got %d hits", testName, hits)
+		}
+		recordReadHitReport(testName, db, makeReadHitReport(targetHitRate, hits, misses))
+		return float64(cfg.Keys) / time.Since(start).Seconds(), nil
+	}
 	testFuncs := map[string]TestFunc{
 		"vacuum_index": func(db kvstore.DB, _ *rand.Rand) (float64, error) {
 			td, ok := db.(*treedbadapter.DB)
@@ -3540,21 +3707,25 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return math.NaN(), nil
 		},
 		"sequential_write": func(db kvstore.DB, _ *rand.Rand) (float64, error) {
-			values, err := getWriteValuePool()
+			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("sequential_write values: %w", err)
 			}
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
 			var k [maxBenchKeyBytes]byte
+			var valBuf []byte
+			if valSrc.unique && cfg.ValueSize > 0 {
+				valBuf = make([]byte, cfg.ValueSize)
+			}
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				key := encodeKey(k[:0], uint64(i))
-				value := values[i%len(values)]
+				key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(i))
+				value := valSrc.valueFor(uint64(i), valBuf)
 				if err := db.Set(key, value); err != nil {
 					return 0, fmt.Errorf("sequential_write: %w", err)
 				}
@@ -3565,21 +3736,26 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return float64(cfg.Keys) / time.Since(start).Seconds(), nil
 		},
 		"random_write": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
-			values, err := getWriteValuePool()
+			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("random_write values: %w", err)
 			}
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
 			var k [maxBenchKeyBytes]byte
+			var valBuf []byte
+			if valSrc.unique && cfg.ValueSize > 0 {
+				valBuf = make([]byte, cfg.ValueSize)
+			}
+			span := int(keyspacePlan.RandomWriteSpan)
 			for i := 0; i < cfg.Keys; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys*10))) // Use a larger range for randomness
-				value := values[i%len(values)]
+				key := encodeKey(k[:0], keyspacePlan.RandomWriteBase+uint64(rng.Intn(span))) // Use a larger range for randomness
+				value := valSrc.valueFor(uint64(i), valBuf)
 				if err := db.Set(key, value); err != nil {
 					return 0, fmt.Errorf("random_write: %w", err)
 				}
@@ -3746,7 +3922,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok {
 				return math.NaN(), nil
 			}
-			values, err := getWriteValuePool()
+			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("batch_random values: %w", err)
 			}
@@ -3755,20 +3931,62 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 			allKeysData := make([]byte, 0, total*keyShape.maxEncodedLen())
 			allKeysEnds := make([]int, total)
+			span := int(keyspacePlan.BatchRandomSpan)
 			for i := 0; i < total; i++ {
 				if i&8191 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
 					}
 				}
-				allKeysData = encodeKey(allKeysData, uint64(rng.Intn(total*10))) // Spread out to cause random I/O
+				allKeysData = encodeKey(allKeysData, keyspacePlan.BatchRandomBase+uint64(rng.Intn(span))) // Spread out to cause random I/O
 				allKeysEnds[i] = len(allKeysData)
 			}
 			allKeys := packedBenchKeys{data: allKeysData, ends: allKeysEnds}
+
+			type batcherWithSize interface {
+				NewBatchWithSize(size int) (kvstore.Batch, error)
+			}
+			type batchSetView interface {
+				SetView(key, value []byte) error
+			}
+			type resettableBatch interface {
+				Reset()
+			}
+			var (
+				batch      kvstore.Batch
+				setView    func(key, value []byte) error
+				resetBatch func()
+			)
+			openBatch := func() error {
+				var err error
+				if bs, ok := batcher.(batcherWithSize); ok {
+					batch, err = bs.NewBatchWithSize(batchSize)
+				} else {
+					batch, err = batcher.NewBatch()
+				}
+				if err != nil {
+					return err
+				}
+				setView = nil
+				if sv, ok := batch.(batchSetView); ok {
+					setView = sv.SetView
+				}
+				resetBatch = nil
+				if rb, ok := batch.(resettableBatch); ok {
+					resetBatch = rb.Reset
+				}
+				return nil
+			}
+			defer func() {
+				if batch != nil {
+					_ = batch.Close()
+				}
+			}()
+
 			// Reset timer to exclude setup
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
-			valPos := 0
+			valPos := uint64(0)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -3776,9 +3994,20 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						return 0, err
 					}
 				}
-				batch, err := batcher.NewBatch()
-				if err != nil {
-					return 0, fmt.Errorf("batch_random: new batch: %w", err)
+				if batch == nil {
+					if err := openBatch(); err != nil {
+						return 0, fmt.Errorf("batch_random: new batch: %w", err)
+					}
+				} else if resetBatch != nil {
+					resetBatch()
+				} else {
+					if err := batch.Close(); err != nil {
+						return 0, fmt.Errorf("batch_random: close: %w", err)
+					}
+					batch = nil
+					if err := openBatch(); err != nil {
+						return 0, fmt.Errorf("batch_random: new batch: %w", err)
+					}
 				}
 
 				end := i + batchSize
@@ -3786,22 +4015,48 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					end = total
 				}
 				var batchKeyBytes int64
-				for j := i; j < end; j++ {
-					key := allKeys.at(j)
-					batchKeyBytes += int64(len(key))
-					value := values[valPos%len(values)]
-					valPos++
-					if err := batch.Set(key, value); err != nil {
-						_ = batch.Close()
-						return 0, fmt.Errorf("batch_random: set: %w", err)
+				if setView != nil {
+					var valSlab []byte
+					if valSrc.unique && cfg.ValueSize > 0 {
+						valSlab = make([]byte, (end-i)*cfg.ValueSize)
+					}
+					for j := i; j < end; j++ {
+						key := allKeys.at(j)
+						batchKeyBytes += int64(len(key))
+						var dst []byte
+						if valSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = valSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
+						valPos++
+						if err := setView(key, value); err != nil {
+							return 0, fmt.Errorf("batch_random: set: %w", err)
+						}
+					}
+				} else {
+					var valBuf []byte
+					if valSrc.unique && cfg.ValueSize > 0 {
+						valBuf = make([]byte, cfg.ValueSize)
+					}
+					for j := i; j < end; j++ {
+						key := allKeys.at(j)
+						batchKeyBytes += int64(len(key))
+						value := valSrc.valueFor(valPos, valBuf)
+						valPos++
+						if err := batch.Set(key, value); err != nil {
+							return 0, fmt.Errorf("batch_random: set: %w", err)
+						}
 					}
 				}
 				if err := batch.Commit(); err != nil {
-					_ = batch.Close()
 					return 0, fmt.Errorf("batch_random: commit: %w", err)
 				}
-				if err := batch.Close(); err != nil {
-					return 0, fmt.Errorf("batch_random: close: %w", err)
+				if resetBatch == nil {
+					if err := batch.Close(); err != nil {
+						return 0, fmt.Errorf("batch_random: close: %w", err)
+					}
+					batch = nil
 				}
 				if err := pc.Add(db, end-i, batchKeyBytes+int64(end-i)*int64(cfg.ValueSize)); err != nil {
 					return 0, fmt.Errorf("batch_random checkpoint: %w", err)
@@ -3878,7 +4133,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok {
 				return math.NaN(), nil
 			}
-			values, err := getWriteValuePool()
+			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("batch_small_seq values: %w", err)
 			}
@@ -3887,7 +4142,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			total := cfg.Keys
 			batchSize := 100 // Pathological: small enough to hurt if not buffered, sequential to trigger streaming
 			var k [maxBenchKeyBytes]byte
-			valPos := 0
+			var valBuf []byte
+			if valSrc.unique && cfg.ValueSize > 0 {
+				valBuf = make([]byte, cfg.ValueSize)
+			}
+			valPos := uint64(0)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -3906,9 +4165,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 				var batchKeyBytes int64
 				for j := i; j < end; j++ {
-					key := encodeKey(k[:0], uint64(j)) // Sequential
+					key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(j)) // Sequential
 					batchKeyBytes += int64(len(key))
-					value := values[valPos%len(values)]
+					value := valSrc.valueFor(valPos, valBuf)
 					valPos++
 					if err := batch.Set(key, value); err != nil {
 						_ = batch.Close()
@@ -4133,43 +4392,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return float64(cfg.Keys) / time.Since(start).Seconds(), nil
 		},
 		"random_read": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
-			start := time.Now()
-			var k [maxBenchKeyBytes]byte
-			appendGetter, hasAppendGetter := db.(interface {
-				GetAppend(key, dst []byte) ([]byte, error)
-			})
-			buf := make([]byte, 0, cfg.ValueSize)
-			for i := 0; i < cfg.Keys; i++ {
-				if i&8191 == 0 {
-					if err := guard.Checkpoint(); err != nil {
-						return 0, err
-					}
-				}
-				key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys)))
-				if hasAppendGetter {
-					var err error
-					buf, err = appendGetter.GetAppend(key, buf[:0])
-					if cfg.ReadRequireHit {
-						if err != nil {
-							return 0, fmt.Errorf("random_read: miss: %w", err)
-						}
-						if len(buf) != cfg.ValueSize {
-							return 0, fmt.Errorf("random_read: value length mismatch: got=%d want=%d", len(buf), cfg.ValueSize)
-						}
-					}
-				} else {
-					val, err := db.Get(key)
-					if cfg.ReadRequireHit {
-						if err != nil {
-							return 0, fmt.Errorf("random_read: miss: %w", err)
-						}
-						if len(val) != cfg.ValueSize {
-							return 0, fmt.Errorf("random_read: value length mismatch: got=%d want=%d", len(val), cfg.ValueSize)
-						}
-					}
-				}
-			}
-			return float64(cfg.Keys) / time.Since(start).Seconds(), nil
+			return runRandomReadRegime("random_read", db, rng)
+		},
+		"random_read_mixed": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			return runRandomReadRegime("random_read_mixed", db, rng)
+		},
+		"random_read_low_hit": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			return runRandomReadRegime("random_read_low_hit", db, rng)
+		},
+		"random_read_miss": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			return runRandomReadRegime("random_read_miss", db, rng)
 		},
 		"random_read_parallel": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			workers := cfg.ReadWorkers
@@ -4178,6 +4410,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			if cfg.Keys <= 0 {
 				return 0, nil
+			}
+			targetHitRate, err := resolveReadHitRate(cfg, "random_read_parallel")
+			if err != nil {
+				return 0, fmt.Errorf("random_read_parallel: %w", err)
+			}
+			oracle.ensurePrepared()
+			if targetHitRate > 0 && oracle.liveCount() == 0 {
+				return 0, fmt.Errorf("random_read_parallel: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 
 			snapshotter, hasSnapshotter := db.(kvstore.ReadSnapshotter)
@@ -4189,6 +4429,8 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var snapshotAcquireNanos atomic.Uint64
 			var snapshotCloseCalls atomic.Uint64
 			var snapshotCloseNanos atomic.Uint64
+			var totalHits atomic.Uint64
+			var totalMisses atomic.Uint64
 
 			runWorker := func(workerRng *rand.Rand, stop *atomic.Bool) error {
 				getter := interface {
@@ -4225,6 +4467,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 				var k [maxBenchKeyBytes]byte
 				buf := make([]byte, 0, cfg.ValueSize)
+				var localHits, localMisses uint64
 				for i := 0; i < cfg.Keys; i++ {
 					if stop != nil && stop.Load() {
 						return nil
@@ -4234,30 +4477,56 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							return err
 						}
 					}
-					key := encodeKey(k[:0], uint64(workerRng.Intn(cfg.Keys)))
-					if workerAppendGetter != nil {
-						var err error
-						buf, err = workerAppendGetter.GetAppend(key, buf[:0])
-						if cfg.ReadRequireHit {
-							if err != nil {
-								return err
-							}
-							if len(buf) != cfg.ValueSize {
-								return fmt.Errorf("random_read_parallel: value length mismatch: got=%d want=%d", len(buf), cfg.ValueSize)
-							}
+					wantHit := targetHitRate >= 1.0 || (targetHitRate > 0.0 && workerRng.Float64() < targetHitRate)
+					var key []byte
+					if wantHit {
+						var ok bool
+						key, ok = oracle.hitKey(k[:0], workerRng)
+						if !ok {
+							return fmt.Errorf("oracle has no live keys")
 						}
 					} else {
-						val, err := getter.Get(key)
-						if cfg.ReadRequireHit {
-							if err != nil {
-								return err
-							}
-							if len(val) != cfg.ValueSize {
-								return fmt.Errorf("random_read_parallel: value length mismatch: got=%d want=%d", len(val), cfg.ValueSize)
-							}
+						key = oracle.missKey(k[:0], workerRng)
+					}
+					var (
+						val    []byte
+						getErr error
+					)
+					if workerAppendGetter != nil {
+						val, getErr = workerAppendGetter.GetAppend(key, buf[:0])
+						if val != nil {
+							buf = val
+						}
+					} else {
+						val, getErr = getter.Get(key)
+					}
+					isHit := false
+					if getErr != nil {
+						if !isReadNotFoundErr(getErr) {
+							return getErr
+						}
+					} else if cfg.ValueSize > 0 {
+						isHit = len(val) > 0
+					} else {
+						isHit = val != nil
+					}
+					if isHit {
+						localHits++
+						if len(val) != cfg.ValueSize {
+							return fmt.Errorf("random_read_parallel: value length mismatch: got=%d want=%d", len(val), cfg.ValueSize)
+						}
+						if !wantHit {
+							return fmt.Errorf("random_read_parallel: unexpected hit on planned miss key %q", key)
+						}
+					} else {
+						localMisses++
+						if wantHit {
+							return fmt.Errorf("random_read_parallel: unexpected miss on planned live key %q", key)
 						}
 					}
 				}
+				totalHits.Add(localHits)
+				totalMisses.Add(localMisses)
 				return nil
 			}
 
@@ -4272,6 +4541,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					CloseCalls:        snapshotCloseCalls.Load(),
 					CloseTotalNanos:   snapshotCloseNanos.Load(),
 				})
+				recordReadHitReport("random_read_parallel", db, makeReadHitReport(targetHitRate, totalHits.Load(), totalMisses.Load()))
 				return float64(cfg.Keys) / time.Since(start).Seconds(), nil
 			}
 
@@ -4307,6 +4577,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				CloseCalls:        snapshotCloseCalls.Load(),
 				CloseTotalNanos:   snapshotCloseNanos.Load(),
 			})
+			recordReadHitReport("random_read_parallel", db, makeReadHitReport(targetHitRate, totalHits.Load(), totalMisses.Load()))
 			totalOps := float64(cfg.Keys) * float64(workers)
 			return totalOps / time.Since(start).Seconds(), nil
 		},
@@ -4317,6 +4588,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			if cfg.Keys <= 0 {
 				return 0, nil
+			}
+			targetHitRate, err := resolveReadHitRate(cfg, "random_read_parallel_acquire_snapshot")
+			if err != nil {
+				return 0, fmt.Errorf("random_read_parallel_acquire_snapshot: %w", err)
+			}
+			oracle.ensurePrepared()
+			if targetHitRate > 0 && oracle.liveCount() == 0 {
+				return 0, fmt.Errorf("random_read_parallel_acquire_snapshot: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
 			}
 
 			snapshotter, hasSnapshotter := db.(kvstore.ReadSnapshotter)
@@ -4341,10 +4620,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var snapshotAcquireNanos atomic.Uint64
 			var snapshotCloseCalls atomic.Uint64
 			var snapshotCloseNanos atomic.Uint64
+			var totalHits atomic.Uint64
+			var totalMisses atomic.Uint64
 
 			runWorker := func(workerRng *rand.Rand, stop *atomic.Bool) error {
 				var k [maxBenchKeyBytes]byte
 				buf := make([]byte, 0, cfg.ValueSize)
+				var localHits, localMisses uint64
 				for i := 0; i < cfg.Keys; i++ {
 					if stop != nil && stop.Load() {
 						return nil
@@ -4354,7 +4636,17 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							return err
 						}
 					}
-					key := encodeKey(k[:0], uint64(workerRng.Intn(cfg.Keys)))
+					wantHit := targetHitRate >= 1.0 || (targetHitRate > 0.0 && workerRng.Float64() < targetHitRate)
+					var key []byte
+					if wantHit {
+						var ok bool
+						key, ok = oracle.hitKey(k[:0], workerRng)
+						if !ok {
+							return fmt.Errorf("oracle has no live keys")
+						}
+					} else {
+						key = oracle.missKey(k[:0], workerRng)
+					}
 
 					acquireStarted := time.Now()
 					snap, err := snapshotter.AcquireReadSnapshot()
@@ -4371,22 +4663,36 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					if closeErr != nil {
 						return fmt.Errorf("random_read_parallel_acquire_snapshot close: %w", closeErr)
 					}
-					if cfg.ReadRequireHit {
-						if getErr != nil {
+					if nextBuf != nil {
+						buf = nextBuf
+					}
+					isHit := false
+					if getErr != nil {
+						if !isReadNotFoundErr(getErr) {
 							return getErr
 						}
+					} else if cfg.ValueSize > 0 {
+						isHit = len(nextBuf) > 0
+					} else {
+						isHit = nextBuf != nil
+					}
+					if isHit {
+						localHits++
 						if len(nextBuf) != cfg.ValueSize {
 							return fmt.Errorf("random_read_parallel_acquire_snapshot: value length mismatch: got=%d want=%d", len(nextBuf), cfg.ValueSize)
 						}
-						buf = nextBuf
-						continue
-					}
-					// Keep parity with random_read/random_read_parallel semantics:
-					// this benchmark does not fail on point-read misses.
-					if getErr == nil {
-						buf = nextBuf
+						if !wantHit {
+							return fmt.Errorf("random_read_parallel_acquire_snapshot: unexpected hit on planned miss key %q", key)
+						}
+					} else {
+						localMisses++
+						if wantHit {
+							return fmt.Errorf("random_read_parallel_acquire_snapshot: unexpected miss on planned live key %q", key)
+						}
 					}
 				}
+				totalHits.Add(localHits)
+				totalMisses.Add(localMisses)
 				return nil
 			}
 
@@ -4401,6 +4707,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					CloseCalls:        snapshotCloseCalls.Load(),
 					CloseTotalNanos:   snapshotCloseNanos.Load(),
 				})
+				recordReadHitReport("random_read_parallel_acquire_snapshot", db, makeReadHitReport(targetHitRate, totalHits.Load(), totalMisses.Load()))
 				return float64(cfg.Keys) / time.Since(start).Seconds(), nil
 			}
 
@@ -4436,19 +4743,30 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				CloseCalls:        snapshotCloseCalls.Load(),
 				CloseTotalNanos:   snapshotCloseNanos.Load(),
 			})
+			recordReadHitReport("random_read_parallel_acquire_snapshot", db, makeReadHitReport(targetHitRate, totalHits.Load(), totalMisses.Load()))
 			totalOps := float64(cfg.Keys) * float64(workers)
 			return totalOps / time.Since(start).Seconds(), nil
 		},
 		"random_read_batch": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			targetHitRate, err := resolveReadHitRate(cfg, "random_read_batch")
+			if err != nil {
+				return 0, fmt.Errorf("random_read_batch: %w", err)
+			}
+			oracle.ensurePrepared()
+			if targetHitRate > 0 && oracle.liveCount() == 0 {
+				return 0, fmt.Errorf("random_read_batch: cannot satisfy target hit rate %.2f with 0 live keys", targetHitRate)
+			}
 			start := time.Now()
 			batchSize := cfg.BatchSize
 			if batchSize <= 0 {
 				batchSize = 1
 			}
 			keys := make([][]byte, batchSize)
-			keyBuf := make([]byte, 0, batchSize*keyShape.maxEncodedLen())
+			wantHits := make([]bool, batchSize)
+			keyBuf := make([]byte, 0, batchSize*(keyShape.maxEncodedLen()+1))
 			mgv, hasManyView := db.(kvstore.MultiGetterView)
 			mg, hasMany := db.(kvstore.MultiGetter)
+			var totalHits, totalMisses uint64
 			nextGuard := 0
 			for i := 0; i < cfg.Keys; {
 				if i >= nextGuard {
@@ -4464,22 +4782,39 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				keyBuf = keyBuf[:0]
 				for j := 0; j < n; j++ {
 					startOff := len(keyBuf)
-					keyBuf = encodeKey(keyBuf, uint64(rng.Intn(cfg.Keys)))
+					wantHit := targetHitRate >= 1.0 || (targetHitRate > 0.0 && rng.Float64() < targetHitRate)
+					wantHits[j] = wantHit
+					if wantHit {
+						var ok bool
+						keyBuf, ok = oracle.hitKey(keyBuf, rng)
+						if !ok {
+							return 0, fmt.Errorf("random_read_batch: oracle has no live keys")
+						}
+					} else {
+						keyBuf = oracle.missKey(keyBuf, rng)
+					}
 					keys[j] = keyBuf[startOff:len(keyBuf):len(keyBuf)]
 				}
 				if hasManyView {
 					var seen atomic.Int64
+					var batchHits, batchMisses atomic.Uint64
 					err := mgv.GetManyView(keys[:n], func(index int, _ []byte, value []byte, found bool) error {
 						seen.Add(1)
 						if index < 0 || index >= n {
 							return fmt.Errorf("GetManyView callback index %d outside %d keys", index, n)
 						}
-						if cfg.ReadRequireHit {
-							if !found {
-								return fmt.Errorf("value missing at index %d", index)
-							}
+						if found {
+							batchHits.Add(1)
 							if len(value) != cfg.ValueSize {
 								return fmt.Errorf("value length mismatch: got=%d want=%d", len(value), cfg.ValueSize)
+							}
+							if !wantHits[index] {
+								return fmt.Errorf("unexpected hit at index %d", index)
+							}
+						} else {
+							batchMisses.Add(1)
+							if wantHits[index] {
+								return fmt.Errorf("value missing at index %d", index)
 							}
 						}
 						return nil
@@ -4487,37 +4822,71 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					if err != nil {
 						return 0, fmt.Errorf("random_read_batch: %w", err)
 					}
-					if cfg.ReadRequireHit && int(seen.Load()) != n {
+					if int(seen.Load()) != n {
 						return 0, fmt.Errorf("random_read_batch: GetManyView returned %d callbacks for %d keys", seen.Load(), n)
 					}
+					totalHits += batchHits.Load()
+					totalMisses += batchMisses.Load()
 				} else if hasMany {
 					vals, err := mg.GetMany(keys[:n])
 					if err != nil {
 						return 0, fmt.Errorf("random_read_batch: %w", err)
 					}
-					if cfg.ReadRequireHit {
-						if len(vals) != n {
-							return 0, fmt.Errorf("random_read_batch: GetMany returned %d values for %d keys", len(vals), n)
+					if len(vals) != n {
+						return 0, fmt.Errorf("random_read_batch: GetMany returned %d values for %d keys", len(vals), n)
+					}
+					for j := 0; j < n; j++ {
+						isHit := vals[j] != nil
+						if cfg.ValueSize > 0 {
+							isHit = len(vals[j]) > 0
 						}
-						for j := 0; j < n; j++ {
+						if isHit {
+							totalHits++
 							if len(vals[j]) != cfg.ValueSize {
 								return 0, fmt.Errorf("random_read_batch: value length mismatch: got=%d want=%d", len(vals[j]), cfg.ValueSize)
+							}
+							if !wantHits[j] {
+								return 0, fmt.Errorf("random_read_batch: unexpected hit at index %d", j)
+							}
+						} else {
+							totalMisses++
+							if wantHits[j] {
+								return 0, fmt.Errorf("random_read_batch: unexpected miss at index %d", j)
 							}
 						}
 					}
 				} else {
 					for j := 0; j < n; j++ {
 						val, err := db.Get(keys[j])
+						isHit := false
 						if err != nil {
-							return 0, fmt.Errorf("random_read_batch: %w", err)
+							if !isReadNotFoundErr(err) {
+								return 0, fmt.Errorf("random_read_batch: %w", err)
+							}
+						} else if cfg.ValueSize > 0 {
+							isHit = len(val) > 0
+						} else {
+							isHit = val != nil
 						}
-						if cfg.ReadRequireHit && len(val) != cfg.ValueSize {
-							return 0, fmt.Errorf("random_read_batch: value length mismatch: got=%d want=%d", len(val), cfg.ValueSize)
+						if isHit {
+							totalHits++
+							if len(val) != cfg.ValueSize {
+								return 0, fmt.Errorf("random_read_batch: value length mismatch: got=%d want=%d", len(val), cfg.ValueSize)
+							}
+							if !wantHits[j] {
+								return 0, fmt.Errorf("random_read_batch: unexpected hit at index %d", j)
+							}
+						} else {
+							totalMisses++
+							if wantHits[j] {
+								return 0, fmt.Errorf("random_read_batch: unexpected miss at index %d", j)
+							}
 						}
 					}
 				}
 				i += n
 			}
+			recordReadHitReport("random_read_batch", db, makeReadHitReport(targetHitRate, totalHits, totalMisses))
 			return float64(cfg.Keys) / time.Since(start).Seconds(), nil
 		},
 		"dataset_read_random": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
@@ -4639,6 +5008,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			if !ok {
 				return math.NaN(), nil
 			}
+			minQueries, minDuration := effectivePrefixScanFloor(cfg)
 			start := time.Now()
 			var totalBuild time.Duration
 			var totalIter time.Duration
@@ -4646,8 +5016,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			var debugSourcesSum int
 			var debugStatsCount int
 			totalItems := 0
+			queriesRun := 0
 			maxKey := prefixScanBase + cfg.Keys
-			for i := 0; i < cfg.RangeQueries; i++ {
+			for i := 0; i < minQueries || (minDuration > 0 && time.Since(start) < minDuration); i++ {
 				if i&1023 == 0 {
 					if err := guard.Checkpoint(); err != nil {
 						return 0, err
@@ -4684,6 +5055,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 					}
 					_ = iter.Key()
+					_ = iter.Value()
 					iter.Next()
 					itemsThisQuery++
 				}
@@ -4698,6 +5070,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					return 0, fmt.Errorf("prefix_scan: expected %d items in query %d, got %d", expected, i, itemsThisQuery)
 				}
 				totalItems += itemsThisQuery
+				queriesRun++
 
 				type debugStats interface {
 					DebugStats() (queueLen int, sourcesUsed int)
@@ -4718,18 +5091,79 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 
 				_ = iter.Close()
 			}
-			if cfg.TreeDBIterDebug && cfg.RangeQueries > 0 {
-				avgBuild := totalBuild / time.Duration(cfg.RangeQueries)
-				avgIter := totalIter / time.Duration(cfg.RangeQueries)
+			if cfg.TreeDBIterDebug && queriesRun > 0 {
+				avgBuild := totalBuild / time.Duration(queriesRun)
+				avgIter := totalIter / time.Duration(queriesRun)
 				if debugStatsCount > 0 {
 					fmt.Fprintf(os.Stderr, "prefix_scan/%s summary queries=%d span=%d items=%d build_avg=%s iter_avg=%s queue_avg=%.2f sources_avg=%.2f\n",
-						db.Name(), cfg.RangeQueries, cfg.RangeSpan, totalItems, avgBuild, avgIter,
+						db.Name(), queriesRun, cfg.RangeSpan, totalItems, avgBuild, avgIter,
 						float64(debugQueueSum)/float64(debugStatsCount),
 						float64(debugSourcesSum)/float64(debugStatsCount))
 				} else {
 					fmt.Fprintf(os.Stderr, "prefix_scan/%s summary queries=%d span=%d items=%d build_avg=%s iter_avg=%s\n",
-						db.Name(), cfg.RangeQueries, cfg.RangeSpan, totalItems, avgBuild, avgIter)
+						db.Name(), queriesRun, cfg.RangeSpan, totalItems, avgBuild, avgIter)
 				}
+			}
+			lastTestActualOps = totalItems
+			return float64(totalItems) / time.Since(start).Seconds(), nil
+		},
+		"prefix_scan_keys_only": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
+			rs, ok := db.(kvstore.RangeScanner)
+			if !ok {
+				return math.NaN(), nil
+			}
+			minQueries, minDuration := effectivePrefixScanFloor(cfg)
+			start := time.Now()
+			totalItems := 0
+			maxKey := prefixScanBase + cfg.Keys
+			for i := 0; i < minQueries || (minDuration > 0 && time.Since(start) < minDuration); i++ {
+				if i&1023 == 0 {
+					if err := guard.Checkpoint(); err != nil {
+						return 0, err
+					}
+				}
+				startIdx := prefixScanBase + rng.Intn(cfg.Keys)
+				endIdx := startIdx + cfg.RangeSpan
+				if endIdx > maxKey {
+					endIdx = maxKey
+				}
+
+				var startKeyBuf [maxBenchKeyBytes]byte
+				startKey := encodeKey(startKeyBuf[:0], uint64(startIdx))
+
+				var endKeyBuf [maxBenchKeyBytes]byte
+				endKey := encodeKey(endKeyBuf[:0], uint64(endIdx))
+
+				iter, err := rs.Iterator(startKey, endKey)
+				if err != nil {
+					return 0, fmt.Errorf("prefix_scan_keys_only: iterator: %w", err)
+				}
+
+				expected := endIdx - startIdx
+				itemsThisQuery := 0
+				for iter.Valid() {
+					if itemsThisQuery&8191 == 0 {
+						if err := guard.Checkpoint(); err != nil {
+							_ = iter.Close()
+							return 0, err
+						}
+					}
+					_ = iter.Key()
+					iter.Next()
+					itemsThisQuery++
+				}
+				if err := iter.Error(); err != nil {
+					_ = iter.Close()
+					return 0, fmt.Errorf("prefix_scan_keys_only: %w", err)
+				}
+				if checkPrefixCounts && itemsThisQuery != expected {
+					_ = iter.Close()
+					return 0, fmt.Errorf("prefix_scan_keys_only: expected %d items in query %d, got %d", expected, i, itemsThisQuery)
+				}
+				if err := iter.Close(); err != nil {
+					return 0, fmt.Errorf("prefix_scan_keys_only: close: %w", err)
+				}
+				totalItems += itemsThisQuery
 			}
 			lastTestActualOps = totalItems
 			return float64(totalItems) / time.Since(start).Seconds(), nil
@@ -4806,12 +5240,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		"dataset_write_random":                  "Dataset Write (Random)",
 		"dataset_write_sorted":                  "Dataset Write (Sorted)",
 		"random_read":                           "Random Read",
+		"random_read_mixed":                     "Random Read (50% Hit)",
+		"random_read_low_hit":                   "Random Read (10% Hit)",
+		"random_read_miss":                      "Random Read (0% Hit / Miss)",
 		"random_read_parallel":                  "Random Read (Parallel)",
 		"random_read_parallel_acquire_snapshot": "Random Read (Parallel, Snapshot Per Key)",
 		"random_read_batch":                     "Random Read (Batch)",
 		"full_scan":                             "Full Scan",
 		"full_scan2":                            "Full Scan (After VACUUM)",
 		"prefix_scan":                           "Prefix Scan",
+		"prefix_scan_keys_only":                 "Prefix Scan (Keys Only)",
 		"prefix_scan2":                          "Prefix Scan (After VACUUM)",
 		"batch_write":                           "Batch Write",
 		"batch_write_steady":                    "Batch Write (Steady)",
@@ -4860,10 +5298,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		return v * factor
 	}
-	if containsAny(finalTestOrder, "random_write", "random_write_parallel", "batch_random", "update_fork_choice") {
+	if containsAny(finalTestOrder, "random_write", "random_write_parallel", "update_fork_choice") {
 		setMaxEncoded(mulUint64Cap(uint64(cfg.Keys), 10))
 	}
-	if containsAny(finalTestOrder, "batch_write", "batch_write_steady", "prefix_scan", "prefix_scan2") {
+	if contains(finalTestOrder, "batch_random") {
+		setMaxEncoded(keyspacePlan.BatchRandomBase + keyspacePlan.BatchRandomSpan)
+	}
+	if containsAny(finalTestOrder, "batch_write", "batch_write_steady", "prefix_scan", "prefix_scan_keys_only", "prefix_scan2") {
 		setMaxEncoded(mulUint64Cap(uint64(cfg.Keys), 2))
 	}
 	if err := keyShape.validate(maxEncodedKey); err != nil {
@@ -4886,6 +5327,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	)
 	needsExistingData := containsAny(finalTestOrder,
 		"random_read",
+		"random_read_mixed",
+		"random_read_low_hit",
+		"random_read_miss",
 		"random_read_parallel",
 		"random_read_parallel_acquire_snapshot",
 		"random_read_batch",
@@ -4893,23 +5337,29 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		"batch_delete",
 		"full_scan",
 		"prefix_scan",
+		"prefix_scan_keys_only",
 	)
 	preloadedOnly := needsExistingData && !hasMeasuredWrites
 	if preloadedOnly {
-		values, err := getWriteValuePool()
+		valSrc, err := getWriteValueSource()
 		if err != nil {
 			return BenchRun{}, fmt.Errorf("preload values: %w", err)
 		}
 		var k [maxBenchKeyBytes]byte
+		var valBuf []byte
+		if valSrc.unique && cfg.ValueSize > 0 {
+			valBuf = make([]byte, cfg.ValueSize)
+		}
 		for _, inst := range instances {
 			for i := 0; i < cfg.Keys; i++ {
 				key := encodeKey(k[:0], uint64(i))
-				value := values[i%len(values)]
+				value := valSrc.valueFor(uint64(i), valBuf)
 				if err := inst.Wrapper.Set(key, value); err != nil {
 					return BenchRun{}, fmt.Errorf("preload/%s: %w", inst.Wrapper.Name(), err)
 				}
 			}
 		}
+		oracle.addInterval(0, uint64(cfg.Keys))
 	}
 
 	if preloadedOnly {
@@ -5013,7 +5463,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			settledBeforeScans = true
 		}
 
-		if cfg.TreeDBCacheStatsBeforeReads && containsAny([]string{testName}, "random_read", "random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch", "dataset_read_random", "full_scan", "prefix_scan", "full_scan2", "prefix_scan2") {
+		if cfg.TreeDBCacheStatsBeforeReads && containsAny([]string{testName}, "random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss", "random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch", "dataset_read_random", "full_scan", "prefix_scan", "prefix_scan_keys_only", "full_scan2", "prefix_scan2") {
 			for _, inst := range instances {
 				printTreeDBCacheStats(os.Stderr, inst, "pre-"+testName+" treedb.cache")
 			}
@@ -5390,6 +5840,34 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				printTreeDBCacheStats(os.Stderr, inst, "post-"+testName+" treedb.cache")
 			}
 		}
+		switch testName {
+		case "sequential_write", "batch_small_seq":
+			oracle.addInterval(keyspacePlan.SeqWriteBase, keyspacePlan.SeqWriteEnd)
+		case "batch_write", "batch_write_steady":
+			oracle.addInterval(keyspacePlan.BatchWriteBase, keyspacePlan.BatchWriteEnd)
+		case "batch_random":
+			oracle.addSparseRandom("batch_random", keyspacePlan.BatchRandomBase, keyspacePlan.BatchRandomSpan, cfg.Keys)
+		case "random_write":
+			oracle.addSparseRandom("random_write", keyspacePlan.RandomWriteBase, keyspacePlan.RandomWriteSpan, cfg.Keys)
+		case "random_write_parallel":
+			oracle.addSparseRandomParallel(keyspacePlan.RandomWriteBase, keyspacePlan.RandomWriteSpan, cfg.Keys, cfg.WriteWorkers)
+		case "update_fork_choice":
+			total := cfg.Keys
+			if cfg.BatchSize == 1 && total > 20_000 {
+				total = 20_000
+			}
+			oracle.addSparseRandom("update_fork_choice", 0, uint64(total)*10, total)
+		case "batch_delete":
+			oracle.recordRandomDeletes("batch_delete", uint64(cfg.Keys), cfg.Keys)
+		case "random_delete":
+			oracle.recordRandomDeletes("random_delete", uint64(cfg.Keys), cfg.Keys)
+		case "batch_delete_range":
+			if cfg.BatchDeleteRangeRefill {
+				oracle.addInterval(0, uint64(cfg.Keys))
+			} else {
+				oracle.recordDeleteRange(0, uint64(cfg.Keys))
+			}
+		}
 	}
 
 	// Final clear of live table
@@ -5622,6 +6100,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		TreeDBStats:               treedbStats,
 		DiskUsage:                 diskUsage,
 		BatchDeleteRange:          batchDeleteRangeReports,
+		ReadHitReports:            readHitReports,
 		CompactionReport:          compactionReport,
 		MemoryUsage:               memoryUsage,
 		TestAllocs:                testAllocs,
@@ -6466,6 +6945,12 @@ func renderMarkdownSingle(run BenchRun) string {
 	if strings.TrimSpace(run.Config.ValuePattern) != "" {
 		sb.WriteString(fmt.Sprintf("- val-pattern: %s\n", strings.TrimSpace(run.Config.ValuePattern)))
 		sb.WriteString(fmt.Sprintf("- val-pool-size: %d\n", run.Config.ValuePoolSize))
+		if run.Config.ValueUnique {
+			sb.WriteString("- val-unique: true\n")
+		}
+	}
+	if run.Config.ReadHitRateSet {
+		sb.WriteString(fmt.Sprintf("- read-hit-rate: %.4f\n", run.Config.ReadHitRate))
 	}
 	if strings.TrimSpace(run.Config.Profile) != "" {
 		sb.WriteString(fmt.Sprintf("- profile: %s\n", strings.TrimSpace(run.Config.Profile)))
@@ -6502,6 +6987,13 @@ func renderMarkdownSingle(run BenchRun) string {
 		sb.WriteString(details)
 		sb.WriteString("\n```")
 		sb.WriteString("\n")
+	}
+	if readHits := strings.TrimSpace(renderReadHitReportsString(run.Instances, run.TestOrder, run.DisplayNames, run.ReadHitReports)); readHits != "" {
+		sb.WriteString("\n")
+		sb.WriteString("## Read Hit/Miss Verification\n\n")
+		sb.WriteString("```text\n")
+		sb.WriteString(readHits)
+		sb.WriteString("\n```\n")
 	}
 
 	if len(run.CheckpointDurations) > 0 {
@@ -8600,8 +9092,9 @@ func contains(list []string, item string) bool {
 
 func isSettleBeforeScanTest(testName string) bool {
 	switch testName {
-	case "full_scan", "prefix_scan",
-		"random_read", "random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch",
+	case "full_scan", "prefix_scan", "prefix_scan_keys_only",
+		"random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss",
+		"random_read_parallel", "random_read_parallel_acquire_snapshot", "random_read_batch",
 		"dataset_read_random":
 		return true
 	default:

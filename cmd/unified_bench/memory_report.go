@@ -128,7 +128,7 @@ func estimateTestOpCount(testName string, cfg BenchConfig, opsPerSec float64, ac
 			}
 		}
 		return cfg.Keys
-	case "full_scan", "full_scan2", "prefix_scan", "prefix_scan2":
+	case "full_scan", "full_scan2", "prefix_scan", "prefix_scan_keys_only", "prefix_scan2":
 		return 0
 	case "random_read_parallel", "random_read_parallel_acquire_snapshot":
 		return cfg.Keys * resolveReadWorkers(cfg.ReadWorkers)
@@ -434,6 +434,7 @@ type isolatedBenchRunPayload struct {
 	TreeDBStats               map[string]map[string]string                 `json:"treedb_stats,omitempty"`
 	DiskUsage                 map[string]dirDiskUsage                      `json:"disk_usage,omitempty"`
 	BatchDeleteRange          map[string]map[string]batchDeleteRangeReport `json:"batch_delete_range,omitempty"`
+	ReadHitReports            map[string]map[string]readHitReport          `json:"read_hit_reports,omitempty"`
 	CompactionReport          map[string]dbCompactionReport                `json:"compaction_report,omitempty"`
 	MemoryUsage               map[string]dbMemoryReport                    `json:"memory_usage,omitempty"`
 	TestAllocs                map[string]map[string]testAllocMetrics       `json:"test_allocs,omitempty"`
@@ -489,6 +490,7 @@ func encodeBenchRunForIsolation(run BenchRun) isolatedBenchRunPayload {
 		TreeDBStats:               run.TreeDBStats,
 		DiskUsage:                 run.DiskUsage,
 		BatchDeleteRange:          run.BatchDeleteRange,
+		ReadHitReports:            run.ReadHitReports,
 		CompactionReport:          run.CompactionReport,
 		MemoryUsage:               run.MemoryUsage,
 		TestAllocs:                run.TestAllocs,
@@ -535,6 +537,7 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 		TreeDBStats:               make(map[string]map[string]string),
 		DiskUsage:                 make(map[string]dirDiskUsage),
 		BatchDeleteRange:          make(map[string]map[string]batchDeleteRangeReport),
+		ReadHitReports:            make(map[string]map[string]readHitReport),
 		CompactionReport:          make(map[string]dbCompactionReport),
 		MemoryUsage:               make(map[string]dbMemoryReport),
 		TestAllocs:                make(map[string]map[string]testAllocMetrics),
@@ -651,6 +654,16 @@ func mergeIsolatedBenchRuns(baseCfg BenchConfig, payloads []isolatedBenchRunPayl
 			if dst == nil {
 				dst = make(map[string]batchDeleteRangeReport, len(perDB))
 				merged.BatchDeleteRange[testName] = dst
+			}
+			for dbName, rep := range perDB {
+				dst[dbName] = rep
+			}
+		}
+		for testName, perDB := range p.ReadHitReports {
+			dst := merged.ReadHitReports[testName]
+			if dst == nil {
+				dst = make(map[string]readHitReport, len(perDB))
+				merged.ReadHitReports[testName] = dst
 			}
 			for dbName, rep := range perDB {
 				dst[dbName] = rep

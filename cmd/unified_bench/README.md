@@ -290,12 +290,16 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - `batch_delete` — Batch Delete
 - `batch_delete_range` — Batch DeleteRange (dense ordered range-delete batches; result table is DeleteRange calls/sec)
 - `delete_rand` — Random Delete
-- `random_read` — Random Read
+- `random_read` — Random Read (`100%` hits default via deterministic `-seed` `readKeyOracle`; fail-closed on misses and validates `len(val) == -valsize`)
+- `random_read_mixed` — Random Read (`50%` hits / `50%` misses)
+- `random_read_low_hit` — Random Read (`10%` hits / `90%` misses)
+- `random_read_miss` — Random Read (`0%` hits / `100%` misses; fail-closed on hits)
 - `random_read_parallel` — Random Read (Parallel aggregate throughput)
 - `random_read_parallel_acquire_snapshot` — Random Read (Parallel, Snapshot Per Key)
 - `random_read_batch` — Random Read (Batch)
 - `full_scan` — Full Scan (iterate the full keyspace)
-- `prefix_scan` — Prefix Scan (range scans over `[start,end)`)
+- `prefix_scan` — Prefix Scan (range scans over `[start,end)`, reading both `iter.Key()` and `iter.Value()`; defaults to at least `2,000` queries / `200ms` when `-range-queries` is unset and `-keys >= 100000`)
+- `prefix_scan_keys_only` — Prefix Scan (Keys Only; iterates `iter.Key()` without `iter.Value()`)
   - Aliases: `scan` → `full_scan`, `range_scan` → `prefix_scan`, `read_rand` → `random_read`, `read_rand_parallel` → `random_read_parallel`, `read_rand_batch`/`read_random_batch` → `random_read_batch`
 
 `random_read_batch` always exercises value-read paths:
@@ -349,14 +353,17 @@ GOWORK=off GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -json -p 1 . \
 - `-valsize` value size in bytes (default 128)
 - `-val-pattern` value pattern for write tests (including `dataset_write_*`) (`zero|repeat|repeat_tail64|ultra_compressible_repeat|highly_compressible_notail|half_repeat_half_random|medium_compressible_sparse|celestia_height_prefix_fill|random`)
   - Note: dataset-write generation now uses the same normalized behavior as other write tests (legacy pattern names are accepted as aliases, but generation is unified under `makeValuePool`). Reusable dataset key/value fixtures for `dataset_write_*` and `dataset_read_random` are materialized before per-test CPU/allocation/contention profiles and runtime traces start, so those artifacts represent the measured DB loops rather than fixture setup.
-- `-val-pool-size` number of distinct values to cycle through for `-val-pattern` (`0` = auto)
+- `-val-pool-size` number of distinct values to cycle through for `-val-pattern` (`0` = auto, which resolves to `2048` for non-zero patterns; the run banner reports the effective repeat cycle vs 32 KiB 8-leaf frame window and theoretical per-frame entropy floor)
+- `-val-unique` generate unique per-key random tails/values deterministically instead of cycling a fixed value pool (default `false`)
 - `-batchsize` batch size (default 8000)
+- `-allow-cross-phase-overlap` allow `batch_random` and `batch_write` key ranges to overlap (default `false`: `batch_write` owns `[keys, 2*keys)` and `batch_random` owns `[2*keys, 12*keys)`)
 - `-batch-delete-range-width` affected keys per `batch_delete_range` DeleteRange call (default 100)
 - `-batch-delete-ranges-per-batch` DeleteRange calls per `batch_delete_range` batch commit (default 100)
 - `-batch-delete-range-validate` validate after measured deletes that loaded dense keys were removed (excluded from delete timing)
 - `-batch-delete-range-refill` reload deleted dense keys after measured deletes/validation so later tests see the dataset (excluded from delete timing)
 - `-read-workers` number of goroutines for `random_read_parallel` and `random_read_parallel_acquire_snapshot` (default `GOMAXPROCS`)
 - `-read-require-hit` fail read benchmarks (`random_read*`, `random_read_batch`) on misses and validate value length matches `-valsize`
+- `-read-hit-rate` target hit rate in `[0.0, 1.0]` for `random_read`, `random_read_parallel`, `random_read_parallel_acquire_snapshot`, and `random_read_batch` (`-1` = use each test's canonical target)
 - `-range-queries` number of prefix/range queries (default 200)
 - `-range-span` number of keys per range (default 100)
 - `-leveldb-block-compression` LevelDB: block compression mode (`default|on|off|both`)

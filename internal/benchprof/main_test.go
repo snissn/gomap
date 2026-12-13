@@ -637,3 +637,24 @@ func TestQuicksilverThroughputInsights(t *testing.T) {
 		t.Fatalf("missing point read table: %s", md)
 	}
 }
+
+func TestParseProfileFilenames_NewReadRegimesAndPrefixKeysOnly(t *testing.T) {
+	dir := t.TempDir()
+	known := loadKnownTests(dir)
+	cases := []struct {
+		file     string
+		wantTest string
+		wantDB   string
+	}{
+		{"cpu_random_read_mixed_treedb.pprof", "random_read_mixed", "treedb"},
+		{"cpu_random_read_low_hit_treedb_vlog_off.pprof", "random_read_low_hit", "treedb_vlog_off"},
+		{"cpu_random_read_miss_yogadb.pprof", "random_read_miss", "yogadb"},
+		{"cpu_prefix_scan_keys_only_treedb.pprof", "prefix_scan_keys_only", "treedb"},
+	}
+	for _, tc := range cases {
+		got, ok := parseCPUProfileFilename(tc.file, known)
+		if !ok || got.Test != tc.wantTest || got.DBTag != tc.wantDB {
+			t.Fatalf("parseCPUProfileFilename(%q) = (%+v, %v), want test=%q db=%q", tc.file, got, ok, tc.wantTest, tc.wantDB)
+		}
+	}
+}
