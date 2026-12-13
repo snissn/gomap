@@ -96,12 +96,10 @@ func init() {
 			Apply:       applyBenchUnsafe,
 		},
 		"durable": {
-			Description: "Enable native synchronous writes on supported adapters, including TreeDB, Badger, LevelDB, and Pebble. Explicit engine flags take precedence.",
+			Description: "Cross-DB durable preset. For TreeDB this selects command_wal_durable with verified read integrity, index optimizations, and dictionary-free block/zstd value-log compression (live outer-leaf flushes use fast LZ4; CompactStorage repacks with ZSTD). Other supported adapters enable native synchronous writes. Explicit engine flags take precedence.",
 			Apply: func(isSet map[string]bool) {
 				// TreeDB
-				setBoolIfUnset("treedb-disable-wal", false, isSet, treedbDisableWAL)
-				setBoolIfUnset("treedb-relaxed-sync", false, isSet, treedbRelaxedSync)
-				setBoolIfUnset("treedb-disable-read-checksum", false, isSet, treedbDisableReadChecksum)
+				applyTreeDBProfileIfUnset(treedb.ProfileCommandWALDurable, isSet)
 
 				// Badger
 				setBoolIfUnset("badger-nosync", false, isSet, badgerNoSync)
@@ -176,6 +174,7 @@ func applyTreeDBProfileIfUnset(profile treedb.Profile, isSet map[string]bool) {
 	setStringIfUnset("treedb-vlog-compression-autotune", formatTreeDBVlogCompressionAutotune(opts.ValueLog.CompressionAutotune.Mode), isSet, treedbVlogCompressionAutotune)
 	setIntIfUnset("treedb-vlog-dict-incompressible-hold-bytes", opts.ValueLog.DictIncompressibleHoldBytes, isSet, treedbVlogDictIncompressibleHoldBytes)
 	setIntIfUnset("treedb-vlog-dict-probe-interval-bytes", opts.ValueLog.DictProbeIntervalBytes, isSet, treedbVlogDictProbeIntervalBytes)
+	setIntIfUnset("treedb-pager-sync-concurrency", opts.PagerSyncConcurrency, isSet, treedbPagerSyncConcurrency)
 }
 
 func formatTreeDBProfileVlogCompressionFlagValue(mode treedb.ValueLogCompressionMode) string {

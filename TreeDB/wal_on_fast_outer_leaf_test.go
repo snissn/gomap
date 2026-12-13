@@ -125,10 +125,10 @@ func TestWALOnFast256B_LiveOuterLeafUsesLZ4AndOptInUsesZSTD(t *testing.T) {
 		}
 	})
 
-	t.Run("durable_defaults_allow_outer_leaf_zstd", func(t *testing.T) {
+	t.Run("durable_defaults_use_lz4_live", func(t *testing.T) {
 		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
-		if !opts.ValueLog.AllowOuterLeafZSTD {
-			t.Fatalf("ProfileCommandWALDurable AllowOuterLeafZSTD=false, want true")
+		if opts.ValueLog.AllowOuterLeafZSTD {
+			t.Fatalf("ProfileCommandWALDurable AllowOuterLeafZSTD=true, want false")
 		}
 	})
 }

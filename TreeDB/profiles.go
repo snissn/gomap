@@ -67,8 +67,9 @@ const (
 	// The four canonical profile strings are the only accepted parser tokens.
 	//
 	// ProfileCommandWALDurable enables command WAL with durable ordinary ACKs,
-	// verified read integrity, ZSTD block compression, and AllowOuterLeafZSTD=true
-	// so both value_vlog and live leaf_vlog flushes use ZSTD.
+	// verified read integrity, and ZSTD block compression with
+	// AllowOuterLeafZSTD=false so live leaf_vlog flushes use fast LZ4 while
+	// CompactStorage repacks outer leaves with ZSTD.
 	ProfileCommandWALDurable = db.ProfileCommandWALDurable
 	// ProfileCommandWALRelaxed enables command WAL with relaxed ordinary ACKs
 	// (explicit *Sync calls remain durable), verified read integrity, and ZSTD
@@ -315,7 +316,7 @@ func applyResolvedDurabilityContract(opts *Options, resolved Profile) {
 // OptionsForEmbedded. Callers can also override layout and codec knobs after
 // construction (for example, setting IndexOuterLeavesInValueLog=false for
 // inline mmap'd leaf pages or ValueLog.AllowOuterLeafZSTD=true to enable ZSTD
-// on live outer-leaf flushes under ProfileCommandWALRelaxed) and call
+// on live outer-leaf flushes under command-WAL profiles) and call
 // DB.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageFull})
 // after Checkpoint for settled disk-footprint measurements.
 //
@@ -557,7 +558,7 @@ func applyNoWALFastProfile(opts *Options) {
 func applyCommandWALDurableProfile(opts *Options) {
 	applyUnsafeFastLayoutProfile(opts)
 	applyBlockZSTDVLogCompressionProfile(opts)
-	opts.ValueLog.AllowOuterLeafZSTD = true
+	opts.ValueLog.AllowOuterLeafZSTD = false
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityDurable
