@@ -38,10 +38,11 @@ type columnarLateTopNSpec struct {
 	phase2FullSlots []int
 
 	// Optional shared int64 Top-K bound for part-level zone pruning in Phase 1.
-	topKBoundCol  string
-	topKBoundSlot int
-	topKBoundDesc bool
-	topKBoundSafe bool
+	topKBoundCol       string
+	topKBoundSlot      int
+	topKBoundDesc      bool
+	topKBoundNullsLast bool
+	topKBoundSafe      bool
 }
 
 func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta) bool {
@@ -226,11 +227,22 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		topKBoundSlot:       -1,
 	}
 
-	// Enable shared int64 Top-K part-level zone pruning when ordering by a
-	// single direct field and NULLS FIRST cannot be violated by a nullable column.
-	if len(phase1OrderBy) == 1 {
+	// Enable shared int64 Top-K part-level zone pruning and min/max-first part
+	// ordering whenever every ORDER BY key is a direct field reference, the
+	// primary key is an integer field, and the Phase-1 filter is guaranteed
+	// infallible. This guarantees that skipping parts/rows beyond the cutoff
+	// can never suppress evaluation errors (e.g. division by zero) from either
+	// computed secondary sort expressions or fallible filter expressions.
+	allDirectOrderBy := len(phase1OrderBy) >= 1 && isInfallibleTopNExpr(phase1Filter)
+	for _, ob := range phase1OrderBy {
+		if slot := directFieldSlot(ob.expr); slot < 0 || slot >= len(phase1Cols) {
+			allDirectOrderBy = false
+			break
+		}
+	}
+	if allDirectOrderBy {
 		if p1Slot := directFieldSlot(phase1OrderBy[0].expr); p1Slot >= 0 && p1Slot < len(phase1Cols) {
-			nullable := true
+			isIntZoneCol := false
 			if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled {
 				fullSlot := phase1FullSlots[p1Slot]
 				fieldPath := cp.projectedFields[fullSlot]
@@ -240,15 +252,16 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 						key = f.Name
 					}
 					if key == fieldPath || f.Name == phase1Cols[p1Slot] {
-						nullable = f.Nullable
+						isIntZoneCol = collections.ColumnarZoneOrderSupportsField(f)
 						break
 					}
 				}
 			}
-			if !nullable || phase1OrderBy[0].nullsLast {
+			if isIntZoneCol {
 				spec.topKBoundCol = phase1Cols[p1Slot]
 				spec.topKBoundSlot = p1Slot
 				spec.topKBoundDesc = phase1OrderBy[0].desc
+				spec.topKBoundNullsLast = phase1OrderBy[0].nullsLast
 				spec.topKBoundSafe = true
 			}
 		}
@@ -260,6 +273,34 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		len(phase1Cols), len(phase2Cols), topKCap,
 	))
 	return true
+}
+
+func isInfallibleTopNExpr(e *CompiledExpr) bool {
+	if e == nil {
+		return true
+	}
+	switch e.kind {
+	case ExprFieldRef, ExprLiteral, ExprParamRef:
+		return true
+	case ExprUnary:
+		switch e.unOp {
+		case OpNot, OpIsNull, OpIsNotNull, OpExists:
+			return isInfallibleTopNExpr(e.child)
+		default:
+			return false
+		}
+	case ExprBinary:
+		switch e.binOp {
+		case OpAnd, OpOr, OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIsDistinctFrom, OpIsNotDistinctFrom:
+			return isInfallibleTopNExpr(e.left) && isInfallibleTopNExpr(e.right)
+		default:
+			return false
+		}
+	case ExprInList, ExprLike:
+		return isInfallibleTopNExpr(e.child)
+	default:
+		return false
+	}
 }
 
 func collectCompiledExprSlots(e *CompiledExpr, out map[int]bool) {
@@ -453,12 +494,20 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	numPhase1 := len(spec.phase1Cols)
 	includeDocIDs := !cp.opts.OmitRowID || !cp.opts.SkipOrderByDocIDTieBreak
 
-	var topKBound *collections.ColumnTopKBound
+	var (
+		topKBound            *collections.ColumnTopKBound
+		orderByZoneCol       string
+		orderByZoneDesc      bool
+		orderByZoneNullsLast bool
+	)
 	if spec.topKBoundSafe && spec.topKBoundSlot >= 0 {
 		topKBound = &collections.ColumnTopKBound{
 			Column: spec.topKBoundCol,
 			Desc:   spec.topKBoundDesc,
 		}
+		orderByZoneCol = spec.topKBoundCol
+		orderByZoneDesc = spec.topKBoundDesc
+		orderByZoneNullsLast = spec.topKBoundNullsLast
 	}
 
 	var (
@@ -498,6 +547,9 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
 		IncludeDocIDs:                 includeDocIDs,
 		TopKBound:                     topKBound,
+		OrderByZoneColumn:             orderByZoneCol,
+		OrderByZoneDesc:               orderByZoneDesc,
+		OrderByZoneNullsLast:          orderByZoneNullsLast,
 		SkipStringDictMaterialization: true,
 		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
@@ -532,7 +584,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 
 		considerRow := func(r int) error {
 			// Fast pre-check against shared int64 Top-K bound before evaluating all keys.
-			if topKBound != nil && spec.topKBoundSlot >= 0 && len(localHeap.entries) >= topKCap {
+			if topKBound != nil && spec.topKBoundSlot >= 0 {
 				cand := scratch.Tuple[spec.topKBoundSlot]
 				if cand.Kind == KindInt64 {
 					if bVal, active := topKBound.Current(); active {
