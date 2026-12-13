@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
@@ -910,7 +913,434 @@ func (s *Server) findUnsortedScanDocumentsWithMeta(col *collections.Collection, 
 	return s.findUnsortedScanDocumentsWithStats(col, meta, decoder, plan)
 }
 
-const maxBorrowedScanMaterializerRetries = 2
+const (
+	maxBorrowedScanMaterializerRetries = 2
+	parallelUnsortedScanMaxWorkers     = 16
+	parallelUnsortedScanMinPartitions  = 8
+)
+
+// testForceSequentialUnsortedScan is used only by tests to compare parallel
+// and sequential unsorted scan outputs on the exact same collection state.
+var testForceSequentialUnsortedScan bool
+
+type parallelFindMatch struct {
+	doc         wire.Document
+	examinedIdx int // 1-based live document index within its partition
+}
+
+type parallelFindPartitionResult struct {
+	matches         []parallelFindMatch
+	examined        int
+	err             error
+	errExaminedIdx  int // 1-based live document index within its partition where err occurred
+	stoppedByLimit  bool
+	stoppedByMaxDoc bool
+}
+
+func canUseParallelUnsortedScan(col *collections.Collection, format collections.DocumentFormat, decoder findDocumentDecoder, plan findPlan, maxDocuments int) bool {
+	if testForceSequentialUnsortedScan || col == nil || col.RLSEnabled() {
+		return false
+	}
+	if runtime.GOMAXPROCS(0) <= 1 {
+		return false
+	}
+	// Shared materializers (TemplateV1) are not safe for concurrent use across
+	// worker goroutines without per-worker materializer setup.
+	if decoder.materializer != nil {
+		return false
+	}
+	if format != collections.DocumentFormatBSON && format != collections.DocumentFormatJSON && format != collections.DocumentFormatDefault {
+		return false
+	}
+	// Small or invalid scan caps stay on the sequential path.
+	if maxDocuments <= 256 {
+		return false
+	}
+	if plan.limit > 0 && int64(plan.skip)+int64(plan.limit) > int64(maxInt) {
+		return false
+	}
+	// Unfiltered queries with a small skip+limit are satisfied in the first
+	// few rows; avoid parallel coordination overhead.
+	if len(plan.predicates) == 0 && len(plan.orBranches) == 0 && len(plan.norBranches) == 0 && plan.limit > 0 {
+		if int64(plan.skip)+int64(plan.limit) <= 256 {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) findUnsortedScanDocumentsParallel(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	decoder findDocumentDecoder,
+	plan findPlan,
+	evalPredicates []findPredicate,
+	hasBoolBranches bool,
+	maxDocuments int,
+) ([]wire.Document, error) {
+	ctx := plan.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hasCtx := ctx.Done() != nil
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > parallelUnsortedScanMaxWorkers {
+		workers = parallelUnsortedScanMaxWorkers
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	targetMatches := 0
+	if plan.limit > 0 {
+		targetMatches = int(plan.skip) + int(plan.limit)
+	}
+	initCap := 0
+	if plan.limit > 0 {
+		initCap = min(int(plan.limit), 256)
+	}
+
+	var (
+		singleMode      bool
+		singleDocs      []wire.Document
+		singleTruncated bool
+
+		initOnce        sync.Once
+		totalPartitions int
+		results         []parallelFindPartitionResult
+		partDone        []bool
+		prefixMu        sync.Mutex
+		prefixNext      int
+		prefixExamined  int
+		prefixMatches   int
+		prefixRemaining atomic.Int64
+		earlyStop       atomic.Bool
+	)
+
+	err := col.ScanBorrowedDocumentsParallelPartitions(ctx, collections.ParallelRowScanOptions{
+		Workers:       workers,
+		MinPartitions: parallelUnsortedScanMinPartitions,
+	}, func(partitionID, numPartitions int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+		if numPartitions <= 1 {
+			singleMode = true
+			singleDocs = make([]wire.Document, 0, initCap)
+			var docArena []byte
+			matched := 0
+			examined := 0
+			for {
+				if hasCtx && examined&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				record, ok, err := next()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
+				if examined >= maxDocuments {
+					singleTruncated = true
+					return collections.ErrStopParallelPartitionScan
+				}
+				examined++
+				var match, okEval bool
+				if !hasBoolBranches {
+					match, okEval, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, evalPredicates)
+					if err != nil {
+						return err
+					}
+					if okEval && !match {
+						continue
+					}
+				}
+				var doc wire.Document
+				if !okEval || hasBoolBranches {
+					doc, err = decoder.decodeBorrowed(record.Document)
+					if err != nil {
+						return err
+					}
+					match, err = documentMatchesPlan(doc, plan)
+					if err != nil {
+						return err
+					}
+				}
+				if !match {
+					continue
+				}
+				if matched < int(plan.skip) {
+					matched++
+					continue
+				}
+				if okEval && !hasBoolBranches {
+					doc, err = decoder.decodeBorrowed(record.Document)
+					if err != nil {
+						return err
+					}
+				}
+				if format == collections.DocumentFormatBSON {
+					if docArena == nil && plan.limit > 0 {
+						const maxInitialDocArenaBytes = 256 << 10
+						perDoc := len(doc) + 16
+						count := min(int(plan.limit), 256)
+						initBytes := min(count*perDoc, maxInitialDocArenaBytes)
+						if initBytes < len(doc) {
+							initBytes = len(doc)
+						}
+						docArena = make([]byte, 0, initBytes)
+					}
+					start := len(docArena)
+					docArena = append(docArena, doc...)
+					end := len(docArena)
+					doc = wire.Document(docArena[start:end:end])
+				}
+				singleDocs = append(singleDocs, doc)
+				matched++
+				if plan.limit > 0 && len(singleDocs) >= int(plan.limit) {
+					return collections.ErrStopParallelPartitionScan
+				}
+			}
+		}
+
+		initOnce.Do(func() {
+			totalPartitions = numPartitions
+			results = make([]parallelFindPartitionResult, numPartitions)
+			partDone = make([]bool, numPartitions)
+			if targetMatches > 0 {
+				prefixRemaining.Store(int64(targetMatches))
+			}
+		})
+
+		if earlyStop.Load() {
+			return collections.ErrStopParallelPartitionScan
+		}
+
+		var (
+			localMatches        []parallelFindMatch
+			localArena          []byte
+			localExamined       int
+			localErr            error
+			localErrExaminedIdx int
+			stoppedByLimit      bool
+			stoppedByMaxDoc     bool
+		)
+		localCap := targetMatches
+		if targetMatches > 0 {
+			if rem := int(prefixRemaining.Load()); rem < localCap {
+				localCap = rem
+			}
+			if localCap <= 0 {
+				return collections.ErrStopParallelPartitionScan
+			}
+		}
+
+		for {
+			if localExamined&63 == 0 {
+				if earlyStop.Load() {
+					return collections.ErrStopParallelPartitionScan
+				}
+				if hasCtx {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+			}
+			record, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				break
+			}
+			if localExamined >= maxDocuments {
+				stoppedByMaxDoc = true
+				break
+			}
+			localExamined++
+
+			var match, okEval bool
+			if !hasBoolBranches {
+				match, okEval, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, evalPredicates)
+				if err != nil {
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
+				}
+				if okEval && !match {
+					continue
+				}
+			}
+			var doc wire.Document
+			if !okEval || hasBoolBranches {
+				doc, err = decoder.decodeBorrowed(record.Document)
+				if err != nil {
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
+				}
+				match, err = documentMatchesPlan(doc, plan)
+				if err != nil {
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+			if okEval && !hasBoolBranches {
+				doc, err = decoder.decodeBorrowed(record.Document)
+				if err != nil {
+					localErr = err
+					localErrExaminedIdx = localExamined
+					break
+				}
+			}
+			if format == collections.DocumentFormatBSON {
+				if localArena == nil && targetMatches > 0 {
+					const maxInitialDocArenaBytes = 16 << 10
+					perDoc := len(doc) + 16
+					count := targetMatches/numPartitions + 2
+					if count > localCap {
+						count = localCap
+					}
+					if count > 16 {
+						count = 16
+					}
+					if count < 1 {
+						count = 1
+					}
+					initBytes := min(count*perDoc, maxInitialDocArenaBytes)
+					if initBytes < len(doc) {
+						initBytes = len(doc)
+					}
+					localArena = make([]byte, 0, initBytes)
+				}
+				start := len(localArena)
+				localArena = append(localArena, doc...)
+				end := len(localArena)
+				doc = wire.Document(localArena[start:end:end])
+			}
+			localMatches = append(localMatches, parallelFindMatch{
+				doc:         doc,
+				examinedIdx: localExamined,
+			})
+			if targetMatches > 0 {
+				if rem := int(prefixRemaining.Load()); rem < localCap {
+					localCap = rem
+				}
+				if len(localMatches) >= localCap {
+					stoppedByLimit = true
+					break
+				}
+			}
+		}
+
+		// If another partition already completed the prefix and signaled
+		// early-stop while we were scanning, do not publish a truncated result.
+		if earlyStop.Load() {
+			return collections.ErrStopParallelPartitionScan
+		}
+
+		results[partitionID] = parallelFindPartitionResult{
+			matches:         localMatches,
+			examined:        localExamined,
+			err:             localErr,
+			errExaminedIdx:  localErrExaminedIdx,
+			stoppedByLimit:  stoppedByLimit,
+			stoppedByMaxDoc: stoppedByMaxDoc,
+		}
+
+		shouldStopAll := false
+		prefixMu.Lock()
+		partDone[partitionID] = true
+		for prefixNext < numPartitions && partDone[prefixNext] {
+			r := &results[prefixNext]
+			validMatches := len(r.matches)
+			if prefixExamined+r.examined > maxDocuments {
+				validMatches = 0
+				for _, m := range r.matches {
+					if prefixExamined+m.examinedIdx <= maxDocuments {
+						validMatches++
+					} else {
+						break
+					}
+				}
+			}
+			prefixMatches += validMatches
+			if targetMatches > 0 && prefixMatches >= targetMatches {
+				prefixRemaining.Store(0)
+				shouldStopAll = true
+				break
+			}
+			if r.err != nil {
+				shouldStopAll = true
+				break
+			}
+			if prefixExamined+r.examined > maxDocuments || r.stoppedByMaxDoc {
+				shouldStopAll = true
+				break
+			}
+			prefixExamined += r.examined
+			if targetMatches > 0 {
+				prefixRemaining.Store(int64(targetMatches - prefixMatches))
+			}
+			prefixNext++
+		}
+		prefixMu.Unlock()
+
+		if shouldStopAll {
+			earlyStop.Store(true)
+			return collections.ErrStopParallelPartitionScan
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if singleMode {
+		if singleTruncated {
+			return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
+		}
+		return singleDocs, nil
+	}
+	if totalPartitions == 0 {
+		return make([]wire.Document, 0, initCap), nil
+	}
+
+	docs := make([]wire.Document, 0, initCap)
+	totalExamined := 0
+	skipped := 0
+	for p := 0; p < totalPartitions; p++ {
+		r := &results[p]
+		for _, m := range r.matches {
+			if totalExamined+m.examinedIdx > maxDocuments {
+				return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
+			}
+			if skipped < int(plan.skip) {
+				skipped++
+				continue
+			}
+			docs = append(docs, m.doc)
+			if plan.limit > 0 && len(docs) >= int(plan.limit) {
+				return docs, nil
+			}
+		}
+		if r.err != nil {
+			if totalExamined+r.errExaminedIdx > maxDocuments {
+				return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
+			}
+			return nil, r.err
+		}
+		if totalExamined+r.examined > maxDocuments || r.stoppedByMaxDoc {
+			return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
+		}
+		totalExamined += r.examined
+	}
+	return docs, nil
+}
 
 // findUnsortedScanDocumentsWithoutStats is deliberately separate from explain
 // accounting. Ordinary find requests must not branch on nil diagnostics for
@@ -932,6 +1362,10 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 	evalPredicates := plan.predicates
 	if !hasBoolBranches && len(evalPredicates) > 1 {
 		evalPredicates = orderPredicatesForFastEval(evalPredicates, evalPredsBuf[:0])
+	}
+	if canUseParallelUnsortedScan(col, format, decoder, plan, maxDocuments) {
+		docs, err := s.findUnsortedScanDocumentsParallel(col, format, decoder, plan, evalPredicates, hasBoolBranches, maxDocuments)
+		return docs, true, err
 	}
 	activeDecoder := decoder
 	var refreshedDecoder *findDocumentDecoder
