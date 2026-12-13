@@ -121,7 +121,8 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		if len(bsonItems) == 0 {
 			return nil, true, nil
 		}
-		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDst("", bsonItems, resultDst)
+		skipOpeningClone := len(bsonItems) > 1 && len(g.probe.meta.Indexes) == 0 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
+		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDstWithOptions("", bsonItems, resultDst, skipOpeningClone)
 	} else {
 		if bsonItems != nil {
 			items, err = tx.prepareNativeBSONSetItems(c.name, bsonItems)
@@ -405,14 +406,13 @@ func (t *NativeJSONTxn) setPrimaryOnlyNativePlan(g *nativeJSONTxnBinding) (bool,
 		effects   []txnhistory.Effect
 		plan      *nativeJSONLogicalInsert
 	)
+	plan = &g.singlePlan
 	if n == 1 {
 		mutations = g.singleMutation[:1]
 		effects = g.singleEffect[:1]
-		plan = &g.singlePlan
 	} else {
-		mutations = make([]memtable.COWMutation, n)
-		effects = make([]txnhistory.Effect, n)
-		plan = &nativeJSONLogicalInsert{}
+		mutations = t.allocBatchMutations(n)
+		effects = t.allocBatchEffects(n)
 	}
 	primaryNS := g.namespace()
 	j := 0

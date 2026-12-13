@@ -77,6 +77,8 @@ type NativeJSONTxn struct {
 	inlineDeps               [8]txnhistory.Dependency
 	inlinePrefetchIDs        [256]byte
 	updatePayloadBuf         []byte
+	batchMutations           []memtable.COWMutation
+	batchEffects             []txnhistory.Effect
 	custody                  *nativeMutationCustody
 	rawStaged                bool
 	structuredBSONUpdate     bool
@@ -1135,10 +1137,53 @@ func (t *NativeJSONTxn) releasePooled() error {
 	if t.pooled && t.count == 1 {
 		admit0 := t.admitStage0
 		buf := t.updatePayloadBuf
-		*t = NativeJSONTxn{admitStage0: admit0, updatePayloadBuf: buf}
+		muts := t.batchMutations
+		if cap(muts) > 64 {
+			muts = nil
+		} else if len(muts) > 0 {
+			clear(muts)
+			muts = muts[:0]
+		}
+		effs := t.batchEffects
+		if cap(effs) > 64 {
+			effs = nil
+		} else if len(effs) > 0 {
+			clear(effs)
+			effs = effs[:0]
+		}
+		*t = NativeJSONTxn{
+			admitStage0:      admit0,
+			updatePayloadBuf: buf,
+			batchMutations:   muts,
+			batchEffects:     effs,
+		}
 		nativeJSONTxnPool.Put(t)
 	}
 	return err
+}
+
+func (t *NativeJSONTxn) allocBatchMutations(n int) []memtable.COWMutation {
+	if t.pooled && t.count == 1 && n <= 64 {
+		if cap(t.batchMutations) < n {
+			t.batchMutations = make([]memtable.COWMutation, n)
+		} else {
+			t.batchMutations = t.batchMutations[:n]
+		}
+		return t.batchMutations
+	}
+	return make([]memtable.COWMutation, n)
+}
+
+func (t *NativeJSONTxn) allocBatchEffects(n int) []txnhistory.Effect {
+	if t.pooled && t.count == 1 && n <= 64 {
+		if cap(t.batchEffects) < n {
+			t.batchEffects = make([]txnhistory.Effect, n)
+		} else {
+			t.batchEffects = t.batchEffects[:n]
+		}
+		return t.batchEffects
+	}
+	return make([]txnhistory.Effect, n)
 }
 
 func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
