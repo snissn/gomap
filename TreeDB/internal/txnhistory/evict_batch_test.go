@@ -343,3 +343,153 @@ func TestBatchEvictNamespaceCompaction(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchEvictNamespaceSaturation(t *testing.T) {
+	const (
+		ringSize      = 65536
+		initialWrites = 32770
+		extraWrites   = 200
+	)
+	j, err := New(ringSize, 256<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	nsFor := func(c uint64) Namespace {
+		return Namespace{Kind: CollectionNamespace, Collection: c, Domain: 1, Interpretation: 1}
+	}
+	key := []byte("shared-key")
+
+	for c := uint64(1); c <= initialWrites; c++ {
+		p, err := j.PrepareEffects(nil, nil, false, []Effect{{
+			Namespace: nsFor(c),
+			Kind:      PointEffect,
+			Key:       key,
+		}})
+		if err != nil || !j.Install(p, c) {
+			t.Fatalf("install c=%d failed: %v", c, err)
+		}
+	}
+
+	verifyHistoryInvariants(t, j)
+	if j.nsLen >= latestNSMask {
+		t.Fatalf("post-saturation nsLen=%d want < %d", j.nsLen, latestNSMask)
+	}
+	_, _, floor := j.State()
+	if floor == 0 {
+		t.Fatalf("expected floor > 0 after saturating 15-bit nsID space, got 0")
+	}
+	// No nonzero namespace may truncate to ID 0 (raw Namespace{}).
+	if j.PointChangedIn(floor, Namespace{}, key) {
+		t.Fatalf("raw Namespace{} falsely reported changed (nonzero namespace truncated to ID 0)")
+	}
+	if changed, err := j.DependenciesChanged(floor, []Dependency{{Namespace: Namespace{}, Kind: PointEffect, Key: key}}); err != nil || changed {
+		t.Fatalf("DependenciesChanged(raw Namespace{}) = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	// Retired writes (c <= floor) must never report a false negative for starts < c.
+	for _, c := range []uint64{1, floor / 2, floor} {
+		ns := nsFor(c)
+		if !j.PointChangedIn(c-1, ns, key) {
+			t.Fatalf("retired write c=%d missed at start=%d (floor=%d)", c, c-1, floor)
+		}
+		if _, err := j.DependenciesChanged(c-1, []Dependency{{Namespace: ns, Kind: PointEffect, Key: key}}); !errors.Is(err, ErrTooOld) {
+			t.Fatalf("retired write c=%d DependenciesChanged(start=%d) err=%v, want ErrTooOld", c, c-1, err)
+		}
+		if j.PointChangedIn(floor, ns, key) {
+			t.Fatalf("retired write c=%d falsely reported changed at start=floor(%d)", c, floor)
+		}
+	}
+
+	// Every retained write (floor < c <= initialWrites) must be detected.
+	for c := floor + 1; c <= initialWrites; c++ {
+		ns := nsFor(c)
+		if !j.PointChangedIn(floor, ns, key) {
+			t.Fatalf("retained write c=%d lost at start=floor(%d)", c, floor)
+		}
+		if j.PointChangedIn(c, ns, key) {
+			t.Fatalf("retained write c=%d falsely changed at start=%d", c, c)
+		}
+		if c == floor+1 || c == latestNSMask || c == latestNSMask+1 || c == initialWrites {
+			if changed, err := j.DependenciesChanged(floor, []Dependency{{Namespace: ns, Kind: PointEffect, Key: key}}); err != nil || !changed {
+				t.Fatalf("retained write c=%d DependenciesChanged(floor=%d) = (%v, %v), want (true, nil)", c, floor, changed, err)
+			}
+			if changed, err := j.DependenciesChanged(c, []Dependency{{Namespace: ns, Kind: PointEffect, Key: key}}); err != nil || changed {
+				t.Fatalf("retained write c=%d DependenciesChanged(start=%d) = (%v, %v), want (false, nil)", c, c, changed, err)
+			}
+		}
+	}
+
+	// Subsequent distinct-namespace installs must not thrash compactNamespaces().
+	compactionsBefore := j.nsCompactions
+	for c := uint64(initialWrites + 1); c <= initialWrites+extraWrites; c++ {
+		p, err := j.PrepareEffects(nil, nil, false, []Effect{{
+			Namespace: nsFor(c),
+			Kind:      PointEffect,
+			Key:       key,
+		}})
+		if err != nil || !j.Install(p, c) {
+			t.Fatalf("extra install c=%d failed: %v", c, err)
+		}
+	}
+	if j.nsCompactions != compactionsBefore || j.nsCompactions > 2 {
+		t.Fatalf("unexpected namespace compaction thrashing: before=%d after=%d (want bounded <= 2)", compactionsBefore, j.nsCompactions)
+	}
+	verifyHistoryInvariants(t, j)
+}
+
+type verifyingCloseLease struct {
+	onClose func()
+	closes  int
+}
+
+func (l *verifyingCloseLease) Close() {
+	l.closes++
+	if l.onClose != nil {
+		l.onClose()
+	}
+}
+
+func TestBatchEvictLeaseClosedAfterRecordCleared(t *testing.T) {
+	const ringSize = 256
+	var j *History
+	var leaseCloseCount int
+	admit := func(a, b, c, d, e uint64) (Lease, error) {
+		l := &verifyingCloseLease{}
+		l.onClose = func() {
+			if j == nil || j.records == nil {
+				return
+			}
+			leaseCloseCount++
+			// Every slot in the evicted batch must already be cleared before Close().
+			for idx := range j.records {
+				if j.records[idx].lease == l {
+					t.Errorf("lease.Close() called while j.records[%d] still references lease (seq=%d)", idx, j.records[idx].seq)
+				}
+			}
+		}
+		return l, nil
+	}
+	var err error
+	j, err = New(ringSize, 64<<20, admit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	ns := Namespace{Kind: CollectionNamespace, Collection: 9, Domain: 1, Interpretation: 1}
+	for seq := uint64(1); seq <= ringSize+32; seq++ {
+		p, err := j.PrepareEffects(nil, nil, false, []Effect{{
+			Namespace: ns,
+			Kind:      PointEffect,
+			Key:       []byte(fmt.Sprintf("lease-order-%06d", seq)),
+		}})
+		if err != nil || !j.Install(p, seq) {
+			t.Fatalf("install seq=%d failed: %v", seq, err)
+		}
+	}
+	if leaseCloseCount == 0 {
+		t.Fatalf("expected batched eviction to close at least one lease")
+	}
+}

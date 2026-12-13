@@ -44,6 +44,8 @@ const (
 	latestTagHomeNSMask = uint64(latestHomeMask) | (uint64(latestTagMask) << latestTagShift) | (uint64(latestNSMask) << latestNSShift)
 	maxRingCapacity     = 1 << latestSlotBits // 262144 (4x MaxJournalCapacity)
 	batchEvictMinRing   = 256
+	batchEvictMax       = 64
+	minFreeNSIDs        = 64
 )
 
 type bulkPointChunk struct {
@@ -606,6 +608,7 @@ type History struct {
 	nsOverflow                                   []nsEntry
 	nsMap                                        map[Namespace]uint16
 	nsLen                                        int
+	nsCompactions                                uint64
 }
 
 // ControlAllocationSizes reports the same concrete original arrays that New
@@ -705,6 +708,7 @@ func (j *History) lookupNamespace(ns Namespace) (uint16, uint64, bool) {
 }
 
 func (j *History) compactNamespaces() {
+	j.nsCompactions++
 	oldInline := j.nsInline
 	oldOverflow := j.nsOverflow
 	oldEntry := func(id uint16) nsEntry {
@@ -762,6 +766,33 @@ func (j *History) internNamespace(ns Namespace) (uint16, uint64) {
 	}
 	if j.nsLen >= latestNSMask {
 		j.compactNamespaces()
+		// Keep bounded headroom when distinct live namespaces saturate the
+		// 15-bit nsID space: retire oldest history in chunks (advancing floor
+		// conservatively) and re-compact so a nonzero namespace is never
+		// truncated to ID 0 and subsequent installs do not thrash compaction.
+		targetMaxNS := latestNSMask - minFreeNSIDs
+		if j.nsLen > targetMaxNS && j.count > 0 {
+			evictChunk := len(j.records) / 16
+			if evictChunk < minFreeNSIDs {
+				evictChunk = minFreeNSIDs
+			}
+			for j.nsLen > targetMaxNS && j.count > 0 {
+				remaining := evictChunk
+				if remaining > j.count {
+					remaining = j.count
+				}
+				for remaining > 0 && j.count > 0 {
+					before := j.count
+					if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
+						j.evictBulkPointsHead()
+					} else {
+						j.evictRegularBatch(remaining)
+					}
+					remaining -= before - j.count
+				}
+				j.compactNamespaces()
+			}
+		}
 	}
 	hash := j.hashNamespace(ns)
 	e := nsEntry{ns: ns, hash: hash}
@@ -852,13 +883,17 @@ func (j *History) evictRegularBatch(target int) {
 	if target > j.count {
 		target = j.count
 	}
+	if target > batchEvictMax {
+		target = batchEvictMax
+	}
 	if target <= 0 {
 		return
 	}
 	var maxSeq uint64
 	var totalReleaseBytes uint64
+	var leases [batchEvictMax]Lease
+	leaseCount := 0
 	rangeCount := 0
-	hasLease := false
 	n := 0
 	for n < target {
 		rec := &j.records[(head+n)&recordMask]
@@ -878,19 +913,13 @@ func (j *History) evictRegularBatch(target int) {
 		}
 		totalReleaseBytes += rec.releaseBytes
 		if rec.lease != nil {
-			hasLease = true
+			leases[leaseCount] = rec.lease
+			leaseCount++
 		}
 		n++
 	}
 	if n == 0 {
 		return
-	}
-	if hasLease {
-		for k := 0; k < n; k++ {
-			if lease := j.records[(head+k)&recordMask].lease; lease != nil {
-				lease.Close()
-			}
-		}
 	}
 	if head+n <= recordLen {
 		clear(j.records[head : head+n])
@@ -908,6 +937,11 @@ func (j *History) evictRegularBatch(target int) {
 	if totalReleaseBytes != 0 {
 		j.bytes -= totalReleaseBytes
 	}
+	// Release charged leases only after index entries, FIFO record aliases,
+	// and accounting counters have been cleared (matching Evict's contract).
+	for k := 0; k < leaseCount; k++ {
+		leases[k].Close()
+	}
 }
 
 func (j *History) evictForInstall(logicalNeeded, physicalNeeded int, bytesNeeded uint64, needBulkSlot bool) {
@@ -922,8 +956,8 @@ func (j *History) evictForInstall(logicalNeeded, physicalNeeded int, bytesNeeded
 		return
 	}
 	batchTarget := len(j.records) / 16
-	if batchTarget > 64 {
-		batchTarget = 64
+	if batchTarget > batchEvictMax {
+		batchTarget = batchEvictMax
 	}
 	for j.count > 0 && (j.logicalCount+logicalNeeded > len(j.records) || j.count+physicalNeeded > len(j.records) || j.bytes > j.maxBytes-bytesNeeded || (needBulkSlot && j.bulkCount >= len(j.bulkChunks))) {
 		if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
@@ -1557,6 +1591,16 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 		var cachedNSHash uint64
 		hasCachedNS := false
 		for _, e := range j.pending.effects {
+			var nsID uint16
+			var nsHash uint64
+			if !e.barrier && !e.rangeEffect {
+				if !hasCachedNS || e.namespace != cachedNS {
+					cachedNS = e.namespace
+					cachedNSID, cachedNSHash = j.internNamespace(e.namespace)
+					hasCachedNS = true
+				}
+				nsID, nsHash = cachedNSID, cachedNSHash
+			}
 			slot := (j.head + j.count) & recordMask
 			record := &j.records[slot]
 			*record = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
@@ -1579,14 +1623,9 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 				j.ranges++
 				j.rangeSeq = seq
 			} else {
-				if !hasCachedNS || e.namespace != cachedNS {
-					cachedNS = e.namespace
-					cachedNSID, cachedNSHash = j.internNamespace(e.namespace)
-					hasCachedNS = true
-				}
-				fullHash := maphash.String(j.seed, e.key) ^ cachedNSHash
+				fullHash := maphash.String(j.seed, e.key) ^ nsHash
 				home := uint32(fullHash) & indexMask
-				wantTagHomeNS := packLatestTagHomeNS(home, fullHash, cachedNSID)
+				wantTagHomeNS := packLatestTagHomeNS(home, fullHash, nsID)
 				i := int(home)
 				for {
 					ent := &j.index[i]
@@ -1871,8 +1910,10 @@ func (j *History) Close() {
 			if rec.seq > j.floor {
 				j.floor = rec.seq
 			}
-			if rec.lease != nil {
-				rec.lease.Close()
+			lease := rec.lease
+			*rec = mutation{}
+			if lease != nil {
+				lease.Close()
 			}
 		}
 	}
