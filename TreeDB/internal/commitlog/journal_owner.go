@@ -2124,7 +2124,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
 		return lsn, false, flushedDirectly, err
 	}
-	if !flush || fixedFlushDeferred {
+	if !flush || (fixedFlushDeferred && !flushSync) {
 		return lsn, fixedFlushDeferred, false, nil
 	}
 	if flushedDirectly {

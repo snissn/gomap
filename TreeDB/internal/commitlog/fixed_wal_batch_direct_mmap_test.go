@@ -131,6 +131,25 @@ func TestTryAppendFixedCommandV2DirectMmapParityAndFallback(t *testing.T) {
 		t.Fatalf("fallback append with non-empty pending: lsn=%d deferred=%v flushed=%v err=%v", lsn5, deferred, flushed, err)
 	}
 
+	// 5. Explicit flushSync=true must flush even when DeferFixedFlush=true.
+	lsn6, _, err := j.AppendCommandObservedWithOptionsAndFlush(CommandEnvelope{
+		Version:         CommandFrameVersionV2,
+		DurabilityClass: CommandDurabilityDurable,
+		Kind:            CommandKindRawKVBatch,
+		Scope:           CommandScopeRawKV,
+		PayloadFormat:   PayloadFormatRawKVBatchV1,
+		Payload:         smallPayload,
+	}, CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true, TrustedNoExternalRIDs: true, DeferFixedFlush: true}, true, nil, nil)
+	if err != nil || lsn6 != 6 {
+		t.Fatalf("sync append with DeferFixedFlush: lsn=%d err=%v", lsn6, err)
+	}
+	j.mu.Lock()
+	afterSyncPending := len(j.writer.fixed.pending)
+	j.mu.Unlock()
+	if afterSyncPending != 0 {
+		t.Fatalf("expected flushSync=true with DeferFixedFlush=true to flush pending bytes, got len=%d", afterSyncPending)
+	}
+
 	if err := j.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -152,7 +171,7 @@ func TestTryAppendFixedCommandV2DirectMmapParityAndFallback(t *testing.T) {
 		}
 		gotLSNs = append(gotLSNs, env.LSN)
 		switch env.LSN {
-		case 1, 4, 5:
+		case 1, 4, 5, 6:
 			if !bytes.Equal(env.Payload, smallPayload) {
 				t.Fatalf("LSN %d payload mismatch", env.LSN)
 			}
@@ -162,8 +181,8 @@ func TestTryAppendFixedCommandV2DirectMmapParityAndFallback(t *testing.T) {
 			}
 		}
 	}
-	if len(gotLSNs) != 5 {
-		t.Fatalf("expected 5 recovered frames, got %v", gotLSNs)
+	if len(gotLSNs) != 6 {
+		t.Fatalf("expected 6 recovered frames, got %v", gotLSNs)
 	}
 
 	f, err := os.Open(activePath)
@@ -176,7 +195,7 @@ func TestTryAppendFixedCommandV2DirectMmapParityAndFallback(t *testing.T) {
 		scanLSNs = append(scanLSNs, lsn)
 		return nil
 	})
-	if err != nil || !handled || emptyFixed || len(scanLSNs) != 5 {
+	if err != nil || !handled || emptyFixed || len(scanLSNs) != 6 {
 		t.Fatalf("TryScanFixedWALFileLSNs: handled=%v empty=%v lsns=%v err=%v", handled, emptyFixed, scanLSNs, err)
 	}
 }
