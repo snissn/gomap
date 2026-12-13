@@ -376,10 +376,7 @@ func admitVerifiedCachedLeafPageWithShape(cache *leafPageReadCache, ptr page.Lea
 	if dictionary && !cowReadPolicyAllows(limits, limits) {
 		return false, valuelog.ErrCOWReadUnsupported
 	}
-	if cache.markRecordChecksumVerifiedAndCOWPolicyWithShape(ptr, verifiedPage, true, dictionary, limits, cert) {
-		return true, nil
-	}
-	return cache.storeReadMissWithCOWPolicyAndShape(ptr, verifiedPage, true, dictionary, limits, cert), nil
+	return cache.admitVerifiedWithShape(ptr, verifiedPage, dictionary, limits, cert), nil
 }
 
 // The caller holds beginRead, so the captured Set and reader cannot detach.

@@ -115,10 +115,12 @@ const (
 )
 
 // defaultSemanticLeafPageReadCacheEntries sizes the standalone semantic/collection
-// outer-leaf read cache ceiling at 32768 entries (128 MiB of 4 KiB pages).
-// Page backing buffers are lazily allocated per populated slot, so small
-// databases only pay fixed slot metadata overhead until leaves are cached.
-const defaultSemanticLeafPageReadCacheEntries = 32768
+// outer-leaf read cache ceiling at 65536 entries (256 MiB of 4 KiB pages).
+// Page backing buffers and COW shape certificates are lazily allocated per
+// populated slot, so small databases only pay compact slot metadata overhead
+// (~9.25 MiB eager metadata with 128 B slots) until leaves are cached while
+// 1M-doc collections (~180 MiB leaf working set) stay mostly resident.
+const defaultSemanticLeafPageReadCacheEntries = 65536
 
 // defaultSemanticGroupedFrameCacheEntries and defaultSemanticGroupedFrameCacheMaxBytes
 // size the standalone semantic/collection decoded value-log grouped-frame cache
@@ -335,8 +337,8 @@ func OptionsFor(profile Profile, dir string) Options {
 // (MemtableWorkloadSemantic -> "cow_btree" + StandaloneCOWMemtableLimits when
 // MemtableMode is empty or "auto" on writable, non-backend-only opens).
 //
-// It also sets LeafPageReadCacheEntries to 32768 (128 MiB ceiling, lazily
-// allocated per populated 4 KiB slot so small DBs do not preallocate 128 MiB)
+// It also sets LeafPageReadCacheEntries to 65536 (256 MiB ceiling, lazily
+// allocated per populated 4 KiB slot so small DBs do not preallocate 256 MiB)
 // when TREEDB_LEAF_PAGE_CACHE_ENTRIES is unset. Callers may still disable the
 // cache with LeafPageReadCacheEntries = -1 or set any explicit positive value.
 //
