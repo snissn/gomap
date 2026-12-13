@@ -9798,6 +9798,7 @@ type DB struct {
 	mu                         sync.RWMutex
 	flushMu                    sync.Mutex
 	writeMu                    sync.RWMutex
+	batchApplyMu               sync.Mutex
 	updateLocks                keyupdate.Locks
 	updateGateMu               sync.Mutex
 	activeUpdateCount          atomic.Int64
@@ -39149,7 +39150,7 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 	allowStableViewValueBorrow bool,
 	retainMainMems *[]memtable.Table,
 	retainStableViewValueMems *[]memtable.Table,
-	failMemtableApply func(*memShard, error) error,
+	failMemtableApply func(error) error,
 ) (bool, error) {
 	if !b.canApplySmallSelectedSortedShard(shardCounts, allowBatchArenaBorrow, allowStableViewValueBorrow) {
 		return false, nil
@@ -39180,6 +39181,23 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 		shardLast[s] = key
 	}
 	const storeInlinePtrValues = false
+	var lockedShards [2]*memShard
+	lockedCount := 0
+	for i, count := range shardCounts {
+		if count <= 0 || shardFirst[i] == nil {
+			continue
+		}
+		shard := &b.db.mutableShards[i]
+		shard.mu.Lock()
+		lockedShards[lockedCount] = shard
+		lockedCount++
+	}
+	unlockLockedShards := func() {
+		for k := lockedCount - 1; k >= 0; k-- {
+			lockedShards[k].mu.Unlock()
+		}
+		lockedCount = 0
+	}
 	for i, count := range shardCounts {
 		if count <= 0 {
 			continue
@@ -39189,7 +39207,6 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 			continue
 		}
 		shard := &b.db.mutableShards[i]
-		shard.mu.Lock()
 		reserveMemtableEntries(b.db, shard.mem, count)
 		applyFallback := func() error {
 			for idx, op := range b.entries {
@@ -39206,11 +39223,19 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 			}
 			return nil
 		}
+		accountPartialAndFail := func(err error) (bool, error) {
+			newBytes := shard.mem.Size()
+			b.db.noteMutableShardWrittenLocked(shard)
+			b.db.mutableBytes.Add(newBytes - shard.bytes)
+			shard.bytes = newBytes
+			unlockLockedShards()
+			return true, failMemtableApply(err)
+		}
 		if allowStableViewValueBorrow {
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
 			if !ok {
 				if err := applyFallback(); err != nil {
-					return true, failMemtableApply(shard, err)
+					return accountPartialAndFail(err)
 				}
 			} else if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, true, storeInlinePtrValues, nil); borrowed {
 				*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
@@ -39219,7 +39244,7 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueCopier)
 			if !ok {
 				if err := applyFallback(); err != nil {
-					return true, failMemtableApply(shard, err)
+					return accountPartialAndFail(err)
 				}
 			} else {
 				applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, i, count, first, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
@@ -39228,7 +39253,7 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
 			if !ok {
 				if err := applyFallback(); err != nil {
-					return true, failMemtableApply(shard, err)
+					return accountPartialAndFail(err)
 				}
 			} else if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, i, count, first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
 				*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
@@ -39244,8 +39269,8 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 		shard.bytes = newBytes
 		b.db.noteMutableShardWrittenLocked(shard)
 		b.db.mutableBytes.Add(delta)
-		shard.mu.Unlock()
 	}
+	unlockLockedShards()
 	return true, nil
 }
 
@@ -41375,7 +41400,17 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 	var stableViewValueLeaseBytes int64
 	stableViewValueLeaseFinalized := false
 	admission := mvccadmission.Cut{}
-	defer admission.Abort()
+	batchApplyLocked := false
+	unlockBatchApply := func() {
+		if batchApplyLocked {
+			batchApplyLocked = false
+			b.db.batchApplyMu.Unlock()
+		}
+	}
+	defer func() {
+		admission.Abort()
+		unlockBatchApply()
+	}()
 	finalizeStableViewValueLease := func() {
 		if stableViewValueLeaseFinalized || len(retainStableViewValueMems) == 0 {
 			return
@@ -41391,6 +41426,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		// Partial apply still changes the physical source, including a failed batch.
 		admission.Refuse()
 		admission.Commit()
+		unlockBatchApply()
 		finalizeStableViewValueLease()
 		unlockWriteMu()
 		if err == nil {
@@ -41407,15 +41443,6 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			b.db.reportError(fmt.Errorf("cachingdb: post-command-wal batch apply failed: %w", err))
 		}
 		return err
-	}
-	failMemtableApply := func(shard *memShard, err error) error {
-		// Account partial apply before releasing the shard/public publication authority.
-		newBytes := shard.mem.Size()
-		b.db.noteMutableShardWrittenLocked(shard)
-		b.db.mutableBytes.Add(newBytes - shard.bytes)
-		shard.bytes = newBytes
-		shard.mu.Unlock()
-		return failMemtableApplyAfterUnlock(err)
 	}
 
 	if b.db.cow != nil && len(b.entries) == 0 && b.db.disableJournal && !b.hasViewOps && len(b.stableViewValueLeaseChunks) == 0 {
@@ -41953,6 +41980,11 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		// entry slices. This converts a large retained tail into tight slices.
 		b.maybeCompactUnderfilledArenaTails()
 	}
+	// Serialize multi-shard batch publication independently of whether MVCC
+	// admission cuts are active, so overlapping concurrent batches never
+	// interleave shard updates or produce mixed postimages.
+	b.db.batchApplyMu.Lock()
+	batchApplyLocked = true
 	admission = b.db.beginMVCCInputCut()
 	admission.ObserveSummary(b.mvccSummary)
 	b.db.conditionalRecordCommittedEntries(b.entries, nil)
@@ -42006,7 +42038,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			allowStableViewValueBorrow,
 			&retainMainMems,
 			&retainStableViewValueMems,
-			failMemtableApply,
+			failMemtableApplyAfterUnlock,
 		)
 		if err != nil {
 			return err
@@ -42092,6 +42124,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 	}
 
 	admission.Commit()
+	unlockBatchApply()
 	// 3. Threshold Check
 	if b.db.mutableBytes.Load() > b.db.mutableFlushThreshold() {
 		needRotate = true

@@ -285,7 +285,7 @@ func (db *DB) noteWriteKeysBatch(entries []batch.Entry) {
 	}
 }
 
-func (b *Batch) applyShardDeleteIdxs(
+func (b *Batch) applyShardDeleteIdxsLocked(
 	shardIdx int,
 	idxs []int,
 	shardHashes []uint64,
@@ -294,7 +294,6 @@ func (b *Batch) applyShardDeleteIdxs(
 ) batchShardApplyResult {
 	var res batchShardApplyResult
 	shard := &b.db.mutableShards[shardIdx]
-	shard.mu.Lock()
 	reserveMemtableEntries(b.db, shard.mem, len(idxs))
 	useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
 	useSteal = allowBatchArenaBorrow && useSteal
@@ -320,7 +319,6 @@ func (b *Batch) applyShardDeleteIdxs(
 				b.db.noteMutableShardWrittenLocked(shard)
 				b.db.mutableBytes.Add(newBytes - shard.bytes)
 				shard.bytes = newBytes
-				shard.mu.Unlock()
 				res.err = err
 				return res
 			}
@@ -344,7 +342,6 @@ func (b *Batch) applyShardDeleteIdxs(
 				b.db.noteMutableShardWrittenLocked(shard)
 				b.db.mutableBytes.Add(newBytes - shard.bytes)
 				shard.bytes = newBytes
-				shard.mu.Unlock()
 				res.err = err
 				return res
 			}
@@ -356,11 +353,10 @@ func (b *Batch) applyShardDeleteIdxs(
 	shard.bytes = newBytes
 	b.db.noteMutableShardWrittenLocked(shard)
 	b.db.mutableBytes.Add(delta)
-	shard.mu.Unlock()
 	return res
 }
 
-func (b *Batch) applyShardEntries(
+func (b *Batch) applyShardEntriesLocked(
 	shardIdx int,
 	entries []batch.Entry,
 	entryHashes []uint64,
@@ -370,7 +366,6 @@ func (b *Batch) applyShardEntries(
 ) batchShardApplyResult {
 	var res batchShardApplyResult
 	shard := &b.db.mutableShards[shardIdx]
-	shard.mu.Lock()
 	reserveMemtableEntries(b.db, shard.mem, len(entries))
 	useStream := b.streamEligible
 	useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
@@ -398,7 +393,6 @@ func (b *Batch) applyShardEntries(
 							b.db.noteMutableShardWrittenLocked(shard)
 							b.db.mutableBytes.Add(newBytes - shard.bytes)
 							shard.bytes = newBytes
-							shard.mu.Unlock()
 							res.err = err
 							return res
 						}
@@ -461,7 +455,6 @@ func (b *Batch) applyShardEntries(
 					b.db.noteMutableShardWrittenLocked(shard)
 					b.db.mutableBytes.Add(newBytes - shard.bytes)
 					shard.bytes = newBytes
-					shard.mu.Unlock()
 					res.err = err
 					return res
 				}
@@ -503,7 +496,6 @@ func (b *Batch) applyShardEntries(
 	shard.bytes = newBytes
 	b.db.noteMutableShardWrittenLocked(shard)
 	b.db.mutableBytes.Add(delta)
-	shard.mu.Unlock()
 	return res
 }
 
@@ -536,10 +528,22 @@ func (b *Batch) applyShardDeleteIdxSets(
 		results = make([]batchShardApplyResult, len(activeShards))
 	}
 
+	// Lock all touched shards in strictly ascending index order so the batch
+	// publishes atomically across shards against concurrent point writes and
+	// point reads, while still applying disjoint shards in parallel.
+	for _, shardIdx := range activeShards {
+		b.db.mutableShards[shardIdx].mu.Lock()
+	}
+	defer func() {
+		for i := len(activeShards) - 1; i >= 0; i-- {
+			b.db.mutableShards[activeShards[i]].mu.Unlock()
+		}
+	}()
+
 	workers := batchParallelApplyWorkers(len(activeShards), len(b.entries))
 	if workers <= 1 {
 		for slot, shardIdx := range activeShards {
-			res := b.applyShardDeleteIdxs(shardIdx, shardIdxSets[shardIdx], shardHashes, allFullKeyHashes, allowBatchArenaBorrow)
+			res := b.applyShardDeleteIdxsLocked(shardIdx, shardIdxSets[shardIdx], shardHashes, allFullKeyHashes, allowBatchArenaBorrow)
 			results[slot] = res
 			if res.retainMainMem != nil {
 				*retainMainMems = appendUniqueMemtable(*retainMainMems, res.retainMainMem)
@@ -559,7 +563,7 @@ func (b *Batch) applyShardDeleteIdxSets(
 					return
 				}
 				shardIdx := activeShards[slot]
-				results[slot] = b.applyShardDeleteIdxs(shardIdx, shardIdxSets[shardIdx], shardHashes, allFullKeyHashes, allowBatchArenaBorrow)
+				results[slot] = b.applyShardDeleteIdxsLocked(shardIdx, shardIdxSets[shardIdx], shardHashes, allFullKeyHashes, allowBatchArenaBorrow)
 			}
 		}
 		for w := 1; w < workers; w++ {
@@ -632,6 +636,18 @@ func (b *Batch) applyShardEntriesGroups(
 		results = make([]batchShardApplyResult, len(activeShards))
 	}
 
+	// Lock all touched shards in strictly ascending index order so the batch
+	// publishes atomically across shards against concurrent point writes and
+	// point reads, while still applying disjoint shards in parallel.
+	for _, shardIdx := range activeShards {
+		b.db.mutableShards[shardIdx].mu.Lock()
+	}
+	defer func() {
+		for i := len(activeShards) - 1; i >= 0; i-- {
+			b.db.mutableShards[activeShards[i]].mu.Unlock()
+		}
+	}()
+
 	workers := batchParallelApplyWorkers(len(activeShards), len(b.entries))
 	if workers <= 1 {
 		for slot, shardIdx := range activeShards {
@@ -639,7 +655,7 @@ func (b *Batch) applyShardEntriesGroups(
 			if useEntryHashes {
 				hashes = shardEntryHashes[shardIdx]
 			}
-			res := b.applyShardEntries(shardIdx, shardEntries[shardIdx], hashes, useEntryHashes, allowBatchArenaBorrow, allowStableViewValueBorrow)
+			res := b.applyShardEntriesLocked(shardIdx, shardEntries[shardIdx], hashes, useEntryHashes, allowBatchArenaBorrow, allowStableViewValueBorrow)
 			results[slot] = res
 			if res.retainMainMem != nil {
 				*retainMainMems = appendUniqueMemtable(*retainMainMems, res.retainMainMem)
@@ -666,7 +682,7 @@ func (b *Batch) applyShardEntriesGroups(
 				if useEntryHashes {
 					hashes = shardEntryHashes[shardIdx]
 				}
-				results[slot] = b.applyShardEntries(shardIdx, shardEntries[shardIdx], hashes, useEntryHashes, allowBatchArenaBorrow, allowStableViewValueBorrow)
+				results[slot] = b.applyShardEntriesLocked(shardIdx, shardEntries[shardIdx], hashes, useEntryHashes, allowBatchArenaBorrow, allowStableViewValueBorrow)
 			}
 		}
 		for w := 1; w < workers; w++ {

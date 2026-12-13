@@ -395,3 +395,80 @@ func TestPointWriteFastPath_ShardLimitEnforced(t *testing.T) {
 		t.Fatalf("Delete: expected ErrMemtableFull, got %v", err)
 	}
 }
+
+func TestBatchParallelApply_ConcurrentOverlappingBatchesAtomic(t *testing.T) {
+	db, err := Open(t.TempDir(), NewMockBackend(), Options{
+		DisableWAL:     true,
+		AllowUnsafe:    true,
+		FlushThreshold: 256 << 20,
+		MemtableMode:   "append_only",
+		MemtableShards: 16,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const keyCount = 4096
+	keys := make([][]byte, keyCount)
+	for i := 0; i < keyCount; i++ {
+		keys[i] = []byte(fmt.Sprintf("overlap-key-%05d", i))
+	}
+
+	for round := 0; round < 6; round++ {
+		ba := db.NewBatchWithSize(keyCount)
+		bb := db.NewBatchWithSize(keyCount)
+		for i := 0; i < keyCount; i++ {
+			if err := ba.Set(keys[i], []byte("a")); err != nil {
+				t.Fatalf("round %d ba.Set: %v", round, err)
+			}
+			if err := bb.Set(keys[i], []byte("b")); err != nil {
+				t.Fatalf("round %d bb.Set: %v", round, err)
+			}
+		}
+
+		start := make(chan struct{})
+		errCh := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- ba.Write()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- bb.Write()
+		}()
+		close(start)
+		wg.Wait()
+		close(errCh)
+		_ = ba.Close()
+		_ = bb.Close()
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("round %d Write: %v", round, err)
+			}
+		}
+
+		var countA, countB int
+		for i := 0; i < keyCount; i++ {
+			got, err := db.Get(keys[i])
+			if err != nil {
+				t.Fatalf("round %d Get(%d): %v", round, i, err)
+			}
+			switch string(got) {
+			case "a":
+				countA++
+			case "b":
+				countB++
+			default:
+				t.Fatalf("round %d key %d unexpected value %q", round, i, got)
+			}
+		}
+		if countA != keyCount && countB != keyCount {
+			t.Fatalf("round %d torn state: a=%d b=%d", round, countA, countB)
+		}
+	}
+}

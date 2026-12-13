@@ -112,3 +112,84 @@ func TestPublicPointWriteFastPath_ConcurrentMVCCActivationRace(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicProfileFast_ConcurrentOverlappingBatchesAtomic(t *testing.T) {
+	opts := OptionsFor(ProfileFast, t.TempDir())
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	const keyCount = 4096
+	keys := make([][]byte, keyCount)
+	for i := 0; i < keyCount; i++ {
+		keys[i] = []byte(fmt.Sprintf("atomic-batch-key-%05d", i))
+	}
+
+	valA := []byte("a")
+	valB := []byte("b")
+
+	for round := 0; round < 8; round++ {
+		ba := database.NewBatchWithSize(keyCount)
+		bb := database.NewBatchWithSize(keyCount)
+		for i := 0; i < keyCount; i++ {
+			if err := ba.Set(keys[i], valA); err != nil {
+				_ = ba.Close()
+				_ = bb.Close()
+				t.Fatalf("round %d ba.Set(%d): %v", round, i, err)
+			}
+			if err := bb.Set(keys[i], valB); err != nil {
+				_ = ba.Close()
+				_ = bb.Close()
+				t.Fatalf("round %d bb.Set(%d): %v", round, i, err)
+			}
+		}
+
+		start := make(chan struct{})
+		errCh := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- ba.Write()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- bb.Write()
+		}()
+		close(start)
+		wg.Wait()
+		close(errCh)
+		_ = ba.Close()
+		_ = bb.Close()
+
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("round %d concurrent Write: %v", round, err)
+			}
+		}
+
+		var countA, countB, countOther int
+		for i := 0; i < keyCount; i++ {
+			got, err := database.Get(keys[i])
+			if err != nil {
+				t.Fatalf("round %d Get(%d): %v", round, i, err)
+			}
+			switch string(got) {
+			case "a":
+				countA++
+			case "b":
+				countB++
+			default:
+				countOther++
+			}
+		}
+		if countOther != 0 || (countA != keyCount && countB != keyCount) {
+			t.Fatalf("round %d torn concurrent batch state: a=%d b=%d other=%d (want all %d a or all %d b)",
+				round, countA, countB, countOther, keyCount, keyCount)
+		}
+	}
+}
