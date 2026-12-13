@@ -2,6 +2,7 @@ package txnhistory
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -163,6 +164,239 @@ func TestBuildPrebuiltEffectsMultiNamespaceAndOrder(t *testing.T) {
 	for i := range pb.effects {
 		if pb.effects[i].namespace != pb2.effects[i].namespace || pb.effects[i].key != pb2.effects[i].key {
 			t.Fatalf("sorted vs unsorted mismatch at %d: %+v vs %+v", i, pb.effects[i], pb2.effects[i])
+		}
+	}
+}
+
+func TestPrebuiltEffectsPreparationAllocationSizesMatchesAdmit(t *testing.T) {
+	ns := Namespace{Kind: CollectionNamespace, Collection: 3, Domain: 1, Interpretation: 1}
+	makeEffects := func(n int) []Effect {
+		out := make([]Effect, n)
+		for i := range out {
+			out[i] = Effect{Namespace: ns, Kind: PointEffect, Key: []byte(fmt.Sprintf("k-%06d", i))}
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name     string
+		ring     int
+		maxBytes uint64
+		count    int
+		wantZero bool
+	}{
+		{"small-indexed", 256, 1 << 20, 16, false},
+		{"bulk-external", 256, 1 << 20, 96, false},
+		{"effect-collapse", 64, 1 << 20, 96, true},
+		{"byte-collapse", 256, 512, 96, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pb, err := BuildPrebuiltEffects(makeEffects(tc.count))
+			if err != nil || pb == nil {
+				t.Fatalf("BuildPrebuiltEffects: %v", err)
+			}
+			defer pb.Release()
+
+			var calls [][5]uint64
+			h, err := New(tc.ring, tc.maxBytes, func(a, b, c, d, e uint64) (Lease, error) {
+				calls = append(calls, [5]uint64{a, b, c, d, e})
+				return nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			calls = nil
+
+			sizes := pb.PreparationAllocationSizes(tc.ring, tc.maxBytes)
+			if tc.wantZero && sizes != ([5]uint64{}) {
+				t.Fatalf("sizes=%v want zero", sizes)
+			}
+			if !tc.wantZero && sizes == ([5]uint64{}) {
+				t.Fatalf("sizes=zero want non-zero")
+			}
+
+			prep, err := h.PreparePrebuiltEffects(pb)
+			if err != nil {
+				t.Fatalf("PreparePrebuiltEffects: %v", err)
+			}
+			defer prep.Cancel()
+			if tc.wantZero {
+				if len(calls) != 0 {
+					t.Fatalf("collapsed PreparePrebuiltEffects admitted %v", calls)
+				}
+			} else if len(calls) != 1 || calls[0] != sizes {
+				t.Fatalf("admit=%v want %v", calls, sizes)
+			}
+		})
+	}
+}
+
+func TestPrebuiltEffectsExternalBulkChunkParityEvictionAndRace(t *testing.T) {
+	const ringSize = 256
+	ref, err := New(ringSize, 4<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ref.Close()
+	got, err := New(ringSize, 4<<20, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+
+	ns1 := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 0, Interpretation: 1}
+	ns2 := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	ns3 := Namespace{Kind: CollectionNamespace, Collection: 2, Domain: 0, Interpretation: 1}
+
+	seq := uint64(0)
+	var wg sync.WaitGroup
+	for step := 0; step < 30; step++ {
+		count := 80 + (step%3)*32 // forces frequent wrap-around evictions on 256-slot ring
+		effects := make([]Effect, 0, count+2)
+		for i := 0; i < count; i++ {
+			ns := ns1
+			if i%3 == 1 {
+				ns = ns2
+			} else if i%3 == 2 {
+				ns = ns3
+			}
+			effects = append(effects, Effect{
+				Namespace: ns,
+				Kind:      PointEffect,
+				Key:       []byte(fmt.Sprintf("k-%04d", (step*41+i*5)%400)),
+			})
+		}
+		if step%4 == 0 {
+			effects = append(effects, Effect{
+				Namespace: ns2,
+				Kind:      RangeEffect,
+				Key:       []byte("k-0100"),
+				End:       []byte("k-0120"),
+			})
+		}
+
+		pb, err := BuildPrebuiltEffects(effects)
+		if err != nil || pb == nil {
+			t.Fatalf("step %d BuildPrebuiltEffects: %v", step, err)
+		}
+
+		pRef, err := ref.PrepareEffects(nil, nil, false, effects)
+		if err != nil {
+			t.Fatalf("step %d ref PrepareEffects: %v", step, err)
+		}
+		pGot, err := got.PreparePrebuiltEffects(pb)
+		if err != nil {
+			t.Fatalf("step %d got PreparePrebuiltEffects: %v", step, err)
+		}
+		seq++
+		if !ref.Install(pRef, seq) || !got.Install(pGot, seq) {
+			t.Fatalf("step %d Install failed", step)
+		}
+		// Release concurrently with subsequent steps to stress atomic refcounting under -race.
+		wg.Add(1)
+		go func(p *PrebuiltEffects) {
+			defer wg.Done()
+			p.Release()
+			p.Release() // idempotent double-release check
+		}(pb)
+
+		// State and Counts must match PrepareEffects identically.
+		rCount, rBytes, rFloor := ref.State()
+		gCount, gBytes, gFloor := got.State()
+		if rCount != gCount || rBytes != gBytes || rFloor != gFloor {
+			t.Fatalf("step %d State mismatch: ref=(%d,%d,%d) got=(%d,%d,%d)", step, rCount, rBytes, rFloor, gCount, gBytes, gFloor)
+		}
+		rPts, rRng, rBar := ref.Counts()
+		gPts, gRng, gBar := got.Counts()
+		if rPts != gPts || rRng != gRng || rBar != gBar {
+			t.Fatalf("step %d Counts mismatch: ref=(%d,%d,%v) got=(%d,%d,%v)", step, rPts, rRng, rBar, gPts, gRng, gBar)
+		}
+
+		starts := []uint64{rFloor, seq}
+		if rFloor > 0 {
+			starts = append(starts, rFloor-1)
+		}
+		if seq > rFloor {
+			starts = append(starts, seq-1)
+		}
+		for _, st := range starts {
+			for _, ns := range []Namespace{ns1, ns2, ns3} {
+				for _, k := range []string{"k-0000", "k-0050", "k-0105", "k-0200", "k-0399", "missing"} {
+					if ref.PointChangedIn(st, ns, []byte(k)) != got.PointChangedIn(st, ns, []byte(k)) {
+						t.Fatalf("step %d PointChangedIn(st=%d, ns=%+v, k=%q) mismatch", step, st, ns, k)
+					}
+				}
+				for _, rng := range [][2]string{{"k-0000", "k-0010"}, {"k-0095", "k-0110"}, {"k-0250", "k-0260"}, {"z-0000", "z-0010"}} {
+					if ref.RangeChangedIn(st, ns, []byte(rng[0]), []byte(rng[1])) != got.RangeChangedIn(st, ns, []byte(rng[0]), []byte(rng[1])) {
+						t.Fatalf("step %d RangeChangedIn(st=%d, ns=%+v, [%q,%q)) mismatch", step, st, ns, rng[0], rng[1])
+					}
+				}
+			}
+		}
+	}
+	wg.Wait()
+
+	// Verify direct Evict() handles external bulk chunks cleanly.
+	for got.count > 0 {
+		got.Evict()
+	}
+	if n, b, _ := got.State(); n != 0 || b != 0 {
+		t.Fatalf("after drain State=(%d,%d) want (0,0)", n, b)
+	}
+	if pts, rng, bar := got.Counts(); pts != 0 || rng != 0 || bar {
+		t.Fatalf("after drain Counts=(%d,%d,%v) want (0,0,false)", pts, rng, bar)
+	}
+}
+
+func BenchmarkHistoryInstallPrebuilt45kSteady(b *testing.B) {
+	const ringSize = 65536
+	const effectCount = 45000
+	j, err := New(ringSize, 128<<20, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer j.Close()
+
+	ns := Namespace{Kind: CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	raw := make([]Effect, effectCount)
+	for i := range raw {
+		raw[i] = Effect{
+			Namespace: ns,
+			Kind:      PointEffect,
+			Key:       []byte(fmt.Sprintf("doc-%06d-idx-%02d", i/18, i%18)),
+		}
+	}
+	const poolCount = 4
+	prebuilts := make([]*PrebuiltEffects, poolCount)
+	for i := range prebuilts {
+		pb, err := BuildPrebuiltEffects(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		prebuilts[i] = pb
+		defer pb.Release()
+	}
+
+	seq := uint64(0)
+	for i := 0; i < 2; i++ {
+		p, err := j.PreparePrebuiltEffects(prebuilts[i%poolCount])
+		if err != nil {
+			b.Fatal(err)
+		}
+		seq++
+		j.Install(p, seq)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p, err := j.PreparePrebuiltEffects(prebuilts[i%poolCount])
+		if err != nil {
+			b.Fatal(err)
+		}
+		seq++
+		if !j.Install(p, seq) {
+			b.Fatal("Install failed")
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -27,6 +28,7 @@ const (
 
 	bulkPointChunkThreshold       = 64
 	bulkIndexSlot           int32 = -2
+	bulkExternalSlot        int32 = -3
 )
 
 type bulkPointChunk struct {
@@ -36,6 +38,8 @@ type bulkPointChunk struct {
 	nsKindMask  uint8
 	singleNS    bool
 	ns          Namespace
+	external    []effect
+	prebuilt    *PrebuiltEffects
 }
 
 func bulkChunkCapacity(n int) int {
@@ -64,6 +68,7 @@ type mutation struct {
 	releaseBytes uint64
 	lease        Lease
 	indexSlot    int32 // -1 when not indexed or superseded
+	bulkSlot     int32 // valid when indexSlot == bulkExternalSlot
 	// Short singleton keys belong to their original FIFO slot. The slot is
 	// not reused until its record and any matching latest-index alias retire.
 	inlineKey [32]byte
@@ -95,6 +100,7 @@ func (p Prepared) Cancel() {
 
 type preparation struct {
 	effects  []effect
+	prebuilt *PrebuiltEffects
 	bytes    uint64
 	lease    Lease
 	token    uint64
@@ -131,34 +137,81 @@ func prebuiltEffectsPoolBucket(n int) (bucket int, capSize int, ok bool) {
 }
 
 type PrebuiltEffects struct {
-	effects    []effect
-	pooled     *[]effect
-	poolBucket int
-	namespaces []Namespace
-	rawCount   int
-	keyBytes   uint64
-	charge     uint64
-	rawCharge  uint64
+	effects         []effect
+	pooled          *[]effect
+	poolBucket      int
+	namespaces      []Namespace
+	rawCount        int
+	pointCount      int
+	pointNSKindMask uint8
+	pointSingleNS   bool
+	pointFirstNS    Namespace
+	keyBytes        uint64
+	effBytes        uint64
+	nsBytes         uint64
+	wrapBytes       uint64
+	hdrBytes        uint64
+	charge          uint64
+	rawCharge       uint64
+	refs            atomic.Int32
+	callerReleased  atomic.Bool
 }
 
-// Release returns the temporary []effect slice backing to its size-classed pool
-// after the caller has finished committing or canceling. Key strings copied
-// into History records reference the separately allocated immutable arena and
-// remain valid.
+// Release relinquishes the caller's ownership of the PrebuiltEffects. When no
+// History chunk retains a reference, the temporary []effect slice backing is
+// returned to its size-classed pool. Key strings copied into History records
+// reference the separately allocated immutable arena and remain valid.
 func (p *PrebuiltEffects) Release() {
-	if p == nil || p.pooled == nil {
+	if p == nil || !p.callerReleased.CompareAndSwap(false, true) {
+		return
+	}
+	p.releaseRef(true)
+}
+
+func (p *PrebuiltEffects) retainRef() {
+	if p != nil {
+		p.refs.Add(1)
+	}
+}
+
+func (p *PrebuiltEffects) releaseRef(clearOnPool bool) {
+	if p == nil || p.refs.Add(-1) != 0 {
 		return
 	}
 	sp := p.pooled
 	bucket := p.poolBucket
 	p.pooled = nil
 	p.effects = nil
+	if sp == nil {
+		return
+	}
 	s := *sp
 	if bucket >= 0 && bucket < len(prebuiltEffectsSlicePools) && cap(s) == (prebuiltEffectsPoolMinCap<<bucket) {
-		clear(s)
-		*sp = s[:0]
+		if clearOnPool {
+			clear(s)
+			*sp = s[:0]
+		}
 		prebuiltEffectsSlicePools[bucket].Put(sp)
 	}
+}
+
+// PreparationAllocationSizes reports the concrete external backing sizes that
+// PreparePrebuiltEffects will admit for a History with the given ring capacity
+// and byte limit, in O(1) time without rescanning the source Effect slice.
+func (p *PrebuiltEffects) PreparationAllocationSizes(capacity int, maxBytes uint64) [5]uint64 {
+	if p == nil || len(p.effects) == 0 {
+		return [5]uint64{}
+	}
+	if p.rawCount > capacity || p.keyBytes > maxBytes/2 || p.rawCharge > maxBytes {
+		return [5]uint64{}
+	}
+	if p.pointCount >= bulkPointChunkThreshold {
+		return [5]uint64{p.keyBytes, p.effBytes, p.nsBytes, p.wrapBytes, p.hdrBytes}
+	}
+	if p.keyBytes == 0 {
+		return [5]uint64{}
+	}
+	return [5]uint64{0, 0, p.keyBytes, 0, 0}
 }
 
 // MeasurePrebuiltEffects returns the per-allocation backing sizes required to
@@ -346,11 +399,13 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	}
 	var pooled *[]effect
 	var effects []effect
+	prevPooledLen := 0
 	bucket, capSize, usePool := prebuiltEffectsPoolBucket(rawCount)
 	if usePool {
 		if v := prebuiltEffectsSlicePools[bucket].Get(); v != nil {
 			pooled = v.(*[]effect)
 			if cap(*pooled) == capSize {
+				prevPooledLen = len(*pooled)
 				effects = (*pooled)[:0]
 			} else {
 				effects = make([]effect, 0, capSize)
@@ -365,9 +420,8 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	}
 	strictSortedPoints := allPoints
 	if allPoints {
-		// Pooled and fresh []effect slices are zeroed, so point effects only
-		// need namespace and key populated; fuse strict sortedness check in
-		// the same pass with a register-resident prevNS shortcut.
+		// Pooled slices returned from under-lock eviction may retain prior
+		// entries, so overwrite every field of effects[i] in the fused pass.
 		effects = effects[:rawCount]
 		var prevNS Namespace
 		var prevKey string
@@ -381,9 +435,7 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 				off += kl
 				kStr = unsafe.String(unsafe.SliceData(part), kl)
 			}
-			ef := &effects[i]
-			ef.namespace = ns
-			ef.key = kStr
+			effects[i] = effect{namespace: ns, key: kStr}
 			if strictSortedPoints && i > 0 {
 				if prevNS == ns {
 					if prevKey >= kStr {
@@ -436,6 +488,9 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 		clear(effects[len(out):])
 		effects = out
 	}
+	if prevPooledLen > len(effects) {
+		clear(effects[len(effects):prevPooledLen])
+	}
 	if len(effects) == 0 {
 		if pooled != nil && usePool {
 			*pooled = effects[:0]
@@ -446,16 +501,59 @@ func BuildPrebuiltEffects(native []Effect) (*PrebuiltEffects, error) {
 	if pooled != nil {
 		*pooled = effects
 	}
-	return &PrebuiltEffects{
-		effects:    effects,
-		pooled:     pooled,
-		poolBucket: bucket,
-		namespaces: namespaces,
-		rawCount:   rawCount,
-		keyBytes:   keyBytes,
-		charge:     rawCharge,
-		rawCharge:  rawCharge,
-	}, nil
+	pointCount := len(effects)
+	var pointNSKindMask uint8
+	var pointSingleNS bool
+	var pointFirstNS Namespace
+	if allPoints {
+		pointFirstNS = effects[0].namespace
+		pointSingleNS = len(namespaces) == 1
+		for _, ns := range namespaces {
+			pointNSKindMask |= uint8(1) << ns.Kind
+		}
+	} else {
+		for pointCount > 0 && (effects[pointCount-1].rangeEffect || effects[pointCount-1].barrier) {
+			pointCount--
+		}
+		if pointCount > 0 {
+			pointFirstNS = effects[0].namespace
+			pointSingleNS = true
+			for i := 0; i < pointCount; i++ {
+				ns := effects[i].namespace
+				pointNSKindMask |= uint8(1) << ns.Kind
+				if pointSingleNS && ns != pointFirstNS {
+					pointSingleNS = false
+				}
+			}
+		}
+	}
+	effBytes := uint64(cap(effects)) * effSize
+	nsBytes := uint64(len(namespaces)) * uint64(unsafe.Sizeof(Namespace{}))
+	var wrapBytes uint64
+	if usePool {
+		wrapBytes = uint64(unsafe.Sizeof([]effect{}))
+	}
+	hdrBytes := uint64(unsafe.Sizeof(PrebuiltEffects{}))
+	pb := &PrebuiltEffects{
+		effects:         effects,
+		pooled:          pooled,
+		poolBucket:      bucket,
+		namespaces:      namespaces,
+		rawCount:        rawCount,
+		pointCount:      pointCount,
+		pointNSKindMask: pointNSKindMask,
+		pointSingleNS:   pointSingleNS,
+		pointFirstNS:    pointFirstNS,
+		keyBytes:        keyBytes,
+		effBytes:        effBytes,
+		nsBytes:         nsBytes,
+		wrapBytes:       wrapBytes,
+		hdrBytes:        hdrBytes,
+		charge:          rawCharge,
+		rawCharge:       rawCharge,
+	}
+	pb.refs.Store(1)
+	return pb, nil
 }
 
 type History struct {
@@ -465,7 +563,7 @@ type History struct {
 	bulkChunks                                   []bulkPointChunk
 	pending                                      preparation
 	nextToken                                    uint64
-	head, count, points, ranges                  int
+	head, count, logicalCount, points, ranges    int
 	bulkHead, bulkCount, bulkPoints              int
 	bulkMaxSeq                                   uint64
 	floor, barrierSeq, rangeSeq, bytes, maxBytes uint64
@@ -554,6 +652,10 @@ func (j *History) removeSlot(slot int) {
 	j.index[hole] = latest{}
 }
 func (j *History) Evict() {
+	if j.records[j.head].indexSlot == bulkExternalSlot {
+		j.evictBulkPointsHead()
+		return
+	}
 	e := j.records[j.head]
 	if e.seq > j.floor {
 		j.floor = e.seq
@@ -584,6 +686,7 @@ func (j *History) Evict() {
 	j.records[j.head] = mutation{}
 	j.head = (j.head + 1) & (len(j.records) - 1)
 	j.count--
+	j.logicalCount--
 	// The final slot survives every earlier fragment of this command. Its
 	// original key arena/lease is released only after index and ring aliases clear.
 	if e.releaseBytes != 0 {
@@ -607,18 +710,32 @@ func (j *History) evictBulkPointsHead() {
 	recordLen := len(j.records)
 	recordMask := recordLen - 1
 	start := j.head
-	lastSlot := (start + n - 1) & recordMask
-	releaseBytes := j.records[lastSlot].releaseBytes
-	lease := j.records[lastSlot].lease
-	if start+n <= recordLen {
-		clear(j.records[start : start+n])
+	var releaseBytes uint64
+	var lease Lease
+	if ch.external != nil {
+		releaseBytes = j.records[start].releaseBytes
+		lease = j.records[start].lease
+		j.records[start] = mutation{}
+		j.head = (start + 1) & recordMask
+		j.count--
+		j.logicalCount -= n
+		j.bulkPoints -= n
+		ch.prebuilt.releaseRef(false)
 	} else {
-		clear(j.records[start:])
-		clear(j.records[:(start+n)&recordMask])
+		lastSlot := (start + n - 1) & recordMask
+		releaseBytes = j.records[lastSlot].releaseBytes
+		lease = j.records[lastSlot].lease
+		if start+n <= recordLen {
+			clear(j.records[start : start+n])
+		} else {
+			clear(j.records[start:])
+			clear(j.records[:(start+n)&recordMask])
+		}
+		j.head = (start + n) & recordMask
+		j.count -= n
+		j.logicalCount -= n
+		j.bulkPoints -= n
 	}
-	j.head = (start + n) & recordMask
-	j.count -= n
-	j.bulkPoints -= n
 	j.bulkChunks[j.bulkHead] = bulkPointChunk{}
 	j.bulkHead = (j.bulkHead + 1) & (len(j.bulkChunks) - 1)
 	j.bulkCount--
@@ -755,16 +872,18 @@ func (j *History) PreparePrebuiltEffects(prebuilt *PrebuiltEffects) (Prepared, e
 		j.pending.token = j.nextToken
 		return Prepared{history: j, token: j.nextToken}, nil
 	}
+	sizes := prebuilt.PreparationAllocationSizes(len(j.records), j.maxBytes)
 	var lease Lease
 	var err error
-	if j.admit != nil && prebuilt.keyBytes != 0 {
-		lease, err = j.admit(0, 0, prebuilt.keyBytes, 0, 0)
+	if j.admit != nil && sizes != ([5]uint64{}) {
+		lease, err = j.admit(sizes[0], sizes[1], sizes[2], sizes[3], sizes[4])
 		if err != nil {
 			return Prepared{}, err
 		}
 	}
 	j.pending = preparation{
 		effects:  prebuilt.effects,
+		prebuilt: prebuilt,
 		bytes:    prebuilt.charge,
 		lease:    lease,
 		borrowed: true,
@@ -972,8 +1091,12 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 	}
 	if j.pending.inline {
 		bytes := j.pending.bytes
-		for j.count > 0 && (j.count+1 > len(j.records) || j.bytes > j.maxBytes-bytes) {
-			j.Evict()
+		for j.count > 0 && (j.logicalCount+1 > len(j.records) || j.count+1 > len(j.records) || j.bytes > j.maxBytes-bytes) {
+			if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
+				j.evictBulkPointsHead()
+			} else {
+				j.Evict()
+			}
 		}
 		recordMask := len(j.records) - 1
 		slot := (j.head + j.count) & recordMask
@@ -992,6 +1115,7 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			record.key = key
 		}
 		j.count++
+		j.logicalCount++
 		j.bytes += bytes
 		indexMask := uint32(len(j.index) - 1)
 		home := uint32(maphash.String(j.seed, key)) & indexMask
@@ -1019,8 +1143,22 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 	// expire another transaction or discard accepted evidence. Only an accepted
 	// installation retires old records. Callers keep writer exclusion here and
 	// invoke Install outside the view-install latch; lease release may lock.
-	for j.count > 0 && (j.count+len(j.pending.effects) > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes) {
-		if j.records[j.head].indexSlot == bulkIndexSlot {
+	var pointCount int
+	if j.pending.prebuilt != nil {
+		pointCount = j.pending.prebuilt.pointCount
+	} else {
+		pointCount = len(j.pending.effects)
+		for pointCount > 0 && (j.pending.effects[pointCount-1].rangeEffect || j.pending.effects[pointCount-1].barrier) {
+			pointCount--
+		}
+	}
+	externalBulk := j.pending.prebuilt != nil && pointCount >= bulkPointChunkThreshold && len(j.bulkChunks) > 0
+	physicalNeeded := len(j.pending.effects)
+	if externalBulk {
+		physicalNeeded = 1 + (len(j.pending.effects) - pointCount)
+	}
+	for j.count > 0 && (j.logicalCount+len(j.pending.effects) > len(j.records) || j.count+physicalNeeded > len(j.records) || j.bytes > j.maxBytes-j.pending.bytes || (externalBulk && j.bulkCount >= len(j.bulkChunks))) {
+		if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
 			j.evictBulkPointsHead()
 		} else {
 			j.Evict()
@@ -1028,13 +1166,57 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 	}
 	recordMask := len(j.records) - 1
 	indexMask := uint32(len(j.index) - 1)
-	end := (j.head + j.count + len(j.pending.effects) - 1) & recordMask
+	end := (j.head + j.count + physicalNeeded - 1) & recordMask
 	j.bytes += j.pending.bytes
-	pointCount := len(j.pending.effects)
-	for pointCount > 0 && (j.pending.effects[pointCount-1].rangeEffect || j.pending.effects[pointCount-1].barrier) {
-		pointCount--
-	}
-	if pointCount >= bulkPointChunkThreshold && len(j.bulkChunks) > 0 && j.bulkCount < len(j.bulkChunks) {
+	if externalBulk {
+		// PrebuiltEffects already holds a sorted, immutable []effect slice and
+		// precomputed namespace metadata from off-lock construction. Retaining a
+		// reference in one ring slot + one bulkPointChunk installs and evicts
+		// large native batches in O(1) time under writer exclusion.
+		pb := j.pending.prebuilt
+		pb.retainRef()
+		slot := (j.head + j.count) & recordMask
+		bulkSlot := (j.bulkHead + j.bulkCount) & (len(j.bulkChunks) - 1)
+		j.records[slot] = mutation{seq: seq, chunkEnd: end, indexSlot: bulkExternalSlot, bulkSlot: int32(bulkSlot)}
+		j.count++
+		j.logicalCount += pointCount
+		j.bulkChunks[bulkSlot] = bulkPointChunk{
+			seq:         seq,
+			startSlot:   int32(slot),
+			pointsCount: int32(pointCount),
+			nsKindMask:  pb.pointNSKindMask,
+			singleNS:    pb.pointSingleNS,
+			ns:          pb.pointFirstNS,
+			external:    pb.effects[:pointCount],
+			prebuilt:    pb,
+		}
+		j.bulkCount++
+		j.bulkPoints += pointCount
+		j.bulkMaxSeq = seq
+		for _, e := range j.pending.effects[pointCount:] {
+			slot := (j.head + j.count) & recordMask
+			j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
+			j.count++
+			j.logicalCount++
+			if e.barrier {
+				if e.namespace == (Namespace{}) {
+					j.barrierSeq = seq
+				}
+				j.rangeSeq = seq
+				switch e.barrierReason {
+				case barrierEffectCapacity:
+					j.barriers.EffectCapacity++
+				case barrierByteCapacity:
+					j.barriers.ByteCapacity++
+				case barrierLogicalReplacement:
+					j.barriers.LogicalReplacement++
+				}
+			} else if e.rangeEffect {
+				j.ranges++
+				j.rangeSeq = seq
+			}
+		}
+	} else if pointCount >= bulkPointChunkThreshold && len(j.bulkChunks) > 0 && j.bulkCount < len(j.bulkChunks) {
 		// PrepareEffects strictly sorts all point effects by (namespace, key)
 		// before any ranges/barriers. Recording one sorted bulk chunk avoids
 		// O(N) hash-table inserts on install and O(N) backward-shift deletes on
@@ -1049,6 +1231,7 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			slot := (j.head + j.count) & recordMask
 			j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: bulkIndexSlot}
 			j.count++
+			j.logicalCount++
 			nsKindMask |= uint8(1) << e.namespace.Kind
 			if singleNS && e.namespace != firstNS {
 				singleNS = false
@@ -1070,6 +1253,7 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			slot := (j.head + j.count) & recordMask
 			j.records[slot] = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
 			j.count++
+			j.logicalCount++
 			if e.barrier {
 				if e.namespace == (Namespace{}) {
 					j.barrierSeq = seq
@@ -1097,6 +1281,7 @@ func (j *History) Install(p Prepared, seq uint64) bool {
 			record := &j.records[slot]
 			*record = mutation{effect: e, seq: seq, chunkEnd: end, indexSlot: -1}
 			j.count++
+			j.logicalCount++
 			if e.barrier {
 				if e.namespace == (Namespace{}) {
 					j.barrierSeq = seq
@@ -1236,6 +1421,27 @@ func (j *History) pointWrittenAfter(start uint64, namespace Namespace, key strin
 		if ch.singleNS && ch.ns != namespace {
 			continue
 		}
+		if ch.external != nil {
+			effs := ch.external[:ch.pointsCount]
+			lo, hi := 0, len(effs)
+			for lo < hi {
+				mid := lo + (hi-lo)/2
+				e := &effs[mid]
+				c := compareNamespace(e.namespace, namespace)
+				if c < 0 || (c == 0 && e.key < key) {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo < len(effs) {
+				e := &effs[lo]
+				if e.namespace == namespace && e.key == key {
+					return true
+				}
+			}
+			continue
+		}
 		lo, hi := 0, int(ch.pointsCount)
 		base := int(ch.startSlot)
 		for lo < hi {
@@ -1307,21 +1513,45 @@ func (j *History) RangeChangedIn(start uint64, namespace Namespace, lo, hi []byt
 	mask := len(j.records) - 1
 	for k := j.firstNewer(start); k < j.count; {
 		pointsEnd, end := j.chunkBounds(k)
-		lower, upper := k, pointsEnd
-		for lower < upper {
-			mid := lower + (upper-lower)/2
-			e := &j.records[(j.head+mid)&mask]
-			c := compareNamespace(e.namespace, namespace)
-			if c < 0 || c == 0 && e.key < string(lo) {
-				lower = mid + 1
-			} else {
-				upper = mid
+		if k < pointsEnd && j.records[(j.head+k)&mask].indexSlot == bulkExternalSlot {
+			ch := &j.bulkChunks[j.records[(j.head+k)&mask].bulkSlot]
+			if ch.nsKindMask&(uint8(1)<<namespace.Kind) != 0 && (!ch.singleNS || ch.ns == namespace) {
+				effs := ch.external[:ch.pointsCount]
+				lower, upper := 0, len(effs)
+				for lower < upper {
+					mid := lower + (upper-lower)/2
+					e := &effs[mid]
+					c := compareNamespace(e.namespace, namespace)
+					if c < 0 || c == 0 && e.key < string(lo) {
+						lower = mid + 1
+					} else {
+						upper = mid
+					}
+				}
+				if lower < len(effs) {
+					e := &effs[lower]
+					if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
+						return true
+					}
+				}
 			}
-		}
-		if lower < pointsEnd {
-			e := &j.records[(j.head+lower)&mask]
-			if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
-				return true
+		} else {
+			lower, upper := k, pointsEnd
+			for lower < upper {
+				mid := lower + (upper-lower)/2
+				e := &j.records[(j.head+mid)&mask]
+				c := compareNamespace(e.namespace, namespace)
+				if c < 0 || c == 0 && e.key < string(lo) {
+					lower = mid + 1
+				} else {
+					upper = mid
+				}
+			}
+			if lower < pointsEnd {
+				e := &j.records[(j.head+lower)&mask]
+				if e.namespace == namespace && (hi == nil || e.key < string(hi)) {
+					return true
+				}
 			}
 		}
 		for r := pointsEnd; r < end; r++ {
@@ -1344,19 +1574,20 @@ func (j *History) State() (count int, bytes, floor uint64) {
 	if j == nil {
 		return
 	}
-	return j.count, j.bytes, j.floor
+	return j.logicalCount, j.bytes, j.floor
 }
 func (j *History) Close() {
 	if j == nil {
 		return
 	}
 	for j.count > 0 {
-		if j.records[j.head].indexSlot == bulkIndexSlot {
+		if headSlot := j.records[j.head].indexSlot; headSlot == bulkIndexSlot || headSlot == bulkExternalSlot {
 			j.evictBulkPointsHead()
 		} else {
 			j.Evict()
 		}
 	}
+	j.logicalCount = 0
 	if j.pending.token != 0 {
 		j.clearPending(true)
 	}

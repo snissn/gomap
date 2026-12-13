@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
 	"github.com/snissn/gomap/TreeDB/node"
 )
 
@@ -451,5 +452,144 @@ func TestCOWKnownControlPreparedCutMatchesRealCharge(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCOWKnownControlChargePrebuiltEffectsFastPath(t *testing.T) {
+	db, _ := cowSourcePressureFixture(t, "cow_btree", 2, memtable.DefaultCOWLimits())
+	db.flushMu.Lock()
+	defer db.flushMu.Unlock()
+	c := db.cow
+	c.writerMu.Lock()
+	defer c.writerMu.Unlock()
+	c.txnOwner = transactionowner.New()
+	if err := c.ensureTxnJournal(); err != nil {
+		t.Fatal(err)
+	}
+
+	ns := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: 1, Domain: 1, Interpretation: 1}
+	effects := make([]txnhistory.Effect, 128)
+	for i := range effects {
+		effects[i] = txnhistory.Effect{
+			Namespace: ns,
+			Kind:      txnhistory.PointEffect,
+			Key:       []byte(fmt.Sprintf("prebuilt-key-%04d", i)),
+		}
+	}
+	prebuilt, err := txnhistory.BuildPrebuiltEffects(effects)
+	if err != nil || prebuilt == nil {
+		t.Fatalf("BuildPrebuiltEffects: %v", err)
+	}
+	defer prebuilt.Release()
+
+	leaseCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
+	sumSizes := func(sizes [5]uint64) uint64 {
+		var arena uint64
+		for _, sz := range sizes {
+			arena += memtable.COWAllocationCharge(sz)
+		}
+		if arena == 0 {
+			return 0
+		}
+		return arena + leaseCharge
+	}
+
+	capN := c.txnJournalCapacity()
+	maxBytes := c.budget.Limits().MaxInFlightBytes / 8
+	groups := make([][]memtable.COWMutation, len(c.writers))
+
+	// 1. PrebuiltEffects != nil && len(b.entries) == 0: must use PrebuiltEffects
+	// O(1) sizes and ignore plan.Effects (even if plan.Effects is nil/different).
+	bPrebuilt := db.NewBatchWithSize(0)
+	defer func() { _ = bPrebuilt.Close() }()
+	bPrebuilt.cowState.native = &cowNativeOwner{
+		plan: &backenddb.NativePreparedPublication{
+			PrebuiltEffects: prebuilt,
+			Effects:         nil, // deliberately nil to prove plan.Effects is not scanned
+		},
+	}
+	gotPrebuilt, err := bPrebuilt.cowKnownControlCharge(groups)
+	if err != nil {
+		t.Fatalf("cowKnownControlCharge(prebuilt): %v", err)
+	}
+	// Baseline native-only cut charge with no effects at all.
+	bEmpty := db.NewBatchWithSize(0)
+	defer func() { _ = bEmpty.Close() }()
+	bEmpty.cowState.native = &cowNativeOwner{
+		plan: &backenddb.NativePreparedPublication{},
+	}
+	baseCutCharge, err := bEmpty.cowKnownControlCharge(groups)
+	if err != nil {
+		t.Fatalf("cowKnownControlCharge(empty): %v", err)
+	}
+	wantPrebuilt := baseCutCharge + sumSizes(prebuilt.PreparationAllocationSizes(capN, maxBytes))
+	if gotPrebuilt != wantPrebuilt {
+		t.Fatalf("prebuilt charge=%d want %d (base=%d)", gotPrebuilt, wantPrebuilt, baseCutCharge)
+	}
+
+	// Verify the prebuilt arena charge matches what PreparePrebuiltEffects actually admits.
+	before := c.budget.Stats()
+	prep, err := c.journal.PreparePrebuiltEffects(prebuilt)
+	if err != nil {
+		t.Fatalf("PreparePrebuiltEffects: %v", err)
+	}
+	after := c.budget.Stats()
+	prep.Cancel()
+	if gotAdmit, wantAdmit := after.TotalBytes-before.TotalBytes, gotPrebuilt-baseCutCharge; gotAdmit != wantAdmit {
+		t.Fatalf("PreparePrebuiltEffects admit=%d disagrees with cowKnownControlCharge arena=%d", gotAdmit, wantAdmit)
+	}
+
+	// 2. PrebuiltEffects == nil: preserves exact plan.Effects scan charge.
+	bEffects := db.NewBatchWithSize(0)
+	defer func() { _ = bEffects.Close() }()
+	bEffects.cowState.native = &cowNativeOwner{
+		plan: &backenddb.NativePreparedPublication{
+			Effects: effects,
+		},
+	}
+	gotEffects, err := bEffects.cowKnownControlCharge(groups)
+	if err != nil {
+		t.Fatalf("cowKnownControlCharge(effects): %v", err)
+	}
+	wantEffects := baseCutCharge + sumSizes(txnhistory.PreparationAllocationSizes(capN, maxBytes, nil, nil, false, effects))
+	if gotEffects != wantEffects {
+		t.Fatalf("effects charge=%d want %d", gotEffects, wantEffects)
+	}
+
+	// 3. len(b.entries) > 0 with PrebuiltEffects != nil: falls back to scanning
+	// b.entries + plan.Effects (matching cow_batch.go).
+	bMixed := db.NewBatchWithSize(1)
+	defer func() { _ = bMixed.Close() }()
+	if err := bMixed.Set([]byte("raw-entry-key-longer-than-inline-limit-123456"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	bMixed.cowState.native = &cowNativeOwner{
+		plan: &backenddb.NativePreparedPublication{
+			PrebuiltEffects: prebuilt,
+			Effects:         effects,
+		},
+	}
+	mixedGroups := make([][]memtable.COWMutation, len(c.writers))
+	mixedGroups[0] = []memtable.COWMutation{{Key: bMixed.entries[0].Key, Value: bMixed.entries[0].Value, Flags: node.FlagInline}}
+	gotMixed, err := bMixed.cowKnownControlCharge(mixedGroups)
+	if err != nil {
+		t.Fatalf("cowKnownControlCharge(mixed): %v", err)
+	}
+	bMixedNoPrebuilt := db.NewBatchWithSize(1)
+	defer func() { _ = bMixedNoPrebuilt.Close() }()
+	if err := bMixedNoPrebuilt.Set([]byte("raw-entry-key-longer-than-inline-limit-123456"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	bMixedNoPrebuilt.cowState.native = &cowNativeOwner{
+		plan: &backenddb.NativePreparedPublication{
+			Effects: effects,
+		},
+	}
+	wantMixed, err := bMixedNoPrebuilt.cowKnownControlCharge(mixedGroups)
+	if err != nil {
+		t.Fatalf("cowKnownControlCharge(mixedNoPrebuilt): %v", err)
+	}
+	if gotMixed != wantMixed {
+		t.Fatalf("mixed charge=%d want %d", gotMixed, wantMixed)
 	}
 }
