@@ -780,6 +780,51 @@ func pureIndexedEqualityLimitPlanMeta(meta *collections.CollectionMeta, plan fin
 	return collections.IndexDefinition{}, collections.IndexRangeOptions{}, 0, false, nil
 }
 
+func pureIndexedRegexPrefixCandidate(plan findPlan, maxDocuments int) bool {
+	if len(plan.orBranches) != 0 || len(plan.norBranches) != 0 || plan.skip != 0 || plan.sort.field != "" || len(plan.predicates) != 1 {
+		return false
+	}
+	if plan.limit < 0 || int64(plan.limit) > int64(maxInt) {
+		return false
+	}
+	if plan.limit > 0 && maxDocuments > 0 && int(plan.limit) > maxDocuments {
+		return false
+	}
+	pred := plan.predicates[0]
+	return !pred.negate &&
+		pred.op == findPredicateRegex &&
+		pred.field != "_id" &&
+		pred.tier2 != nil &&
+		pred.tier2.regex != nil &&
+		pred.tier2.regex.pureLiteralPrefix &&
+		pred.tier2.regex.prefixHasUpper
+}
+
+func pureIndexedRegexPrefixPlanMeta(meta *collections.CollectionMeta, plan findPlan, maxDocuments int) (collections.IndexDefinition, collections.IndexRangeOptions, int, bool, error) {
+	if !pureIndexedRegexPrefixCandidate(plan, maxDocuments) {
+		return collections.IndexDefinition{}, collections.IndexRangeOptions{}, 0, false, nil
+	}
+	if meta.Options.AllowArrayValuesInIndex {
+		return collections.IndexDefinition{}, collections.IndexRangeOptions{}, 0, false, nil
+	}
+	pred := plan.predicates[0]
+	for _, idx := range meta.Indexes {
+		if !legacyFindPlannerIndexUsable(idx) || idx.MultiKey || idx.Field != pred.field {
+			continue
+		}
+		prefixLower, prefixUpper, hasUpper, ok := regexPrefixIndexRangeBounds(pred, idx.ValueType)
+		if !ok || !hasUpper {
+			continue
+		}
+		opts := collections.IndexRangeOptions{
+			Lower: collections.IndexRangeBound{Value: prefixLower.value, Inclusive: true},
+			Upper: collections.IndexRangeBound{Value: prefixUpper.value, Inclusive: false},
+		}
+		return idx, opts, int(plan.limit), true, nil
+	}
+	return collections.IndexDefinition{}, collections.IndexRangeOptions{}, 0, false, nil
+}
+
 func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, meta collections.CollectionMeta, view *collections.CollectionReadView, decoder findDocumentDecoder, plan findPlan) ([]wire.Document, error) {
 	maxDocuments := s.maxFindScanDocuments()
 	if len(plan.orBranches) != 0 {
@@ -1643,6 +1688,22 @@ func storedDocumentMatchesPredicatesForFormat(format collections.DocumentFormat,
 	case collections.DocumentFormatDefault, collections.DocumentFormatJSON:
 		return storedDocumentMatchesPredicates(stored, predicates)
 	case collections.DocumentFormatBSON:
+		if len(predicates) == 1 {
+			p := &predicates[0]
+			if !p.negate && p.op == findPredicateRegex && p.fieldKind == 1 && p.tier2 != nil && p.tier2.regex != nil && p.tier2.regex.pureLiteralPrefix {
+				val, ok := lookupTopLevelRawValue(bson.Raw(stored), p.field)
+				if !ok {
+					return false, true, nil
+				}
+				if val.Type == bson.TypeString {
+					rawStr, strOK := rawValueStringBytes(val)
+					return strOK && bytes.HasPrefix(rawStr, p.tier2.regex.prefixLowerBytes), true, nil
+				}
+				if val.Type != bson.TypeArray && val.Type != bson.TypeRegex {
+					return false, true, nil
+				}
+			}
+		}
 		match, err := documentMatchesPredicates(wire.Document(stored), predicates)
 		return match, true, err
 	default:
@@ -2395,6 +2456,18 @@ type indexRangeCandidateBound struct {
 }
 
 func indexRangeOptionsForPredicates(predicates []findPredicate, idx collections.IndexDefinition) (collections.IndexRangeOptions, bool, bool, error) {
+	if len(predicates) == 1 {
+		pred := predicates[0]
+		if pred.field == idx.Field && !pred.negate && predicateHasRegexPrefixRange(pred) && pred.tier2.regex.pureLiteralPrefix && pred.tier2.regex.prefixHasUpper {
+			prefixLower, prefixUpper, hasUpper, ok := regexPrefixIndexRangeBounds(pred, idx.ValueType)
+			if ok && hasUpper {
+				return collections.IndexRangeOptions{
+					Lower: collections.IndexRangeBound{Value: prefixLower.value, Inclusive: true},
+					Upper: collections.IndexRangeBound{Value: prefixUpper.value, Inclusive: false},
+				}, true, false, nil
+			}
+		}
+	}
 	var lower, upper indexRangeCandidateBound
 	found := false
 	for _, pred := range predicates {

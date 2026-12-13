@@ -50,10 +50,12 @@ type compiledRegexEntry struct {
 	pureLiteralPrefix bool
 	hasPrefix         bool
 	prefixLower       string
+	prefixLowerBytes  []byte
 	prefixUpper       string
 	prefixHasUpper    bool
 	prefixLowerRaw    bson.RawValue
 	prefixUpperRaw    bson.RawValue
+	inlineBuf         [96]byte
 }
 
 func (e *compiledRegexEntry) ready() bool {
@@ -139,25 +141,49 @@ func compileCachedRegex(pattern, options string) (*compiledRegexEntry, error) {
 		return nil, err
 	}
 	if prefix, ok := extractPureLiteralAnchoredPrefix(pattern, flags); ok {
-		ownedPattern := strings.Clone(pattern)
-		ownedPrefix := ownedPattern[1:]
 		entry := &compiledRegexEntry{
-			pattern:           ownedPattern,
 			flags:             flags,
 			pureLiteralPrefix: true,
 			hasPrefix:         true,
-			prefixLower:       ownedPrefix,
-			prefixLowerRaw: bson.RawValue{
-				Type:  bson.TypeString,
-				Value: bsoncore.AppendString(nil, ownedPrefix),
-			},
 		}
-		if upper, hasUpper := nextUTF8PrefixBound(prefix); hasUpper {
-			entry.prefixUpper = upper
+		// Pure literal anchored prefixes are printable ASCII (0x20..0x7e), so
+		// nextUTF8PrefixBound always succeeds by incrementing the last byte.
+		rawElemLen := 4 + len(prefix) + 1
+		if len(pattern)+2*rawElemLen <= len(entry.inlineBuf) {
+			buf := entry.inlineBuf[:0]
+			patStart := len(buf)
+			buf = append(buf, pattern...)
+			entry.pattern = unsafe.String(unsafe.SliceData(buf[patStart:]), len(pattern))
+
+			loStart := len(buf)
+			buf = bsoncore.AppendString(buf, prefix)
+			loSlice := buf[loStart:len(buf):len(buf)]
+			entry.prefixLowerRaw = bson.RawValue{Type: bson.TypeString, Value: loSlice}
+			entry.prefixLowerBytes = loSlice[4 : 4+len(prefix)]
+			entry.prefixLower = unsafe.String(unsafe.SliceData(entry.prefixLowerBytes), len(prefix))
+
+			hiStart := len(buf)
+			buf = bsoncore.AppendString(buf, prefix)
+			hiSlice := buf[hiStart:len(buf):len(buf)]
+			hiSlice[4+len(prefix)-1]++
 			entry.prefixHasUpper = true
-			entry.prefixUpperRaw = bson.RawValue{
-				Type:  bson.TypeString,
-				Value: bsoncore.AppendString(nil, upper),
+			entry.prefixUpperRaw = bson.RawValue{Type: bson.TypeString, Value: hiSlice}
+			entry.prefixUpper = unsafe.String(unsafe.SliceData(hiSlice[4:]), len(prefix))
+		} else {
+			ownedPattern := strings.Clone(pattern)
+			ownedPrefix := ownedPattern[1:]
+			entry.pattern = ownedPattern
+			entry.prefixLower = ownedPrefix
+			loSlice := bsoncore.AppendString(nil, ownedPrefix)
+			entry.prefixLowerRaw = bson.RawValue{Type: bson.TypeString, Value: loSlice}
+			entry.prefixLowerBytes = loSlice[4 : 4+len(ownedPrefix)]
+			if upper, hasUpper := nextUTF8PrefixBound(ownedPrefix); hasUpper {
+				entry.prefixUpper = upper
+				entry.prefixHasUpper = true
+				entry.prefixUpperRaw = bson.RawValue{
+					Type:  bson.TypeString,
+					Value: bsoncore.AppendString(nil, upper),
+				}
 			}
 		}
 		return entry, nil
@@ -212,10 +238,12 @@ func compileCachedRegex(pattern, options string) (*compiledRegexEntry, error) {
 	if prefix, ok := extractAnchoredRegexPrefix(ownedPattern, flags); ok {
 		entry.hasPrefix = true
 		entry.prefixLower = prefix
+		loSlice := bsoncore.AppendString(nil, prefix)
 		entry.prefixLowerRaw = bson.RawValue{
 			Type:  bson.TypeString,
-			Value: bsoncore.AppendString(nil, prefix),
+			Value: loSlice,
 		}
+		entry.prefixLowerBytes = loSlice[4 : 4+len(prefix)]
 		if upper, hasUpper := nextUTF8PrefixBound(prefix); hasUpper {
 			entry.prefixUpper = upper
 			entry.prefixHasUpper = true
@@ -1827,8 +1855,14 @@ func valueMatchesCompiledRegex(value bson.RawValue, entry *compiledRegexEntry) b
 	}
 	switch value.Type {
 	case bson.TypeString:
-		s, ok := value.StringValueOK()
-		return ok && entry.matchString(s)
+		rawStr, ok := rawValueStringBytes(value)
+		if !ok {
+			return false
+		}
+		if entry.pureLiteralPrefix {
+			return bytes.HasPrefix(rawStr, entry.prefixLowerBytes)
+		}
+		return entry.re != nil && entry.re.Match(rawStr)
 	case bson.TypeRegex:
 		pattern, options, ok := value.RegexOK()
 		if !ok || pattern != entry.pattern {
