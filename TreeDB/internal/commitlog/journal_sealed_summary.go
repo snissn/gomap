@@ -76,16 +76,50 @@ type sealedCommandWALSummaryCache struct {
 	order   []uint64
 }
 
+func (c *sealedCommandWALSummaryCache) limit() int {
+	if c.maxSize > 0 {
+		return c.maxSize
+	}
+	return maxSealedCommandWALSegmentSummaries
+}
+
+func (c *sealedCommandWALSummaryCache) compactOrderLocked(limit int) {
+	if len(c.bySeq) == 0 {
+		c.order = c.order[:0]
+		if cap(c.order) > limit*2 {
+			c.order = nil
+		}
+		return
+	}
+	for len(c.order) > 0 {
+		if _, ok := c.bySeq[c.order[0]]; ok {
+			break
+		}
+		c.order = c.order[1:]
+	}
+	if len(c.order) > limit || len(c.order) > 2*len(c.bySeq) {
+		live := c.order[:0]
+		for _, seq := range c.order {
+			if _, ok := c.bySeq[seq]; ok {
+				live = append(live, seq)
+			}
+		}
+		c.order = live
+	}
+	if cap(c.order) > limit*2 && len(c.order) <= limit {
+		compacted := make([]uint64, len(c.order), limit)
+		copy(compacted, c.order)
+		c.order = compacted
+	}
+}
+
 func (c *sealedCommandWALSummaryCache) put(summary SealedCommandWALSegmentSummary) {
 	if c == nil || summary.SegmentSeq == 0 || !rootpublication.SamePhysicalIdentity(summary.Identity, summary.Identity) {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	limit := c.maxSize
-	if limit <= 0 {
-		limit = maxSealedCommandWALSegmentSummaries
-	}
+	limit := c.limit()
 	if c.bySeq == nil {
 		c.bySeq = make(map[uint64]SealedCommandWALSegmentSummary)
 	}
@@ -95,11 +129,7 @@ func (c *sealedCommandWALSummaryCache) put(summary SealedCommandWALSegmentSummar
 			c.order = c.order[1:]
 			delete(c.bySeq, oldest)
 		}
-		if cap(c.order) > limit*2 && len(c.order) <= limit {
-			compacted := make([]uint64, len(c.order), limit)
-			copy(compacted, c.order)
-			c.order = compacted
-		}
+		c.compactOrderLocked(limit)
 		c.order = append(c.order, summary.SegmentSeq)
 	}
 	c.bySeq[summary.SegmentSeq] = summary
@@ -128,6 +158,7 @@ func (c *sealedCommandWALSummaryCache) evict(seq uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.bySeq, seq)
+	c.compactOrderLocked(c.limit())
 }
 
 func (c *sealedCommandWALSummaryCache) clear() {
