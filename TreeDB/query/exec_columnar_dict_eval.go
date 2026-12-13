@@ -1098,10 +1098,40 @@ func (t *sameDictLocalGroupTable) keyBytes(idx int) []byte {
 	return t.keyArena[off : off+t.keyLen[idx]]
 }
 
-func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bool) {
+func (t *sameDictLocalGroupTable) projectedBytesAfterInsert(addLen int) int64 {
+	tagsLen := int64(len(t.tags))
 	if len(t.keyHashes) >= t.limit {
-		t.grow()
+		tagsLen *= 2
 	}
+	hashesCap := int64(cap(t.keyHashes))
+	if len(t.keyHashes)+1 > cap(t.keyHashes) {
+		hashesCap = max(hashesCap*2, int64(len(t.keyHashes)+1))
+	}
+	offCap := int64(cap(t.keyOff))
+	if len(t.keyOff)+1 > cap(t.keyOff) {
+		offCap = max(offCap*2, int64(len(t.keyOff)+1))
+	}
+	lenCap := int64(cap(t.keyLen))
+	if len(t.keyLen)+1 > cap(t.keyLen) {
+		lenCap = max(lenCap*2, int64(len(t.keyLen)+1))
+	}
+	arenaCap := int64(cap(t.keyArena))
+	needArena := int64(len(t.keyArena)) + int64(addLen)
+	if needArena > arenaCap {
+		arenaCap = max(arenaCap*2, needArena)
+	}
+	aggsCap := int64(cap(t.aggs))
+	if t.numAggs > 0 && len(t.aggs)+t.numAggs > cap(t.aggs) {
+		aggsCap = max(aggsCap*2, int64(len(t.aggs)+t.numAggs))
+	}
+	mmCap := int64(cap(t.minMaxCodes))
+	if t.hasStrExt && t.numAggs > 0 && len(t.minMaxCodes)+t.numAggs > cap(t.minMaxCodes) {
+		mmCap = max(mmCap*2, int64(len(t.minMaxCodes)+t.numAggs))
+	}
+	return tagsLen*5 + hashesCap*8 + offCap*4 + lenCap*4 + arenaCap + aggsCap*32 + mmCap*4
+}
+
+func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64, tbl *arenaGroupTable) (int, bool, error) {
 	tag := uint8(h>>56) | 1
 	tags := t.tags
 	slotIdx := t.slotIdx
@@ -1115,64 +1145,83 @@ func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bo
 	for {
 		tg := tags[pos]
 		if tg == 0 {
-			if uint64(len(keyArena))+uint64(len(b)) > math.MaxUint32 {
-				return -1, false
-			}
-			idx := len(keyHashes)
-			tags[pos] = tag
-			slotIdx[pos] = int32(idx)
-			t.keyHashes = append(keyHashes, h)
-			off := uint32(len(keyArena))
-			t.keyArena = append(keyArena, b...)
-			t.keyOff = append(keyOff, off)
-			t.keyLen = append(keyLen, blen)
-			if t.numAggs > 0 {
-				need := len(t.aggs) + t.numAggs
-				if cap(t.aggs) >= need {
-					oldLen := len(t.aggs)
-					t.aggs = t.aggs[:need]
-					clear(t.aggs[oldLen:need])
-				} else {
-					newCap := cap(t.aggs) * 2
-					if newCap < need {
-						newCap = need
-					}
-					grown := make([]fastIntAggAccum, need, newCap)
-					copy(grown, t.aggs)
-					t.aggs = grown
-				}
-				if t.hasStrExt {
-					oldLen := len(t.minMaxCodes)
-					needMM := oldLen + t.numAggs
-					if cap(t.minMaxCodes) >= needMM {
-						t.minMaxCodes = t.minMaxCodes[:needMM]
-					} else {
-						newCap := cap(t.minMaxCodes) * 2
-						if newCap < needMM {
-							newCap = needMM
-						}
-						grown := make([]int32, needMM, newCap)
-						copy(grown, t.minMaxCodes)
-						t.minMaxCodes = grown
-					}
-					for i := oldLen; i < needMM; i++ {
-						t.minMaxCodes[i] = -1
-					}
-				}
-			}
-			return idx, true
+			break
 		}
 		if tg == tag {
 			idx := int(slotIdx[pos])
 			if keyHashes[idx] == h && keyLen[idx] == blen {
 				off := keyOff[idx]
 				if bytes.Equal(keyArena[off:off+blen], b) {
-					return idx, true
+					return idx, true, nil
 				}
 			}
 		}
 		pos = (pos + 1) & mask
 	}
+
+	if uint64(len(keyArena))+uint64(len(b)) > math.MaxUint32 {
+		return -1, false, nil
+	}
+	if tbl != nil && tbl.maxMemBytes > 0 {
+		if err := tbl.checkMemory(t.projectedBytesAfterInsert(len(b))); err != nil {
+			return -1, true, err
+		}
+	}
+
+	if len(t.keyHashes) >= t.limit {
+		t.grow()
+		tags = t.tags
+		slotIdx = t.slotIdx
+		mask = uint64(len(tags) - 1)
+		pos = h & mask
+		for tags[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+	}
+
+	idx := len(t.keyHashes)
+	tags[pos] = tag
+	slotIdx[pos] = int32(idx)
+	t.keyHashes = append(t.keyHashes, h)
+	off := uint32(len(t.keyArena))
+	t.keyArena = append(t.keyArena, b...)
+	t.keyOff = append(t.keyOff, off)
+	t.keyLen = append(t.keyLen, blen)
+	if t.numAggs > 0 {
+		need := len(t.aggs) + t.numAggs
+		if cap(t.aggs) >= need {
+			oldLen := len(t.aggs)
+			t.aggs = t.aggs[:need]
+			clear(t.aggs[oldLen:need])
+		} else {
+			newCap := cap(t.aggs) * 2
+			if newCap < need {
+				newCap = need
+			}
+			grown := make([]fastIntAggAccum, need, newCap)
+			copy(grown, t.aggs)
+			t.aggs = grown
+		}
+		if t.hasStrExt {
+			oldLen := len(t.minMaxCodes)
+			needMM := oldLen + t.numAggs
+			if cap(t.minMaxCodes) >= needMM {
+				t.minMaxCodes = t.minMaxCodes[:needMM]
+			} else {
+				newCap := cap(t.minMaxCodes) * 2
+				if newCap < needMM {
+					newCap = needMM
+				}
+				grown := make([]int32, needMM, newCap)
+				copy(grown, t.minMaxCodes)
+				t.minMaxCodes = grown
+			}
+			for i := oldLen; i < needMM; i++ {
+				t.minMaxCodes[i] = -1
+			}
+		}
+	}
+	return idx, true, nil
 }
 
 // accumulateSameDictColPart executes GROUP BY col or GROUP BY REGEXP_REPLACE(col, ...)
@@ -1324,8 +1373,11 @@ func accumulateSameDictColPart(
 				runeLen = dictColumnRuneLenMemoAt(keyCol, ci, lenCache)
 			}
 
-			prevLen := len(local.keyHashes)
-			gi, fits := local.findOrInsertBytes(keyBytes, xxh3.Hash(keyBytes))
+			gi, fits, err := local.findOrInsertBytes(keyBytes, xxh3.Hash(keyBytes), tbl)
+			if err != nil {
+				scratch.RowArena.Reset()
+				return true, err
+			}
 			if !fits {
 				// Fallback for an entry that would overflow uint32 local arena: write directly to tbl.
 				scratch.GroupKeys[0] = StringBytesValue(keyBytes)
@@ -1371,13 +1423,6 @@ func accumulateSameDictColPart(
 				}
 				scratch.RowArena.Reset()
 				continue
-			}
-
-			if tbl.maxMemBytes > 0 && len(local.keyHashes) > prevLen && (len(local.keyHashes)&63 == 0 || len(local.keyHashes) == 1) {
-				if err := tbl.checkMemory(local.approxBytes()); err != nil {
-					scratch.RowArena.Reset()
-					return true, err
-				}
 			}
 
 			lBase := gi * numAggs

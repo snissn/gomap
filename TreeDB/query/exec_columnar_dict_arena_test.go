@@ -423,6 +423,27 @@ func TestSameDictLocalGroupTable_RegexpCollapseParityConcurrent(t *testing.T) {
 	}
 }
 
+func TestSameDictLocalGroupTable_BudgetPreCheck(t *testing.T) {
+	aggSpecs := []compiledAggSpec{{name: "c", op: AggCountStar}}
+	scratch := AcquireExecutorScratch(0)
+	defer scratch.Release()
+	tbl, err := newArenaGroupTable(1, aggSpecs, NullSemanticsSQL, &scratch.Bytes, &scratch.Values, 4096, nil)
+	if err != nil {
+		t.Fatalf("newArenaGroupTable: %v", err)
+	}
+	local := acquireSameDictLocalGroupTable(64, 1, false)
+	defer releaseSameDictLocalGroupTable(local)
+
+	bigKey := bytes.Repeat([]byte("z"), 64*1024)
+	_, _, err = local.findOrInsertBytes(bigKey, xxh3.Hash(bigKey), tbl)
+	if !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("oversized local key: got err=%v want ErrMemoryLimitExceeded", err)
+	}
+	if len(local.keyHashes) != 0 || len(local.keyArena) != 0 {
+		t.Fatalf("oversized local key mutated table: keys=%d arenaLen=%d", len(local.keyHashes), len(local.keyArena))
+	}
+}
+
 func BenchmarkDictEvalSameDictRegexpCollapse(b *testing.B) {
 	const (
 		numDict = 8192
