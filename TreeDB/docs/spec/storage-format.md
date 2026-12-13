@@ -2786,14 +2786,18 @@ revision is always retained. GC validates the complete exact-parent revision
 inventory before deletion; it never selects revisions by age or a fixed count.
 For destructive `LeafGenerationGC` calls that explicitly opt in via
 `LeafGenerationGCOptions{ConvergeFallback: true}` (`!opts.DryRun`, writable
-handle, `!nativeSemanticActive`, serialized under `maintenanceMu`), if an
+handle, `!nativeSemanticActive` unless authenticated with `db.privateCOWOwner`
+through `SettleCompactStorageAfterReadBasisRefreshForPrivateCOW` under the COW
+maintenance writer fence, serialized under `maintenanceMu`), if an
 initial pass leaves unpinned dead generations in `retiring` solely because of
 an older recoverable fallback root, GC converges the alternate durable meta
 slot onto the current root using the existing durable publication path before
 retrying reclamation, and refreshes conservative outer-leaf slot pins when
-deleted records remain unpruned; ordinary backend `LeafGenerationGC`
+deleted records remain unpruned (and awaits bounded in-flight unpinned zombie
+unlinks via `RemoveUnpinnedZombies` before pruning deleted manifest records);
+ordinary backend `LeafGenerationGC`
 (`ConvergeFallback: false`) retains existing fallback roots, and dry-run,
-read-only, native-semantic-owner backend `LeafGenerationGC`, and active
+read-only, unauthenticated native-semantic backend `LeafGenerationGC`, and active
 snapshot-pin exclusions remain unchanged so fallback recovery and held readers
 stay valid. Separately, the cached private-COW leaf-maintenance slice (for
 eligible command-WAL and NoWAL private-COW stores when not opted out, such as

@@ -5759,3 +5759,17 @@ power-loss guarantees for OPFS.
   convergence without new writes, and `-race`-clean teardown across sibling
   handles, `DropCollection`, and `RenameCollection` on both `CollectionManager`
   and `NativeJSONManager`.
+
+### Authenticated Standalone COW CompactStorage Settle & Held-Reader Retention (#7273)
+
+- `TreeDB/compact_storage_cow_test.go`
+  (`TestCompactStorageFullStandaloneCOWReclaimsLeafVlogAndSurvivesReopen`,
+  `TestCompactStorageFullStandaloneCOWSettleAuthAndHeldReaderRetentionAndReopen`):
+  verifies that `SettleCompactStorageAfterReadBasisRefreshForPrivateCOW` rejects
+  `nil` and foreign `*transactionowner.Owner` handles with
+  `ErrNativeSemanticUnsupported`, that authenticated `CompactStorage(Full)`
+  post-refresh settle converges stale durable meta-slot `StableResourceSet` pins
+  and reclaims dead `leaf_vlog` generations deterministically across both
+  `command_wal_relaxed` and `no_wal_fast`, that resources needed by a held
+  reader remain readable while obsolete slot pins are released, and that close
+  plus reopen recovers all live documents and secondary indexes cleanly.

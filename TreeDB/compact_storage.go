@@ -175,9 +175,7 @@ func (db *DB) CompactStorage(ctx context.Context, opts CompactStorageOptions) (C
 	}()
 	var stats treedbdb.CompactStorageStats
 	if db.cached != nil && db.cached.COWMode() {
-		stats, err = db.cached.CompactStorage(ctx, treedbdb.CompactStorageOptions(opts), func(statsPtr *treedbdb.CompactStorageStats) error {
-			return db.backend.SettleCompactStorageAfterReadBasisRefresh(ctx, treedbdb.CompactStorageOptions(opts), statsPtr)
-		})
+		stats, err = db.cached.CompactStorage(ctx, treedbdb.CompactStorageOptions(opts), nil)
 	} else {
 		run := func() error {
 			var runErr error

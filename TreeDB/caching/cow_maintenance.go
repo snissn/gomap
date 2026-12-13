@@ -230,10 +230,20 @@ func (db *DB) CompactStorage(ctx context.Context, opts backenddb.CompactStorageO
 				return fallbackErr
 			}
 		}
-		if settle == nil {
+		runSettle := settle
+		if runSettle == nil {
+			if settler, ok := db.backend.(interface {
+				SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(*transactionowner.Owner, context.Context, backenddb.CompactStorageOptions, *backenddb.CompactStorageStats) error
+			}); ok && db.cow.txnOwner != nil {
+				runSettle = func(statsPtr *backenddb.CompactStorageStats) error {
+					return settler.SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(db.cow.txnOwner, ctx, opts, statsPtr)
+				}
+			}
+		}
+		if runSettle == nil {
 			return nil
 		}
-		if settleErr := settle(&stats); settleErr != nil {
+		if settleErr := runSettle(&stats); settleErr != nil {
 			return settleErr
 		}
 		// If the first post-refresh GC pass newly transitioned packed or
@@ -249,7 +259,7 @@ func (db *DB) CompactStorage(ctx context.Context, opts backenddb.CompactStorageO
 			if refreshErr := db.finishCOWBackendMaintenance(nil); refreshErr != nil {
 				return refreshErr
 			}
-			return settle(&stats)
+			return runSettle(&stats)
 		}
 		return nil
 	}

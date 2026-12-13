@@ -671,6 +671,151 @@ func TestSettleCompactStorageAfterReadBasisRefreshRunsWhenLeafPackRan(t *testing
 	}
 }
 
+func TestCompactStorageFullStandaloneCOWSettleAuthAndHeldReaderRetentionAndReopen(t *testing.T) {
+	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
+	dir := t.TempDir()
+	database, backend, manager := openStandaloneCOWBSONFixtureWithLeafTarget(t, ProfileNoWALFast, dir, 16<<10, true)
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = manager.Close()
+			_ = database.Close()
+		}
+	})
+
+	col := createStandaloneCOWBSONCollection(t, manager, "users")
+	const (
+		docCount = 32
+		rounds   = 24
+	)
+
+	// Verify owner authentication fails closed for nil and foreign owners.
+	var authStats treedbdb.CompactStorageStats
+	ctx := context.Background()
+	if err := backend.SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(nil, ctx, treedbdb.CompactStorageOptions{Mode: treedbdb.CompactStorageFull}, &authStats); !errors.Is(err, treedbdb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(nil) err=%v want %v", err, treedbdb.ErrNativeSemanticUnsupported)
+	}
+	if err := backend.SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(transactionowner.New(), ctx, treedbdb.CompactStorageOptions{Mode: treedbdb.CompactStorageFull}, &authStats); !errors.Is(err, treedbdb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(foreign) err=%v want %v", err, treedbdb.ErrNativeSemanticUnsupported)
+	}
+
+	// Build initial churn, then hold a CollectionReadView so its referenced
+	// leaf generation remains retained across subsequent churn and compaction.
+	scores := populateStandaloneCOWBSONChurn(t, database, col, docCount, 8)
+	heldView, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView: %v", err)
+	}
+	heldViewClosed := false
+	t.Cleanup(func() {
+		if !heldViewClosed {
+			_ = heldView.Close()
+		}
+	})
+	heldKey := []byte("doc-00000")
+	heldVal, _, found, err := heldView.GetIntoWithFormat(heldKey, nil)
+	if err != nil || !found || len(heldVal) == 0 {
+		t.Fatalf("heldView.GetIntoWithFormat(%q): found=%v len=%d err=%v", heldKey, found, len(heldVal), err)
+	}
+	heldVal = append([]byte(nil), heldVal...)
+
+	// Overwrite every document across rounds 9..32 so newer generations created
+	// after heldView become wholly dead while heldView's generation stays pinned.
+	const lastRound = 32
+	payloadA := strings.Repeat("a", 512)
+	payloadB := strings.Repeat("b", 512)
+	for round := 9; round <= lastRound; round++ {
+		payload := payloadB
+		if round%2 == 0 {
+			payload = payloadA
+		}
+		items := make([]collections.UpdateBatchItem, 0, docCount)
+		for i := 0; i < docCount; i++ {
+			id := fmt.Sprintf("doc-%05d", i)
+			score := i*10 + round
+			scores[id] = score
+			doc := makeStandaloneCOWBSONDoc(t, id, round, score, payload)
+			items = append(items, collections.UpdateBatchItem{
+				DocumentID: []byte(id),
+				Update: func([]byte) ([]byte, bool, error) {
+					return doc, true, nil
+				},
+			})
+		}
+		if _, err := col.UpdateBatch(items); err != nil {
+			t.Fatalf("UpdateBatch(round=%d): %v", round, err)
+		}
+		if err := database.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint(round=%d): %v", round, err)
+		}
+	}
+
+	// First CompactStorage(Full) while heldView is active must converge obsolete
+	// durable slot pins and reclaim newer dead generations while keeping heldView
+	// readable without losing its resources.
+	statsHeld, err := database.CompactStorage(ctx, CompactStorageOptions{
+		Mode:          CompactStorageFull,
+		SyncEachPhase: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full) with held reader failed: %v", err)
+	}
+	if statsHeld.LeafGenerationGC.FilesDeleted == 0 {
+		t.Fatalf("expected obsolete unpinned generations to be reclaimed while held reader remained active, held=%+v", statsHeld.LeafGenerationGC)
+	}
+	gotHeld, _, foundAfter, err := heldView.GetIntoWithFormat(heldKey, nil)
+	if err != nil || !foundAfter {
+		t.Fatalf("heldView.GetIntoWithFormat after CompactStorage: found=%v err=%v", foundAfter, err)
+	}
+	if !bytes.Equal(gotHeld, heldVal) {
+		t.Fatalf("heldView.GetIntoWithFormat mismatch after CompactStorage: got %d bytes want %d", len(gotHeld), len(heldVal))
+	}
+
+	// Release the held reader; a second CompactStorage(Full) must now reclaim
+	// the newly unpinned generation(s) cleanly and shrink leaf_vlog overall.
+	if err := heldView.Close(); err != nil {
+		t.Fatalf("heldView.Close: %v", err)
+	}
+	heldViewClosed = true
+
+	statsReleased, err := database.CompactStorage(ctx, CompactStorageOptions{
+		Mode:          CompactStorageFull,
+		SyncEachPhase: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full) after releasing held reader failed: %v", err)
+	}
+	if statsReleased.LeafGenerationGC.FilesDeleted == 0 {
+		t.Fatalf("expected held reader generations to be reclaimed after read view release, released=%+v", statsReleased.LeafGenerationGC)
+	}
+	leafBefore := compactStorageUsageBytes(statsHeld.Before, "leaf_vlog")
+	leafAfter := compactStorageUsageBytes(statsReleased.After, "leaf_vlog")
+	if leafBefore == 0 || leafAfter >= leafBefore {
+		t.Fatalf("expected leaf_vlog bytes to shrink across held+released compaction: before=%d after=%d", leafBefore, leafAfter)
+	}
+
+	// Verify live state, close, reopen, and verify 100% durability after reopen.
+	verifyStandaloneCOWBSONState(t, col, docCount, lastRound, scores, "")
+	if err := manager.Close(); err != nil {
+		t.Fatalf("manager.Close: %v", err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("database.Close: %v", err)
+	}
+	closed = true
+
+	reopenedDB, _, reopenedMgr := openStandaloneCOWBSONFixtureWithLeafTarget(t, ProfileNoWALFast, dir, 16<<10, true)
+	defer func() {
+		_ = reopenedMgr.Close()
+		_ = reopenedDB.Close()
+	}()
+	reopenedCol, err := reopenedMgr.OpenCollection("users")
+	if err != nil {
+		t.Fatalf("reopened OpenCollection: %v", err)
+	}
+	verifyStandaloneCOWBSONState(t, reopenedCol, docCount, lastRound, scores, "")
+}
+
 func BenchmarkCompactStorageFullStandaloneCOW(b *testing.B) {
 	b.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 	const (
