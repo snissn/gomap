@@ -8,6 +8,14 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
+type nativePendingBounds uint8
+
+const (
+	nativePendingBoundsUnknown nativePendingBounds = iota
+	nativePendingBoundsEmpty
+	nativePendingBoundsRange
+)
+
 // nativePendingSource is the original physical-source owner. Views and list
 // positions share this exact root and source-slot receipt. New active writes
 // use another generation; they never extend a captured prefix.
@@ -15,6 +23,9 @@ type nativePendingSource struct {
 	refs   atomic.Int64
 	root   *memtable.COWRoot
 	refund *cowbtree.OwnedMapRefund
+	minKey string
+	maxKey string
+	bounds nativePendingBounds
 }
 
 // A list position is accounting metadata, separately owned from its source.
@@ -40,6 +51,14 @@ func newNativePendingSource(root *memtable.COWRoot) (*nativePendingSource, error
 	refund := new(cowbtree.OwnedMapRefund)
 	refund.Init(lease)
 	s := &nativePendingSource{root: root, refund: refund}
+	if minKey, ok := root.MinKey(); ok {
+		maxKey, _ := root.MaxKey()
+		s.minKey = minKey
+		s.maxKey = maxKey
+		s.bounds = nativePendingBoundsRange
+	} else if root.Len() == 0 {
+		s.bounds = nativePendingBoundsEmpty
+	}
 	s.refs.Store(1)
 	return s, nil
 }
@@ -62,6 +81,8 @@ func (s *nativePendingSource) release() (done cowbtree.OwnedMapCompletion) {
 	}
 	root, refund := s.root, s.refund
 	s.root, s.refund = nil, nil
+	s.minKey, s.maxKey = "", ""
+	s.bounds = nativePendingBoundsUnknown
 	retirement := root.Release()
 	root = nil
 	retirement.Drain()
@@ -117,7 +138,15 @@ func (s *nativePendingSources) release() (done cowbtree.OwnedMapCompletion) {
 // effects. Reads consult the exact enclosing disk snapshot only on absence.
 func (s *nativePendingSources) get(key []byte) (memtable.COWRecord, bool) {
 	for ; s != nil; s = s.older {
-		if row, ok := s.source.root.Get(key); ok {
+		src := s.source
+		if src.bounds == nativePendingBoundsRange {
+			if string(key) < src.minKey || string(key) > src.maxKey {
+				continue
+			}
+		} else if src.bounds == nativePendingBoundsEmpty {
+			continue
+		}
+		if row, ok := src.root.Get(key); ok {
 			return row, true
 		}
 	}

@@ -2331,7 +2331,11 @@ func (r *COWRoot) MinKey() (string, bool) {
 	if r == nil || r.ordered != nil {
 		return "", false
 	}
-	minKey, _, ok := r.tree.Min()
+	var minKey string
+	var ok bool
+	if r.tree != nil {
+		minKey, _, ok = r.tree.Min()
+	}
 	if r.bulk != nil && len(r.bulk.runs) > 0 {
 		if !ok || r.bulk.minKey < minKey {
 			minKey, ok = r.bulk.minKey, true
@@ -2361,7 +2365,11 @@ func (r *COWRoot) MaxKey() (string, bool) {
 	if r == nil || r.ordered != nil {
 		return "", false
 	}
-	maxKey, _, ok := r.tree.Max()
+	var maxKey string
+	var ok bool
+	if r.tree != nil {
+		maxKey, _, ok = r.tree.Max()
+	}
 	if r.bulk != nil && len(r.bulk.runs) > 0 {
 		if !ok || r.bulk.maxKey > maxKey {
 			maxKey, ok = r.bulk.maxKey, true
@@ -2418,6 +2426,9 @@ func (r *COWRoot) Get(key []byte) (COWRecord, bool) {
 		}
 	}
 	if r.ordered == nil {
+		if r.tree == nil || r.tree.Len() == 0 {
+			return COWRecord{}, false
+		}
 		k, v, found := btree.GetEntryBytes(r.tree, key)
 		if !found {
 			return COWRecord{}, false
