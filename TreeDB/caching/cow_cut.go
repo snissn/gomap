@@ -21,21 +21,22 @@ import (
 // cowBackendBasis is shared by successor cuts. A handoff captures one new
 // backend snapshot before publication; readers never independently capture it.
 type cowBackendBasis struct {
-	readMu          sync.Mutex // serializes physical workspace reuse, never publication gates
-	reader          *cowReadWorkspace
-	_               [64 - unsafe.Sizeof(sync.Mutex{}) - unsafe.Sizeof(uintptr(0))]byte
-	readSlots       [63]cowBasisReadSlot // bounded, opportunistic 64B-padded parallel traversal owners
-	logicalSeq      uint64
-	refs            atomic.Int64
-	snapshot        *backenddb.Snapshot
-	lease           *memtable.COWExternalLease
-	pins            []*rootpublication.IdentityPin
-	metadata        *retainedalloc.Enrollment
-	completionMu    sync.Mutex
-	completed       bool
-	cleanupErr      error
-	primaryMetadata bool
-	originalCustody *rootpublication.OriginalCleanupCustody
+	readMu            sync.Mutex // serializes physical workspace reuse, never publication gates
+	reader            *cowReadWorkspace
+	_                 [64 - unsafe.Sizeof(sync.Mutex{}) - unsafe.Sizeof(uintptr(0))]byte
+	readSlots         [63]cowBasisReadSlot // bounded, opportunistic 64B-padded parallel traversal owners
+	logicalSeq        uint64
+	refs              atomic.Int64
+	snapshot          *backenddb.Snapshot
+	lease             *memtable.COWExternalLease
+	pins              []*rootpublication.IdentityPin
+	metadata          *retainedalloc.Enrollment
+	completionMu      sync.Mutex
+	completed         bool
+	cleanupErr        error
+	primaryMetadata   bool
+	originalCustody   *rootpublication.OriginalCleanupCustody
+	parallelReadLanes atomic.Bool // latched true on first lane-0 contention; read-only afterward
 }
 
 type cowBasisReadSlot struct {
@@ -53,6 +54,12 @@ func (b *cowBackendBasis) readLane(idx uint32) (*sync.Mutex, **cowReadWorkspace)
 }
 
 func (b *cowBackendBasis) tryLockReadLane(seed uint32) (*sync.Mutex, **cowReadWorkspace, bool) {
+	if !b.parallelReadLanes.Load() {
+		if b.readMu.TryLock() {
+			return &b.readMu, &b.reader, true
+		}
+		b.parallelReadLanes.Store(true)
+	}
 	n := uint32(len(b.readSlots) + 1)
 	start := seed % n
 	for i := uint32(0); i < n; i++ {

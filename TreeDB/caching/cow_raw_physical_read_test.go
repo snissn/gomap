@@ -243,13 +243,8 @@ func TestCOWRawBasisWorkspaceLifetime(t *testing.T) {
 	if got, err := current.Get([]byte("p")); err != nil || !bytes.Equal(got, pointer) {
 		t.Fatalf("new physical basis pointer: %d %v", len(got), err)
 	}
-	if db.cow.physicalReader != shared || (current.cowCut.basis.reader != nil && len(current.cowCut.basis.reader.codecs) != 0) || (basis.reader != nil && len(basis.reader.codecs) != 0) || len(current.cowReader.codecs) != 0 {
+	if db.cow.physicalReader != shared || (current.cowCut.basis.reader != nil && len(current.cowCut.basis.reader.codecs) != 0) || len(basis.reader.codecs) != 0 || len(current.cowReader.codecs) != 0 {
 		t.Fatal("physical bases duplicated dictionary-free leaf/value decoding")
-	}
-	for i := range basis.readSlots {
-		if basis.readSlots[i].reader != nil && len(basis.readSlots[i].reader.codecs) != 0 {
-			t.Fatal("physical basis read slot duplicated dictionary-free leaf/value decoding")
-		}
 	}
 	check(b)
 	shared = nil

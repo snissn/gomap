@@ -477,8 +477,7 @@ func cowAssertFreshPointHandoffRefundsBeforeLocalAdmission(t *testing.T, db *DB,
 	if got, err := db.GetAppend(key, nil); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("unpressured handoff: len=%d err=%v", len(got), err)
 	}
-	_, laneOwner := basis.readLane(cowReadKeyHash(key) % uint32(len(basis.readSlots)+1))
-	owner, retained := *laneOwner, budget.Stats()
+	owner, retained := basis.reader, budget.Stats()
 	if owner == nil || owner.point == nil {
 		t.Fatal("successful point handoff discarded reusable traversal")
 	}
@@ -486,7 +485,7 @@ func cowAssertFreshPointHandoffRefundsBeforeLocalAdmission(t *testing.T, db *DB,
 		got, _, err := cowPointReadForTest(db, api, key, nil)
 		after := budget.Stats()
 		after.PeakBytes = retained.PeakBytes
-		if err != nil || !bytes.Equal(got, want) || *laneOwner != owner || after != retained {
+		if err != nil || !bytes.Equal(got, want) || basis.reader != owner || after != retained {
 			t.Fatalf("%s warm handoff changed owner/admission: err=%v before=%+v after=%+v", api, err, retained, after)
 		}
 	}
@@ -518,8 +517,7 @@ func TestCOWPublicPointReadMissingKeepsWarmTraversal(t *testing.T) {
 		t.Fatalf("physical miss changed API contract: out=%q revision=%d err=%v", got, revision, err)
 	}
 	basis, budget := db.cow.cut.basis, db.cow.budget
-	_, laneOwner := basis.readLane(cowReadKeyHash(key) % uint32(len(basis.readSlots)+1))
-	owner, retained := *laneOwner, budget.Stats()
+	owner, retained := basis.reader, budget.Stats()
 	if owner == nil || owner.point == nil {
 		t.Fatal("completed physical miss discarded reusable traversal")
 	}
@@ -535,7 +533,7 @@ func TestCOWPublicPointReadMissingKeepsWarmTraversal(t *testing.T) {
 			}
 			after := budget.Stats()
 			after.PeakBytes = retained.PeakBytes
-			if revision != page.LegacyEntryRevision || *laneOwner != owner || after != retained {
+			if revision != page.LegacyEntryRevision || basis.reader != owner || after != retained {
 				t.Fatalf("%s repeated miss changed revision/owner/admission: revision=%d before=%+v after=%+v", api, revision, retained, after)
 			}
 		}

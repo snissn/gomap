@@ -216,9 +216,7 @@ func (s cowDictionaryLeafAdmissionStore) PrepareDictionaryReadDefinition(id uint
 func TestCOWDictionaryLeafCapableAdmissionRefundsFreshBasis(t *testing.T) {
 	db, want, _ := cowSuccessorDictionaryLeafFixture(t)
 	basis, cut := db.cow.cut.basis, db.cow.cut
-	key := []byte("a000")
-	laneMu, laneOwner := basis.readLane(cowReadKeyHash(key) % uint32(len(basis.readSlots)+1))
-	if *laneOwner != nil {
+	if basis.reader != nil {
 		t.Fatal("fixture must begin with fresh basis traversal")
 	}
 	store := db.dictStore
@@ -226,14 +224,14 @@ func TestCOWDictionaryLeafCapableAdmissionRefundsFreshBasis(t *testing.T) {
 	provider := store.(cowDictionaryReadProvider)
 	refusals, captures, unlockedRetry := 0, 0, false
 	db.dictStore = cowDictionaryLeafAdmissionStore{DictStore: store, prepare: func(id uint64, limits valuelog.COWReadLimits, maxResources int, admit func(dictdb.DictionaryReadAllocationSizes) (func(), error)) (*dictdb.DictionaryReadDefinition, error) {
-		// Initial decode legitimately holds the key's basis read lane. A subsequent local
+		// Initial decode legitimately holds basis.readMu. A subsequent local
 		// materializer also refuses while that fresh owner survives. Only its
 		// existing refund permits this real provider's final capture to proceed.
-		locked := laneMu.TryLock()
+		locked := basis.readMu.TryLock()
 		freshPresent := true
 		if locked {
-			freshPresent = *laneOwner != nil
-			laneMu.Unlock()
+			freshPresent = basis.reader != nil
+			basis.readMu.Unlock()
 		}
 		if freshPresent {
 			refusals++
@@ -251,11 +249,11 @@ func TestCOWDictionaryLeafCapableAdmissionRefundsFreshBasis(t *testing.T) {
 		return provider.PrepareDictionaryReadDefinition(id, limits, maxResources, admit)
 	}}
 	refs, views := cut.refs.Load(), db.COWMemoryStats().Views
-	got, err := db.GetAppend(key, []byte("prefix:"))
+	got, err := db.GetAppend([]byte("a000"), []byte("prefix:"))
 	if err != nil || !bytes.Equal(got, append([]byte("prefix:"), want...)) {
 		t.Fatalf("capable dictionary same-cut capacity handoff: %q %v", got, err)
 	}
-	if refusals < 2 || captures != 1 || !unlockedRetry || *laneOwner != nil || db.cow.cut != cut || cut.refs.Load() != refs || db.COWMemoryStats().Views != views {
-		t.Fatalf("fresh owner/refund/cut lifecycle: refusals=%d captures=%d unlocked=%t basis=%p refs=%d->%d", refusals, captures, unlockedRetry, *laneOwner, refs, cut.refs.Load())
+	if refusals < 2 || captures != 1 || !unlockedRetry || basis.reader != nil || db.cow.cut != cut || cut.refs.Load() != refs || db.COWMemoryStats().Views != views {
+		t.Fatalf("fresh owner/refund/cut lifecycle: refusals=%d captures=%d unlocked=%t basis=%p refs=%d->%d", refusals, captures, unlockedRetry, basis.reader, refs, cut.refs.Load())
 	}
 }

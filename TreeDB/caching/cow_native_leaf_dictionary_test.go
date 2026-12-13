@@ -404,13 +404,8 @@ func TestCOWNativePackedDictionaryLeaf(t *testing.T) {
 				check(b.(backenddb.NativePhysicalReader), b.(backenddb.NativePhysicalLeafReader))
 				check(tx.(backenddb.NativePhysicalReader), tx.(backenddb.NativePhysicalLeafReader))
 			}
-			if db.cow.physicalReader != workspace || workspace.codecs[0] != codec || (basis.reader != nil && len(basis.reader.codecs) != 0) {
+			if db.cow.physicalReader != workspace || workspace.codecs[0] != codec || len(basis.reader.codecs) != 0 {
 				t.Fatal("basis handoff replaced or duplicated dictionary decoder")
-			}
-			for i := range basis.readSlots {
-				if basis.readSlots[i].reader != nil && len(basis.readSlots[i].reader.codecs) != 0 {
-					t.Fatal("basis handoff duplicated dictionary decoder in read slot")
-				}
 			}
 			if err := tx.Close(); err != nil {
 				t.Fatal(err)
