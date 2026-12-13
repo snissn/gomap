@@ -6297,20 +6297,26 @@ func TestPublicCommandWALBatchPayloadPoolRetainsStandardBatch(t *testing.T) {
 	defer debug.SetGCPercent(prevGC)
 
 	var firstRetainedCap int
-	for round := 0; round < 3; round++ {
+	reuseHits := 0
+	const maxRounds = 20
+	for round := 0; round < maxRounds && reuseHits < 2; round++ {
 		b, ok := db.NewBatch().(*commandWALPublicBatch)
 		if !ok {
 			t.Fatalf("round %d: NewBatch type=%T, want *commandWALPublicBatch", round, b)
 		}
 		capBefore := b.payload.RetainedCap()
+		reused := false
 		if round > 0 {
-			if capBefore < firstRetainedCap {
-				_ = b.Close()
-				t.Fatalf("round %d: pooled payload retained cap=%d, want >= %d (previous batch cap)", round, capBefore, firstRetainedCap)
-			}
 			if capBefore > commandWALPublicBatchPayloadPoolRetainMaxBytes {
 				_ = b.Close()
 				t.Fatalf("round %d: pooled payload retained cap=%d exceeds max %d", round, capBefore, commandWALPublicBatchPayloadPoolRetainMaxBytes)
+			}
+			// Under -race, Go's sync.Pool.Put randomly drops ~25% of entries
+			// independently of GC; tolerate individual misses and assert reuse
+			// across bounded rounds.
+			if capBefore >= firstRetainedCap {
+				reused = true
+				reuseHits++
 			}
 		}
 		for i := 0; i < entries; i++ {
@@ -6326,7 +6332,11 @@ func TestPublicCommandWALBatchPayloadPoolRetainsStandardBatch(t *testing.T) {
 				_ = b.Close()
 				t.Fatalf("round 0 payload retained cap=%d, expected > 1 MiB for 8000x256B batch", firstRetainedCap)
 			}
-		} else if capAfter != capBefore {
+			if firstRetainedCap > commandWALPublicBatchPayloadPoolRetainMaxBytes {
+				_ = b.Close()
+				t.Fatalf("round 0 payload retained cap=%d exceeds max %d", firstRetainedCap, commandWALPublicBatchPayloadPoolRetainMaxBytes)
+			}
+		} else if reused && capAfter != capBefore {
 			_ = b.Close()
 			t.Fatalf("round %d: pooled payload regrew from %d to %d", round, capBefore, capAfter)
 		}
@@ -6337,6 +6347,9 @@ func TestPublicCommandWALBatchPayloadPoolRetainsStandardBatch(t *testing.T) {
 		if err := b.Close(); err != nil {
 			t.Fatalf("round %d Close: %v", round, err)
 		}
+	}
+	if reuseHits == 0 {
+		t.Fatalf("observed 0 pooled payload reuses across %d rounds (firstRetainedCap=%d)", maxRounds, firstRetainedCap)
 	}
 }
 
@@ -6357,56 +6370,81 @@ func TestPublicCommandWALBatchPayloadPoolDetachesLeasedBuffersBeforeReuse(t *tes
 		defer func() { _ = db.Close() }()
 
 		const entries = 64
-		wantKeys := make([][]byte, entries)
-		wantVals := make([][]byte, entries)
-		b1, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
-		if !ok {
-			t.Fatalf("NewBatchWithSize type=%T, want *commandWALPublicBatch", b1)
-		}
-		for i := 0; i < entries; i++ {
-			k := []byte(fmt.Sprintf("lease-k-%03d", i))
-			v := bytes.Repeat([]byte{byte(0x30 + (i % 16))}, 256)
-			kv, vv, err := b1.SetViewWithReplayBytes(k, v)
-			if err != nil {
-				_ = b1.Close()
-				t.Fatalf("b1 SetViewWithReplayBytes %d: %v", i, err)
-			}
-			wantKeys[i] = bytes.Clone(kv)
-			wantVals[i] = bytes.Clone(vv)
-		}
-		if err := b1.Write(); err != nil {
-			_ = b1.Close()
-			t.Fatalf("b1 Write: %v", err)
-		}
-		if !b1.payloadLeasedToMemtable {
-			_ = b1.Close()
-			t.Fatal("b1 payload was not marked leased to append-only memtable")
-		}
-		if b1.payloadLeasedBufferMask&commitlog.RawKVBatchPayloadBufferPayload == 0 {
-			_ = b1.Close()
-			t.Fatalf("b1 payloadLeasedBufferMask=%d, want RawKVBatchPayloadBufferPayload set", b1.payloadLeasedBufferMask)
-		}
-		// Prevent GC from evicting sync.Pool between b1.Close and b2 acquisition under -race.
-		prevGC := debug.SetGCPercent(-1)
-		if err := b1.Close(); err != nil {
-			debug.SetGCPercent(prevGC)
-			t.Fatalf("b1 Close: %v", err)
-		}
+		const maxPoolAttempts = 16
+		var wantKeys [][]byte
+		var wantVals [][]byte
+		var b2 *commandWALPublicBatch
 
-		// Re-acquiring from the pool must never reuse the leased payload buffer,
-		// while non-leased heap revision offsets may be reused safely.
-		b2, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
+		// Prevent GC from evicting sync.Pool between b1.Close and b2 acquisition,
+		// and retry across bounded attempts because Go's -race runtime randomly
+		// drops ~25% of sync.Pool.Put calls independently of GC.
+		prevGC := debug.SetGCPercent(-1)
+		for attempt := 0; attempt < maxPoolAttempts; attempt++ {
+			attemptKeys := make([][]byte, entries)
+			attemptVals := make([][]byte, entries)
+			b1, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
+			if !ok {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: NewBatchWithSize type=%T, want *commandWALPublicBatch", attempt, b1)
+			}
+			for i := 0; i < entries; i++ {
+				k := []byte(fmt.Sprintf("lease-k-%02d-%03d", attempt, i))
+				v := bytes.Repeat([]byte{byte(0x30 + (i % 16))}, 256)
+				kv, vv, err := b1.SetViewWithReplayBytes(k, v)
+				if err != nil {
+					_ = b1.Close()
+					debug.SetGCPercent(prevGC)
+					t.Fatalf("attempt %d: b1 SetViewWithReplayBytes %d: %v", attempt, i, err)
+				}
+				attemptKeys[i] = bytes.Clone(kv)
+				attemptVals[i] = bytes.Clone(vv)
+			}
+			if err := b1.Write(); err != nil {
+				_ = b1.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 Write: %v", attempt, err)
+			}
+			if !b1.payloadLeasedToMemtable {
+				_ = b1.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 payload was not marked leased to append-only memtable", attempt)
+			}
+			if b1.payloadLeasedBufferMask&commitlog.RawKVBatchPayloadBufferPayload == 0 {
+				_ = b1.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 payloadLeasedBufferMask=%d, want RawKVBatchPayloadBufferPayload set", attempt, b1.payloadLeasedBufferMask)
+			}
+			if err := b1.Close(); err != nil {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b1 Close: %v", attempt, err)
+			}
+
+			// Re-acquiring from the pool must never reuse the leased payload buffer,
+			// while non-leased heap revision offsets may be reused safely.
+			cand, ok := db.NewBatchWithSize(entries).(*commandWALPublicBatch)
+			if !ok {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b2 NewBatchWithSize type=%T, want *commandWALPublicBatch", attempt, cand)
+			}
+			if got := cand.payload.RetainedCap(); got > commandWALRawKVBatchHeaderSize {
+				_ = cand.Close()
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: b2 inherited leased payload buffer with cap=%d", attempt, got)
+			}
+			if cand.payload.RetainedBytes() > commandWALRawKVBatchHeaderSize {
+				wantKeys = attemptKeys
+				wantVals = attemptVals
+				b2 = cand
+				break
+			}
+			if err := cand.Close(); err != nil {
+				debug.SetGCPercent(prevGC)
+				t.Fatalf("attempt %d: cand Close: %v", attempt, err)
+			}
+		}
 		debug.SetGCPercent(prevGC)
-		if !ok {
-			t.Fatalf("b2 NewBatchWithSize type=%T, want *commandWALPublicBatch", b2)
-		}
-		if got := b2.payload.RetainedCap(); got > commandWALRawKVBatchHeaderSize {
-			_ = b2.Close()
-			t.Fatalf("b2 inherited leased payload buffer with cap=%d", got)
-		}
-		if got := b2.payload.RetainedBytes(); got <= commandWALRawKVBatchHeaderSize {
-			_ = b2.Close()
-			t.Fatalf("b2 did not reuse detached builder non-leased buffers (RetainedBytes=%d)", got)
+		if b2 == nil {
+			t.Fatalf("did not observe reused detached builder non-leased buffers across %d attempts", maxPoolAttempts)
 		}
 
 		// Concurrent readers verify memtable-held values while subsequent batches
