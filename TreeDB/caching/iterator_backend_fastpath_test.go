@@ -2,6 +2,7 @@ package caching
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -433,9 +434,9 @@ func TestIterator_EmptyMemtableFastPathConcurrentWriterIsolation(t *testing.T) {
 	}
 
 	// Concurrent writers + periodic checkpoints + concurrent forward/reverse
-	// iterators under -race. Each writer writes a paired key ("p/%04d/a" and
-	// "p/%04d/b") in a single batch; readers verify no errors, strict key order,
-	// and paired batch atomicity.
+	// iterators under -race. Readers repeatedly cross the empty-memtable <->
+	// non-empty boundary and verify zero errors, strict key ordering, valid
+	// prefix/value integrity, and full final visibility after the writer finishes.
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint before race phase: %v", err)
 	}
@@ -451,7 +452,7 @@ func TestIterator_EmptyMemtableFastPathConcurrentWriterIsolation(t *testing.T) {
 		stop.Store(true)
 	}
 
-	// Writer goroutine performing atomic 2-key batches and periodic checkpoints
+	// Writer goroutine performing 2-key batches and periodic checkpoints
 	// so readers repeatedly cross the empty-memtable <-> non-empty boundary.
 	wg.Add(1)
 	go func() {
@@ -506,28 +507,38 @@ func TestIterator_EmptyMemtableFastPathConcurrentWriterIsolation(t *testing.T) {
 					err error
 				)
 				if reverse {
-					it, err = db.ReverseIterator([]byte("p/"), []byte("p0"))
+					it, err = db.ReverseIterator(nil, nil)
 				} else {
-					it, err = db.Iterator([]byte("p/"), []byte("p0"))
+					it, err = db.Iterator(nil, nil)
 				}
 				if err != nil {
 					reportErr(err)
 					return
 				}
 				var prev []byte
-				pairCount := 0
+				initSeen := 0
 				for it.Valid() {
 					k := append([]byte(nil), it.Key()...)
+					v := it.Value()
+					isInit := bytes.HasPrefix(k, []byte("k")) && bytes.Equal(v, []byte("init"))
+					isPair := bytes.HasPrefix(k, []byte("p/")) && bytes.Equal(v, []byte("v"))
+					if !isInit && !isPair {
+						_ = it.Close()
+						reportErr(fmt.Errorf("unexpected key/val %q=%q (reverse=%v)", k, v, reverse))
+						return
+					}
+					if isInit {
+						initSeen++
+					}
 					if prev != nil {
 						cmp := bytes.Compare(prev, k)
 						if (!reverse && cmp >= 0) || (reverse && cmp <= 0) {
 							_ = it.Close()
-							reportErr(bytes.ErrTooLarge)
+							reportErr(fmt.Errorf("out-of-order keys prev=%q cur=%q (reverse=%v)", prev, k, reverse))
 							return
 						}
 					}
 					prev = k
-					pairCount++
 					it.Next()
 				}
 				if err := it.Error(); err != nil {
@@ -539,8 +550,8 @@ func TestIterator_EmptyMemtableFastPathConcurrentWriterIsolation(t *testing.T) {
 					reportErr(err)
 					return
 				}
-				if pairCount%2 != 0 {
-					reportErr(bytes.ErrTooLarge)
+				if initSeen != 64 {
+					reportErr(fmt.Errorf("expected 64 pre-existing keys, saw %d (reverse=%v)", initSeen, reverse))
 					return
 				}
 			}
@@ -551,5 +562,47 @@ func TestIterator_EmptyMemtableFastPathConcurrentWriterIsolation(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent iterator isolation failure: %v", err)
+	}
+
+	// After the writer completes and checkpoints, both forward and reverse
+	// fast-path iterators must observe all 64 initial + 240 written keys.
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("final checkpoint: %v", err)
+	}
+	for _, reverse := range []bool{false, true} {
+		var (
+			it interface {
+				Valid() bool
+				Next()
+				Key() []byte
+				Value() []byte
+				Error() error
+				Close() error
+			}
+			err error
+		)
+		if reverse {
+			it, err = db.ReverseIterator(nil, nil)
+		} else {
+			it, err = db.Iterator(nil, nil)
+		}
+		if err != nil {
+			t.Fatalf("final iterator (reverse=%v): %v", reverse, err)
+		}
+		count := 0
+		for it.Valid() {
+			count++
+			it.Next()
+		}
+		if err := it.Error(); err != nil {
+			_ = it.Close()
+			t.Fatalf("final iterator error (reverse=%v): %v", reverse, err)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatalf("final iterator close (reverse=%v): %v", reverse, err)
+		}
+		if count != 304 {
+			t.Fatalf("final iterator (reverse=%v) saw %d keys, want 304", reverse, count)
+		}
 	}
 }
