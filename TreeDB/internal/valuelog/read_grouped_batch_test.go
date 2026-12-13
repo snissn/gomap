@@ -188,3 +188,78 @@ func TestManagerReadUnsafeAppendBatch_GroupedRecordChecksumDisabledMatchesPointR
 		})
 	}
 }
+
+func TestManagerReadUnsafeAppendBatch_PopulatesAndHitsGroupedFrameCache(t *testing.T) {
+	dir := t.TempDir()
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	path := filepath.Join(dir, "value-l0-000001.log")
+	writer, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	writer.SetBlockCompression(BlockCodecSnappy, true)
+	const k = 16
+	recs := make([]Record, k)
+	want := make([][]byte, k)
+	for i := range recs {
+		v := bytes.Repeat([]byte(fmt.Sprintf("compressible-batch-val-%02d-", i)), 16)
+		recs[i] = Record{RID: uint64(i + 1), Value: v}
+		want[i] = v
+	}
+	ptrs, stats, err := writer.AppendFrameWithStatsInto(0, nil, recs, make([]page.ValuePtr, k))
+	if err != nil {
+		_ = writer.Close()
+		t.Fatalf("AppendFrameWithStatsInto: %v", err)
+	}
+	if !stats.Kept {
+		_ = writer.Close()
+		t.Fatalf("expected compressed grouped frame to be kept")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+
+	m, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = m.Close() }()
+	m.SetGroupedFrameCacheEntries(64)
+	m.SetGroupedFrameCacheMaxBytes(4 << 20)
+
+	dst := make([][]byte, k)
+	got, err := m.ReadUnsafeAppendBatch(ptrs, dst)
+	if err != nil {
+		t.Fatalf("first ReadUnsafeAppendBatch: %v", err)
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("first batch value[%d] mismatch", i)
+		}
+	}
+	st1 := m.GroupedFrameCacheDetailedStats()
+	if st1.Stores < 1 {
+		t.Fatalf("expected grouped frame cache store after first verified batch, got stats=%+v", st1)
+	}
+
+	crcBefore := m.ReadStats().RecordCRCChecks
+	got, err = m.ReadUnsafeAppendBatch(ptrs, got)
+	if err != nil {
+		t.Fatalf("second ReadUnsafeAppendBatch: %v", err)
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("second batch value[%d] mismatch", i)
+		}
+	}
+	if gotCRC := m.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 1 {
+		t.Fatalf("second batch CRC checks=%d want 1", gotCRC)
+	}
+	st2 := m.GroupedFrameCacheDetailedStats()
+	if st2.Hits <= st1.Hits {
+		t.Fatalf("expected grouped frame cache hit on second verified batch, before=%d after=%d", st1.Hits, st2.Hits)
+	}
+}

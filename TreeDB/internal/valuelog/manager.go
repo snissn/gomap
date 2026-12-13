@@ -599,6 +599,14 @@ func (f *File) groupedFrameCacheReadAppend(start int64, verifyCRC bool, expected
 	return cache.readAppendTo(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, subIndex, dst, true, f)
 }
 
+func (f *File) groupedFrameCacheReadBatchAppend(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, ptrs []page.ValuePtr, dst [][]byte) (hit bool, err error) {
+	if f == nil || f.closed.Load() {
+		return false, nil
+	}
+	cache := f.groupedFrameCache.Load()
+	return cache.readBatchAppend(start, verifyCRC, expectedK, expectedOffsets, expectedRawLen, ptrs, dst, f)
+}
+
 func (f *File) groupedFrameCacheStore(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
 	return f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, 0, k, offsets, raw, pooled)
 }

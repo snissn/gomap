@@ -520,6 +520,116 @@ func (n *Node) getInternalPrefixChildRef(index uint16) (page.ChildRef, error) {
 	return materializeInternalPrefixChild(data, &m, &st), nil
 }
 
+// InternalChildCursor caches sequential child-ref decoding state for a single
+// prefix-compressed internal node so forward scans advance in O(1) per leaf
+// instead of rescanning from the restart boundary on every step.
+type InternalChildCursor struct {
+	valid  bool
+	pageID uint64
+	index  uint16
+	pos    int
+	meta   internalPrefixMeta
+	st     internalPrefixChildDecodeState
+}
+
+func (c *InternalChildCursor) Reset() {
+	*c = InternalChildCursor{}
+}
+
+func (c *InternalChildCursor) ChildRef(n *Node, pageID uint64, index uint16) (page.ChildRef, error) {
+	if !n.internalPrefixCompressed() {
+		return n.GetInternalChildRef(index)
+	}
+	data := n.data
+	idx := int(index)
+	if c.valid && c.pageID == pageID && idx < c.meta.count {
+		if index == c.index+1 {
+			isRestart := idx&(internalPrefixRestartInterval-1) == 0
+			pos := c.pos
+			limit := c.meta.streamEnd
+			if isRestart {
+				r := idx / internalPrefixRestartInterval
+				pos = int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+				if pos < c.meta.streamStart || pos >= limit {
+					c.valid = false
+					return page.ChildRef{}, ErrCorruptedNode
+				}
+				c.st = internalPrefixChildDecodeState{}
+			} else {
+				_, npos, ok := readUvarintFast(data, pos, limit)
+				if !ok {
+					c.valid = false
+					return page.ChildRef{}, ErrCorruptedNode
+				}
+				pos = npos
+			}
+			sufV, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok || sufV > uint64(limit-npos) {
+				c.valid = false
+				return page.ChildRef{}, ErrCorruptedNode
+			}
+			pos = npos + int(sufV)
+			np, derr := advanceInternalPrefixChild(data, pos, limit, isRestart, &c.meta, &c.st)
+			if derr != nil {
+				c.valid = false
+				return page.ChildRef{}, derr
+			}
+			c.pos = np
+			c.index = index
+			return materializeInternalPrefixChild(data, &c.meta, &c.st), nil
+		}
+	}
+
+	m, err := n.parseInternalPrefixMeta()
+	if err != nil {
+		c.valid = false
+		return page.ChildRef{}, err
+	}
+	if idx < 0 || idx >= m.count {
+		c.valid = false
+		return page.ChildRef{}, ErrCorruptedNode
+	}
+	r := idx / internalPrefixRestartInterval
+	pos := int(getUint16At(data, NodeHeaderSize+r*DirectoryEntrySize))
+	if pos < m.streamStart || pos >= m.streamEnd {
+		c.valid = false
+		return page.ChildRef{}, ErrCorruptedNode
+	}
+	limit := m.streamEnd
+	var st internalPrefixChildDecodeState
+	startIdx := r * internalPrefixRestartInterval
+	for i := startIdx; i <= idx; i++ {
+		isRestart := i == startIdx
+		if !isRestart {
+			_, npos, ok := readUvarintFast(data, pos, limit)
+			if !ok {
+				c.valid = false
+				return page.ChildRef{}, ErrCorruptedNode
+			}
+			pos = npos
+		}
+		sufV, npos, ok := readUvarintFast(data, pos, limit)
+		if !ok || sufV > uint64(limit-npos) {
+			c.valid = false
+			return page.ChildRef{}, ErrCorruptedNode
+		}
+		pos = npos + int(sufV)
+		np, derr := advanceInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
+		if derr != nil {
+			c.valid = false
+			return page.ChildRef{}, derr
+		}
+		pos = np
+	}
+	c.valid = true
+	c.pageID = pageID
+	c.index = index
+	c.pos = pos
+	c.meta = m
+	c.st = st
+	return materializeInternalPrefixChild(data, &m, &st), nil
+}
+
 func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRef, error) {
 	m, err := n.parseInternalPrefixMeta()
 	if err != nil {

@@ -248,9 +248,17 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 		}
 	}
 
+	start := int64(first.Offset - 4)
+	encoded := frame.Flags&frameFlagEncoded != 0
+	if encoded {
+		if hit, cacheErr := f.groupedFrameCacheReadBatchAppend(start, verifyCRC, k, &offsets, rawLen, ptrs, dst); hit {
+			return cacheErr
+		}
+	}
+
 	raw := framePayload
 	pooledRaw := false
-	if frame.Flags&frameFlagEncoded != 0 {
+	if encoded {
 		decodeDst := f.takeDecodeScratch(decodeScratchCapForRawLen(rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
@@ -263,9 +271,11 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 			return ErrCorrupt
 		}
 	}
-	if pooledRaw {
-		defer f.releaseDecodeScratch(raw)
-	}
+	defer func() {
+		if pooledRaw {
+			f.releaseDecodeScratch(raw)
+		}
+	}()
 
 	for i, ptr := range ptrs {
 		subIndex := int(page.ValuePtrSubIndex(ptr))
@@ -276,6 +286,11 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 			return err
 		}
 		dst[i] = out
+	}
+	if encoded && verifyCRC && f.groupedFrameCacheAllowsRaw(int(rawLen)) {
+		if f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, true) {
+			pooledRaw = false
+		}
 	}
 	return nil
 }
