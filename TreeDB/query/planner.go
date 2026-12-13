@@ -52,6 +52,7 @@ type CompiledPlan struct {
 	columnAggMap              []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64, 3=zero for span min slot)
 	columnNullableGroup       bool  // true if any group/distinct key column is Nullable:true
 	columnarFields            []string
+	colTopN                   *columnarLateTopNSpec
 	coveringReq               *collections.CoveringIndexQueryRequest
 	coveringPlan              *coveringLoweringInfo
 	pkRange                   *pkRangeSpec
@@ -2166,6 +2167,7 @@ func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) boo
 	cp.columnarFields = colFields
 	cp.explain.Route = RouteColumnarScan
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.ScanProjectedColumnsParallel (%d columns)", len(colFields)))
+	cp.tryPlanColumnarLateTopN(meta)
 	return true
 }
 

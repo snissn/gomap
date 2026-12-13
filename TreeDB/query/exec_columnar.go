@@ -42,6 +42,9 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 	if cp.hasGroupBy {
 		return cp.execColumnarGroupBy(ctx, workers, maxMem, maxScan, stats)
 	}
+	if cp.colTopN != nil {
+		return cp.execColumnarLateTopN(ctx, workers, maxMem, maxScan, stats)
+	}
 	return cp.execColumnarRows(ctx, workers, maxMem, maxScan, stats)
 }
 
