@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/batch"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 type backendFlushSpanRunPlanner interface {
@@ -279,25 +283,139 @@ func closeCanonicalStableIterators(iters []iterator.UnsafeIterator) error {
 	return err
 }
 
-func countCanonicalStableIteratorUnits(units []flushUnit) (sourcePointOps int, sourceDeleteOps int, err error) {
+func allCanonicalUnitsAppendOnly(units []flushUnit) bool {
 	for i := range units {
-		iter := units[i].mem.NewIterator(nil, nil)
-		if iter == nil {
-			return 0, 0, errors.New("cachingdb: nil canonical stable iterator")
+		if _, ok := units[i].mem.(*memtable.AppendOnly); !ok {
+			return false
 		}
+	}
+	return true
+}
+
+func countCanonicalStableIteratorUnit(mem memtable.Table) (pointOps int, deleteOps int, err error) {
+	iter := mem.NewIterator(nil, nil)
+	if iter == nil {
+		return 0, 0, errors.New("cachingdb: nil canonical stable iterator")
+	}
+	if revIter, ok := iter.(iterator.RevisionUnsafeIterator); ok {
 		for iter.Valid() {
-			_, _, flags, _ := iterator.UnsafeEntryWithRevision(iter)
-			sourcePointOps++
+			_, _, flags, _ := revIter.UnsafeEntryWithRevision()
+			pointOps++
 			if flags&node.FlagTombstone != 0 {
-				sourceDeleteOps++
+				deleteOps++
 			}
 			iter.Next()
 		}
-		if err := closeCanonicalStableIterator(iter); err != nil {
-			return 0, 0, err
+	} else {
+		for iter.Valid() {
+			_, _, flags := iter.UnsafeEntry()
+			pointOps++
+			if flags&node.FlagTombstone != 0 {
+				deleteOps++
+			}
+			iter.Next()
 		}
 	}
+	if err := closeCanonicalStableIterator(iter); err != nil {
+		return 0, 0, err
+	}
+	return pointOps, deleteOps, nil
+}
+
+func countCanonicalStableIteratorUnits(units []flushUnit) (sourcePointOps int, sourceDeleteOps int, err error) {
+	if len(units) >= 2 && runtime.GOMAXPROCS(0) > 1 && allCanonicalUnitsAppendOnly(units) {
+		type unitCountResult struct {
+			pointOps  int
+			deleteOps int
+			err       error
+		}
+		results := make([]unitCountResult, len(units))
+		workers := runtime.GOMAXPROCS(0)
+		if workers > len(units) {
+			workers = len(units)
+		}
+		var nextIdx atomic.Int64
+		runWorker := func() {
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(units) {
+					return
+				}
+				pOps, dOps, uerr := countCanonicalStableIteratorUnit(units[idx].mem)
+				results[idx] = unitCountResult{pointOps: pOps, deleteOps: dOps, err: uerr}
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				runWorker()
+			}()
+		}
+		runWorker()
+		wg.Wait()
+		for i := range results {
+			if results[i].err != nil {
+				return 0, 0, results[i].err
+			}
+			sourcePointOps += results[i].pointOps
+			sourceDeleteOps += results[i].deleteOps
+		}
+		return sourcePointOps, sourceDeleteOps, nil
+	}
+	for i := range units {
+		pOps, dOps, uerr := countCanonicalStableIteratorUnit(units[i].mem)
+		if uerr != nil {
+			return 0, 0, uerr
+		}
+		sourcePointOps += pOps
+		sourceDeleteOps += dOps
+	}
 	return sourcePointOps, sourceDeleteOps, nil
+}
+
+func openCanonicalStableIterators(units []flushUnit, iters []iterator.UnsafeIterator, parallel bool) error {
+	if parallel && len(units) >= 2 && runtime.GOMAXPROCS(0) > 1 && allCanonicalUnitsAppendOnly(units) {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > len(units) {
+			workers = len(units)
+		}
+		var nextIdx atomic.Int64
+		runWorker := func() {
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(units) {
+					return
+				}
+				iters[idx] = units[idx].mem.NewIterator(nil, nil)
+			}
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				runWorker()
+			}()
+		}
+		runWorker()
+		wg.Wait()
+		for i := range iters {
+			if iters[i] == nil {
+				return errors.New("cachingdb: nil canonical stable iterator")
+			}
+		}
+		return nil
+	}
+	for i := range units {
+		iter := units[i].mem.NewIterator(nil, nil)
+		if iter == nil {
+			return errors.New("cachingdb: nil canonical stable iterator")
+		}
+		iters[i] = iter
+	}
+	return nil
 }
 
 type stableUnsafeOpIter struct {
@@ -607,12 +725,11 @@ func mergeCanonicalStableIteratorUnits(units []flushUnit, out *canonicalFlushRun
 		}
 	}()
 
+	if err := openCanonicalStableIterators(units, iters, true); err != nil {
+		return err
+	}
 	for i := range units {
-		iter := units[i].mem.NewIterator(nil, nil)
-		if iter == nil {
-			return errors.New("cachingdb: nil canonical stable iterator")
-		}
-		iters[i] = iter
+		iter := iters[i]
 		wrappers[i] = stableUnsafeOpIter{UnsafeIterator: iter}
 		if iter.Valid() {
 			priority := len(units) - 1 - i
@@ -620,6 +737,347 @@ func mergeCanonicalStableIteratorUnits(units []flushUnit, out *canonicalFlushRun
 		}
 	}
 	return mergeCanonicalStableIteratorHeap(heap, out, emit)
+}
+
+type stableChunkEmitter struct {
+	ops       *[]batch.Entry
+	chunkCap  int
+	emitChunk func(last bool) error
+}
+
+func (e *stableChunkEmitter) emitFromIter(it iterator.UnsafeIterator, revIter iterator.RevisionUnsafeIterator, key []byte) (isDelete bool, err error) {
+	ops := *e.ops
+	if len(ops) >= e.chunkCap {
+		if err := e.emitChunk(false); err != nil {
+			return false, err
+		}
+		ops = *e.ops
+	}
+	var (
+		val      []byte
+		ptr      page.ValuePtr
+		flags    byte
+		revision page.EntryRevision
+	)
+	if revIter != nil {
+		val, ptr, flags, revision = revIter.UnsafeEntryWithRevision()
+	} else {
+		val, ptr, flags = it.UnsafeEntry()
+	}
+	n := len(ops)
+	if n < cap(ops) {
+		ops = ops[:n+1]
+	} else {
+		ops = append(ops, batch.Entry{})
+	}
+	dst := &ops[n]
+	if flags&node.FlagTombstone != 0 {
+		dst.Type = batch.OpDelete
+		dst.Key = key
+		dst.Value = nil
+		dst.ValuePtr = page.ValuePtr{}
+		dst.IsPtr = false
+		dst.Revision = revision
+		*e.ops = ops
+		return true, nil
+	}
+	dst.Type = batch.OpPut
+	dst.Key = key
+	dst.Revision = revision
+	if flags&node.FlagPointer != 0 {
+		dst.Value = nil
+		dst.ValuePtr = ptr
+		dst.IsPtr = true
+	} else {
+		dst.Value = val
+		dst.ValuePtr = page.ValuePtr{}
+		dst.IsPtr = false
+	}
+	*e.ops = ops
+	return false, nil
+}
+
+type stableChunkMergeItem struct {
+	iter     iterator.UnsafeIterator
+	revIter  iterator.RevisionUnsafeIterator
+	priority int
+	key      []byte
+}
+
+func stableChunkLoserLess(items []stableChunkMergeItem, a, b int) bool {
+	if cmp := bytes.Compare(items[a].key, items[b].key); cmp != 0 {
+		return cmp < 0
+	}
+	return items[a].priority < items[b].priority
+}
+
+func mergeCanonicalStableIteratorUnitsToChunks(units []flushUnit, out *canonicalFlushRun, parallelOpen bool, emitter *stableChunkEmitter) (err error) {
+	if out == nil {
+		return errors.New("cachingdb: missing canonical flush run")
+	}
+	if len(units) == 0 {
+		out.plannedPointOps = 0
+		out.deletePointOps = 0
+		return nil
+	}
+	if len(units) == 1 {
+		var iter iterator.UnsafeIterator
+		defer func() {
+			if cerr := closeCanonicalStableIterator(iter); err == nil {
+				err = cerr
+			}
+		}()
+		iter = units[0].mem.NewIterator(nil, nil)
+		if iter == nil {
+			return errors.New("cachingdb: nil canonical stable iterator")
+		}
+		revIter, _ := iter.(iterator.RevisionUnsafeIterator)
+		plannedPointOps, plannedDeletes := 0, 0
+		for iter.Valid() {
+			isDelete, emitErr := emitter.emitFromIter(iter, revIter, iter.UnsafeKey())
+			if emitErr != nil {
+				return emitErr
+			}
+			plannedPointOps++
+			if isDelete {
+				plannedDeletes++
+			}
+			iter.Next()
+		}
+		out.plannedPointOps = plannedPointOps
+		out.deletePointOps = plannedDeletes
+		return nil
+	}
+
+	iters := make([]iterator.UnsafeIterator, len(units))
+	defer func() {
+		if cerr := closeCanonicalStableIterators(iters); err == nil {
+			err = cerr
+		}
+	}()
+	if err := openCanonicalStableIterators(units, iters, parallelOpen); err != nil {
+		return err
+	}
+
+	items := make([]stableChunkMergeItem, 0, len(units))
+	for i := range units {
+		iter := iters[i]
+		if iter.Valid() {
+			revIter, _ := iter.(iterator.RevisionUnsafeIterator)
+			priority := len(units) - 1 - i
+			items = append(items, stableChunkMergeItem{
+				iter:     iter,
+				revIter:  revIter,
+				priority: priority,
+				key:      iter.UnsafeKey(),
+			})
+		}
+	}
+	n := len(items)
+	if n == 0 {
+		out.plannedPointOps = 0
+		out.deletePointOps = 0
+		return nil
+	}
+	if n == 1 {
+		it := items[0].iter
+		revIter := items[0].revIter
+		curKey := items[0].key
+		plannedPointOps, plannedDeletes := 0, 0
+		for {
+			isDelete, emitErr := emitter.emitFromIter(it, revIter, curKey)
+			if emitErr != nil {
+				return emitErr
+			}
+			plannedPointOps++
+			if isDelete {
+				plannedDeletes++
+			}
+			it.Next()
+			if !it.Valid() {
+				break
+			}
+			curKey = it.UnsafeKey()
+		}
+		out.plannedPointOps = plannedPointOps
+		out.deletePointOps = plannedDeletes
+		return nil
+	}
+
+	// Build a power-of-two tournament loser tree over the n active sources.
+	// Each replay performs at most log2(k) comparisons (half a binary heap)
+	// with index swaps instead of copying merge item structs.
+	k := 1
+	for k < n {
+		k <<= 1
+	}
+	losers := make([]int, k)
+	win := make([]int, 2*k)
+	for i := 0; i < k; i++ {
+		if i < n {
+			win[k+i] = i
+		} else {
+			win[k+i] = -1
+		}
+	}
+	for p := k - 1; p >= 1; p-- {
+		l, r := win[2*p], win[2*p+1]
+		if r < 0 {
+			win[p] = l
+			losers[p] = -1
+		} else if l < 0 {
+			win[p] = r
+			losers[p] = -1
+		} else if stableChunkLoserLess(items, l, r) {
+			win[p] = l
+			losers[p] = r
+		} else {
+			win[p] = r
+			losers[p] = l
+		}
+	}
+	winner := win[1]
+
+	replay := func(leaf int, exhausted bool) int {
+		w := leaf
+		if exhausted {
+			w = -1
+		}
+		for p := (k + leaf) >> 1; p > 0; p >>= 1 {
+			opp := losers[p]
+			if opp < 0 {
+				continue
+			}
+			if w < 0 || stableChunkLoserLess(items, opp, w) {
+				losers[p] = w
+				w = opp
+			}
+		}
+		return w
+	}
+
+	plannedDeletes := 0
+	plannedPointOps := 0
+	prevWinner := -1
+	streak := 0
+
+	for winner >= 0 {
+		orig := winner
+		item := &items[orig]
+		currentKey := item.key
+
+		isDelete, emitErr := emitter.emitFromIter(item.iter, item.revIter, currentKey)
+		if emitErr != nil {
+			return emitErr
+		}
+		plannedPointOps++
+		if isDelete {
+			plannedDeletes++
+		}
+
+		if orig == prevWinner {
+			streak++
+		} else {
+			prevWinner = orig
+			streak = 1
+		}
+
+		item.iter.Next()
+		if !item.iter.Valid() {
+			winner = replay(orig, true)
+			prevWinner = -1
+			streak = 0
+		} else {
+			nextKey := item.iter.UnsafeKey()
+			// Adaptive run-drain: if the same source wins 2+ times in a row,
+			// compute the tightest opposing key along its path to the root and
+			// drain its contiguous run < boundKey at 1 compare per entry.
+			if streak >= 2 {
+				var boundKey []byte
+				for p := (k + orig) >> 1; p > 0; p >>= 1 {
+					opp := losers[p]
+					if opp < 0 {
+						continue
+					}
+					if boundKey == nil || bytes.Compare(items[opp].key, boundKey) < 0 {
+						boundKey = items[opp].key
+					}
+				}
+				if boundKey == nil {
+					// All other sources are exhausted: drain this source completely.
+					for {
+						isDel, err := emitter.emitFromIter(item.iter, item.revIter, nextKey)
+						if err != nil {
+							return err
+						}
+						plannedPointOps++
+						if isDel {
+							plannedDeletes++
+						}
+						item.iter.Next()
+						if !item.iter.Valid() {
+							break
+						}
+						nextKey = item.iter.UnsafeKey()
+					}
+					winner = -1
+					break
+				}
+				for bytes.Compare(nextKey, boundKey) < 0 {
+					isDel, err := emitter.emitFromIter(item.iter, item.revIter, nextKey)
+					if err != nil {
+						return err
+					}
+					plannedPointOps++
+					if isDel {
+						plannedDeletes++
+					}
+					item.iter.Next()
+					if !item.iter.Valid() {
+						item = nil
+						break
+					}
+					nextKey = item.iter.UnsafeKey()
+				}
+				if item == nil {
+					winner = replay(orig, true)
+					prevWinner = -1
+					streak = 0
+					// Note: any keys equal to the last drained key cannot exist in
+					// other sources because every drained key was strictly < boundKey.
+					continue
+				}
+				item.key = nextKey
+				winner = replay(orig, false)
+				// Skip duplicate check when nextKey > currentKey? No, if we drained
+				// at least one key, currentKey was < boundKey so no other source can
+				// have currentKey; if we drained zero keys, fall through to shadow skip.
+			} else {
+				item.key = nextKey
+				winner = replay(orig, false)
+			}
+		}
+
+		// Skip any shadowed duplicates of currentKey in lower-priority sources.
+		for winner >= 0 && bytes.Equal(items[winner].key, currentKey) {
+			out.shadowedPointOps++
+			shad := winner
+			shadItem := &items[shad]
+			shadItem.iter.Next()
+			if shadItem.iter.Valid() {
+				shadItem.key = shadItem.iter.UnsafeKey()
+				winner = replay(shad, false)
+			} else {
+				winner = replay(shad, true)
+			}
+			prevWinner = -1
+			streak = 0
+		}
+	}
+
+	out.plannedPointOps = plannedPointOps
+	out.deletePointOps = plannedDeletes
+	return nil
 }
 
 func mergeCanonicalStableIteratorHeap(heap stableOpMergeHeap, out *canonicalFlushRun, emit func(batch.Entry) error) error {
@@ -1140,18 +1598,13 @@ func appendCanonicalFlushRunChunkToBackendBatch(backendBatch batch.Interface, op
 	if backendBatch == nil {
 		return errors.New("cachingdb: missing backend batch")
 	}
-	var sv backendBatchSetViewer
-	var dv backendBatchDeleteViewer
-	var psv backendBatchPointerSetterView
-	var ps backendBatchPointerSetter
 	if native, ok := backendBatch.(*backenddb.Batch); ok {
-		sv, dv, psv, ps = native, native, native, native
-	} else {
-		sv, _ = backendBatch.(backendBatchSetViewer)
-		dv, _ = backendBatch.(backendBatchDeleteViewer)
-		psv, _ = backendBatch.(backendBatchPointerSetterView)
-		ps, _ = backendBatch.(backendBatchPointerSetter)
+		return native.SetOps(ops)
 	}
+	sv, _ := backendBatch.(backendBatchSetViewer)
+	dv, _ := backendBatch.(backendBatchDeleteViewer)
+	psv, _ := backendBatch.(backendBatchPointerSetterView)
+	ps, _ := backendBatch.(backendBatchPointerSetter)
 	revOps := resolveBackendBatchRevisionOps(backendBatch)
 	for i := range ops {
 		op := ops[i]
@@ -1460,26 +1913,16 @@ func (db *DB) flushCanonicalPointUnitsStableIteratorStreamed(syncFlush bool, lan
 				}
 			}
 		}
-		putEntrySlice(ops)
-		ops = nil
-		if !last {
-			ops = getEntrySlice(chunkEntriesCap)
-		}
+		ops = ops[:0]
 		return nil
 	}
 
-	err = mergeCanonicalStableIteratorUnits(units, runStats, func(entry batch.Entry) error {
-		if len(ops) >= chunkEntriesCap {
-			if err := emitChunk(false); err != nil {
-				return err
-			}
-		}
-		if ops == nil {
-			ops = getEntrySlice(chunkEntriesCap)
-		}
-		ops = append(ops, entry)
-		return nil
-	})
+	emitter := stableChunkEmitter{
+		ops:       &ops,
+		chunkCap:  chunkEntriesCap,
+		emitChunk: emitChunk,
+	}
+	err = mergeCanonicalStableIteratorUnitsToChunks(units, runStats, false, &emitter)
 	if err != nil {
 		db.reportError(fmt.Errorf("cachingdb: flush failed: %w", err))
 		return false
@@ -1628,11 +2071,7 @@ func (db *DB) flushCanonicalPointUnitsStreamed(syncFlush bool, laneID int, comma
 		if err != nil {
 			return err
 		}
-		putEntrySlice(ops)
-		ops = nil
-		if !last {
-			ops = getEntrySlice(chunkEntriesCap)
-		}
+		ops = ops[:0]
 		return nil
 	}
 

@@ -2,6 +2,8 @@ package batch
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/page"
@@ -520,5 +522,185 @@ func TestBatchPromoteEntryToPointerTrusted(t *testing.T) {
 	}
 	if entries[2].Type != OpDelete || entries[2].IsPtr || entries[2].Revision != 33 {
 		t.Fatalf("entry[2]=%+v, want delete rev=33", entries[2])
+	}
+}
+
+func TestBatchSetOpsFastPathSortedUniqueAndMixed(t *testing.T) {
+	ptr1 := page.ValuePtr{FileID: page.ValueLogFileID(7), Offset: 64, Length: 32}
+	ptr2 := page.ValuePtr{FileID: page.ValueLogFileID(9), Offset: 128, Length: 48}
+
+	t.Run("strictly_sorted_unique_stays_compacted", func(t *testing.T) {
+		b := New(nil, 64)
+		t.Cleanup(func() { _ = b.Close() })
+		ops := []Entry{
+			{Type: OpPut, Key: []byte("a/001"), Value: []byte("v1"), Revision: 1},
+			{Type: OpDelete, Key: []byte("b/002"), Revision: 2},
+			{Type: OpPut, Key: []byte("c/003"), ValuePtr: ptr1, IsPtr: true, Revision: 3},
+			{Type: OpPut, Key: []byte("d/004"), Value: []byte("v4"), Revision: 4},
+		}
+		if err := b.SetOps(ops); err != nil {
+			t.Fatalf("SetOps: %v", err)
+		}
+		if !b.sorted || !b.compacted {
+			t.Fatalf("expected sorted=true compacted=true, got sorted=%v compacted=%v", b.sorted, b.compacted)
+		}
+		if !b.HasValueLogPointers() {
+			t.Fatalf("expected HasValueLogPointers=true")
+		}
+		if segs := b.TouchedValueLogSegments(); len(segs) != 1 || segs[0] != ptr1.FileID {
+			t.Fatalf("TouchedValueLogSegments=%v want [%d]", segs, ptr1.FileID)
+		}
+		got := b.SortedEntries()
+		if len(got) != len(ops) {
+			t.Fatalf("len(SortedEntries)=%d want %d", len(got), len(ops))
+		}
+		for i := range ops {
+			if got[i].Type != ops[i].Type || !bytes.Equal(got[i].Key, ops[i].Key) ||
+				!bytes.Equal(got[i].Value, ops[i].Value) || got[i].IsPtr != ops[i].IsPtr ||
+				got[i].ValuePtr != ops[i].ValuePtr || got[i].Revision != ops[i].Revision {
+				t.Fatalf("entry[%d]=%+v want %+v", i, got[i], ops[i])
+			}
+		}
+		// Second strictly greater batch keeps sorted && compacted.
+		ops2 := []Entry{
+			{Type: OpPut, Key: []byte("e/005"), ValuePtr: ptr2, IsPtr: true, Revision: 5},
+		}
+		if err := b.SetOps(ops2); err != nil {
+			t.Fatalf("SetOps 2: %v", err)
+		}
+		if !b.sorted || !b.compacted {
+			t.Fatalf("after 2nd strictly greater SetOps: sorted=%v compacted=%v", b.sorted, b.compacted)
+		}
+		if segs := b.TouchedValueLogSegments(); len(segs) != 2 || segs[0] != ptr1.FileID || segs[1] != ptr2.FileID {
+			t.Fatalf("TouchedValueLogSegments=%v want [%d %d]", segs, ptr1.FileID, ptr2.FileID)
+		}
+	})
+
+	t.Run("duplicate_and_out_of_order_resolution", func(t *testing.T) {
+		b := New(nil, 64)
+		t.Cleanup(func() { _ = b.Close() })
+		ops := []Entry{
+			{Type: OpPut, Key: []byte("k1"), Value: []byte("old")},
+			{Type: OpPut, Key: []byte("k1"), Value: []byte("new")},
+			{Type: OpPut, Key: []byte("k2"), Value: []byte("v2")},
+		}
+		if err := b.SetOps(ops); err != nil {
+			t.Fatalf("SetOps dup: %v", err)
+		}
+		if !b.sorted || b.compacted {
+			t.Fatalf("expected sorted=true compacted=false for sorted duplicates, got sorted=%v compacted=%v", b.sorted, b.compacted)
+		}
+		got := b.SortedEntries()
+		if len(got) != 2 || string(got[0].Key) != "k1" || string(got[0].Value) != "new" || string(got[1].Key) != "k2" {
+			t.Fatalf("unexpected compacted entries: %+v", got)
+		}
+		// Append out-of-order key.
+		if err := b.SetOps([]Entry{{Type: OpPut, Key: []byte("k0"), Value: []byte("v0")}}); err != nil {
+			t.Fatalf("SetOps out-of-order: %v", err)
+		}
+		if b.sorted || b.compacted {
+			t.Fatalf("expected sorted=false compacted=false, got sorted=%v compacted=%v", b.sorted, b.compacted)
+		}
+		got = b.SortedEntries()
+		if len(got) != 3 || string(got[0].Key) != "k0" || string(got[1].Key) != "k1" || string(got[2].Key) != "k2" {
+			t.Fatalf("unexpected sorted entries: %+v", got)
+		}
+	})
+
+	t.Run("nil_key_value_normalized_without_mutating_caller", func(t *testing.T) {
+		b := New(nil, 64)
+		t.Cleanup(func() { _ = b.Close() })
+		ops := []Entry{
+			{Type: OpPut, Key: nil, Value: nil},
+			{Type: OpPut, Key: []byte("a"), Value: nil},
+		}
+		if err := b.SetOps(ops); err != nil {
+			t.Fatalf("SetOps nil: %v", err)
+		}
+		if ops[0].Key != nil || ops[0].Value != nil || ops[1].Value != nil {
+			t.Fatalf("SetOps mutated caller ops slice: %+v", ops)
+		}
+		got := b.SortedEntries()
+		if len(got) != 2 || got[0].Key == nil || len(got[0].Key) != 0 || got[0].Value == nil || len(got[0].Value) != 0 {
+			t.Fatalf("expected non-nil empty slices, got %+v", got)
+		}
+	})
+
+	t.Run("validation_errors_are_atomic", func(t *testing.T) {
+		b := New(nil, 4)
+		t.Cleanup(func() { _ = b.Close() })
+		if err := b.SetView([]byte("a"), []byte("ok")); err != nil {
+			t.Fatalf("SetView: %v", err)
+		}
+		err := b.SetOps([]Entry{
+			{Type: OpPut, Key: []byte("b"), Value: []byte("ok")},
+			{Type: OpPut, Key: []byte("c"), Value: []byte("too-large")},
+		})
+		if !errors.Is(err, ErrValueTooLarge) {
+			t.Fatalf("got err=%v want ErrValueTooLarge", err)
+		}
+		if b.Len() != 1 {
+			t.Fatalf("batch mutated on ErrValueTooLarge: len=%d want 1", b.Len())
+		}
+		err = b.SetOps([]Entry{
+			{Type: OpPut, Key: []byte("b"), Value: []byte("ok")},
+			{Type: OpPut, Key: []byte("c"), ValuePtr: page.ValuePtr{FileID: 0}, IsPtr: true},
+		})
+		if err == nil {
+			t.Fatalf("expected invalid pointer error")
+		}
+		if b.Len() != 1 {
+			t.Fatalf("batch mutated on invalid pointer error: len=%d want 1", b.Len())
+		}
+	})
+
+	t.Run("mixed_delete_range_preserves_behavior", func(t *testing.T) {
+		b := New(nil, 64)
+		t.Cleanup(func() { _ = b.Close() })
+		ops := []Entry{
+			{Type: OpPut, Key: []byte("a"), Value: []byte("1")},
+			{Type: OpDeleteRange, Key: []byte("z"), Value: []byte("a")}, // noop
+			{Type: OpDeleteRange, Key: []byte("a"), Value: []byte("c")},
+			{Type: OpPut, Key: []byte("b"), Value: []byte("2")},
+		}
+		if err := b.SetOps(ops); err != nil {
+			t.Fatalf("SetOps mixed: %v", err)
+		}
+		if !b.HasDeleteRanges() {
+			t.Fatalf("expected HasDeleteRanges=true")
+		}
+		points, ranges := b.ApplyPlan()
+		if len(points) != 1 || string(points[0].Key) != "b" || len(ranges) != 1 {
+			t.Fatalf("unexpected ApplyPlan: points=%+v ranges=%+v", points, ranges)
+		}
+	})
+}
+
+func BenchmarkBatchSetOpsSortedUnique(b *testing.B) {
+	const n = 16384
+	ops := make([]Entry, n)
+	val := bytes.Repeat([]byte("v"), 64)
+	for i := range ops {
+		ops[i] = Entry{
+			Type:  OpPut,
+			Key:   []byte(fmt.Sprintf("tenant/001/entity/%012d/payload", i)),
+			Value: val,
+		}
+	}
+	batchObj := New(nil, page.DefaultInlineThreshold)
+	defer func() { _ = batchObj.Close() }()
+	batchObj.Reserve(n)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		batchObj.Reset()
+		if err := batchObj.SetOps(ops); err != nil {
+			b.Fatal(err)
+		}
+		got := batchObj.SortedEntries()
+		if len(got) != n {
+			b.Fatalf("len=%d want %d", len(got), n)
+		}
 	}
 }
