@@ -1,8 +1,9 @@
 package memtable
 
 import (
+	"bytes"
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 )
 
@@ -19,14 +20,41 @@ const (
 	hashSortedIndexerQueueSize = 256
 )
 
-type hashSortedIndexWork struct {
-	mt     *HashSorted
-	seq    uint64
-	keys   []string
-	sorted bool
+// hashSortedKeySnapshot captures read-only slice headers at chunk seal time so
+// background indexer workers can sort []uint32 entry indices without taking
+// HashSorted.mu or racing with concurrent appends/overwrites.
+type hashSortedKeySnapshot struct {
+	entries []hashSortedEntry
+	chunks  [][]byte
+	extKeys [][]byte
 }
 
-// HashSortedIndexer processes sealed key chunks in the background.
+func (s hashSortedKeySnapshot) keyView(idx uint32) []byte {
+	if int(idx) >= len(s.entries) {
+		return nil
+	}
+	ent := &s.entries[idx]
+	n := ent.keyLen
+	if n == 0 {
+		return hashSortedEmptyKey
+	}
+	loc := ent.keyLoc
+	if loc&hashSortedKeyLocExtBit != 0 {
+		return s.extKeys[loc&hashSortedKeyLocIdxMask]
+	}
+	off := ent.keyOff
+	return s.chunks[loc][off : off+n]
+}
+
+type hashSortedIndexWork struct {
+	mt      *HashSorted
+	seq     uint64
+	entries []uint32
+	snap    hashSortedKeySnapshot
+	sorted  bool
+}
+
+// HashSortedIndexer processes sealed key-index chunks in the background.
 type HashSortedIndexer struct {
 	ch       chan hashSortedIndexWork
 	workers  int
@@ -72,18 +100,21 @@ func (x *HashSortedIndexer) sharedLoop() { x.loop() }
 func (x *HashSortedIndexer) loop() {
 	defer x.wg.Done()
 	for work := range x.ch {
-		if work.mt == nil || len(work.keys) == 0 {
+		if work.mt == nil || len(work.entries) == 0 {
 			continue
 		}
 		if !work.sorted {
-			sort.Strings(work.keys)
+			snap := work.snap
+			slices.SortFunc(work.entries, func(a, b uint32) int {
+				return bytes.Compare(snap.keyView(a), snap.keyView(b))
+			})
 		}
-		work.mt.indexApplySortedChunk(work.seq, work.keys)
+		work.mt.indexApplySortedChunk(work.seq, work.entries)
 	}
 }
 
-func (x *HashSortedIndexer) enqueue(mt *HashSorted, seq uint64, keys []string, sorted bool) {
-	x.ch <- hashSortedIndexWork{mt: mt, seq: seq, keys: keys, sorted: sorted}
+func (x *HashSortedIndexer) enqueue(mt *HashSorted, seq uint64, entries []uint32, snap hashSortedKeySnapshot, sorted bool) {
+	x.ch <- hashSortedIndexWork{mt: mt, seq: seq, entries: entries, snap: snap, sorted: sorted}
 }
 
 // Close stops the indexer after draining queued work.

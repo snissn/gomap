@@ -2057,6 +2057,7 @@ func (z *Zipper) reduceSpanNativeRootWithContext(rootID uint64, replacements spa
 	if replacements.len() == 0 {
 		return 0, page.ErrInvalidPageType
 	}
+	defer scratch.resetInternalKeyScratch()
 	if spanNativeReplacementsCoverWholeRoot(replacements) {
 		if err := z.retireSpanNativeWholeRootInternalPages(rootID, replacements, retired, scratch); err != nil {
 			return 0, err
@@ -2224,7 +2225,7 @@ func (z *Zipper) stitchSpanNativeRecursive(ref page.ChildRef, low, high []byte, 
 			} else if copyKeys {
 				// The empty left-edge separator is present; nil means absent
 				// to spanNativeReplacementParentKey and would shift the fence.
-				key = bytes.Clone(key)
+				key = scratch.cloneInternalKey(key)
 			}
 			childLow := low
 			if len(key) != 0 {
@@ -2239,7 +2240,7 @@ func (z *Zipper) stitchSpanNativeRecursive(ref page.ChildRef, low, high []byte, 
 				if nextKey == nil {
 					nextKey = []byte{}
 				} else if copyKeys {
-					nextKey = bytes.Clone(nextKey)
+					nextKey = scratch.cloneInternalKey(nextKey)
 				}
 				childHigh = nextKey
 			}

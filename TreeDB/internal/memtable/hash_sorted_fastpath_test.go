@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"sort"
 	"testing"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
@@ -144,10 +143,17 @@ func TestHashSortedApplyCopySortedBatchTrusted_MixedPendingChunkNotMarkedSorted(
 		if work.sorted {
 			t.Fatalf("mixed pending chunk marked sorted")
 		}
-		if len(work.keys) != hashSortedSealKeysThreshold {
-			t.Fatalf("chunk len=%d want %d", len(work.keys), hashSortedSealKeysThreshold)
+		if len(work.entries) != hashSortedSealKeysThreshold {
+			t.Fatalf("chunk len=%d want %d", len(work.entries), hashSortedSealKeysThreshold)
 		}
-		if sort.StringsAreSorted(work.keys) {
+		isSorted := true
+		for i := 1; i < len(work.entries); i++ {
+			if bytes.Compare(work.snap.keyView(work.entries[i-1]), work.snap.keyView(work.entries[i])) > 0 {
+				isSorted = false
+				break
+			}
+		}
+		if isSorted {
 			t.Fatalf("test setup expected mixed chunk to require sorting")
 		}
 	default:
@@ -175,8 +181,10 @@ func TestHashSortedApplyCopySortedBatchTrusted_ConsecutiveSortedPendingChunkMark
 		if !work.sorted {
 			t.Fatalf("pure sorted pending chunk not marked sorted")
 		}
-		if !sort.StringsAreSorted(work.keys) {
-			t.Fatalf("pure sorted chunk is not sorted")
+		for i := 1; i < len(work.entries); i++ {
+			if bytes.Compare(work.snap.keyView(work.entries[i-1]), work.snap.keyView(work.entries[i])) > 0 {
+				t.Fatalf("pure sorted chunk is not sorted at %d", i)
+			}
 		}
 	default:
 		t.Fatalf("expected sealed sorted pending chunk")
@@ -188,8 +196,8 @@ func TestHashSortedPendingKeysSmallSingleStartsSmall(t *testing.T) {
 	m.Set([]byte("key"), []byte("value"))
 
 	m.mu.RLock()
-	gotLen := len(m.pendingKeys)
-	gotCap := cap(m.pendingKeys)
+	gotLen := len(m.pendingEntries)
+	gotCap := cap(m.pendingEntries)
 	m.mu.RUnlock()
 
 	if gotLen != 1 {
@@ -206,8 +214,8 @@ func TestHashSortedPendingKeysSmallBatchStartsSmall(t *testing.T) {
 	m.ApplyCopySortedBatchTrusted(hashSortedTestEntries(batchSize), false, true, nil)
 
 	m.mu.RLock()
-	gotLen := len(m.pendingKeys)
-	gotCap := cap(m.pendingKeys)
+	gotLen := len(m.pendingEntries)
+	gotCap := cap(m.pendingEntries)
 	m.mu.RUnlock()
 
 	if gotLen != batchSize {
@@ -224,8 +232,8 @@ func TestHashSortedPendingKeysUpgradeThresholdPreallocatesSealCap(t *testing.T) 
 	m.ApplyCopySortedBatchTrusted(hashSortedTestEntries(batchSize), false, true, nil)
 
 	m.mu.RLock()
-	gotLen := len(m.pendingKeys)
-	gotCap := cap(m.pendingKeys)
+	gotLen := len(m.pendingEntries)
+	gotCap := cap(m.pendingEntries)
 	m.mu.RUnlock()
 
 	if gotLen != batchSize {
@@ -248,20 +256,20 @@ func TestHashSortedPendingKeysSealHandoffUsesFreshBackingArray(t *testing.T) {
 	default:
 		t.Fatalf("expected sealed pending-key chunk")
 	}
-	if len(work.keys) != hashSortedSealKeysThreshold {
-		t.Fatalf("sealed chunk len=%d want %d", len(work.keys), hashSortedSealKeysThreshold)
+	if len(work.entries) != hashSortedSealKeysThreshold {
+		t.Fatalf("sealed chunk len=%d want %d", len(work.entries), hashSortedSealKeysThreshold)
 	}
-	sealedFirst := work.keys[0]
-	sealedLast := work.keys[len(work.keys)-1]
-	sealedBacking := &work.keys[0]
+	sealedFirst := work.entries[0]
+	sealedLast := work.entries[len(work.entries)-1]
+	sealedBacking := &work.entries[0]
 
 	m.Set([]byte("z-next"), []byte("value"))
 
 	m.mu.RLock()
-	pendingLen := len(m.pendingKeys)
-	var pendingBacking *string
+	pendingLen := len(m.pendingEntries)
+	var pendingBacking *uint32
 	if pendingLen > 0 {
-		pendingBacking = &m.pendingKeys[0]
+		pendingBacking = &m.pendingEntries[0]
 	}
 	m.mu.RUnlock()
 
@@ -271,8 +279,8 @@ func TestHashSortedPendingKeysSealHandoffUsesFreshBackingArray(t *testing.T) {
 	if pendingBacking == sealedBacking {
 		t.Fatalf("post-seal append reused sealed chunk backing array")
 	}
-	if work.keys[0] != sealedFirst || work.keys[len(work.keys)-1] != sealedLast {
-		t.Fatalf("sealed chunk mutated after post-seal append: first=%q/%q last=%q/%q", work.keys[0], sealedFirst, work.keys[len(work.keys)-1], sealedLast)
+	if work.entries[0] != sealedFirst || work.entries[len(work.entries)-1] != sealedLast {
+		t.Fatalf("sealed chunk mutated after post-seal append: first=%d/%d last=%d/%d", work.entries[0], sealedFirst, work.entries[len(work.entries)-1], sealedLast)
 	}
 }
 

@@ -59,7 +59,7 @@ func TestHashSortedSeekGE_ExactDoesNotRebuildSortedKeys(t *testing.T) {
 		m.mu.RUnlock()
 		t.Fatal("interleaved write did not invalidate sorted keys")
 	}
-	before := append([]string(nil), m.sortedKeys...)
+	before := append([]uint32(nil), m.sortedEntries...)
 	m.mu.RUnlock()
 
 	key, value, gotPtr, flags, revision, found := m.SeekGE([]byte("b"), []byte("c"))
@@ -72,12 +72,12 @@ func TestHashSortedSeekGE_ExactDoesNotRebuildSortedKeys(t *testing.T) {
 	if m.sortedValid {
 		t.Fatal("exact SeekGE rebuilt the invalid sorted-key index")
 	}
-	if len(m.sortedKeys) != len(before) {
-		t.Fatalf("exact SeekGE changed sorted-key length from %d to %d", len(before), len(m.sortedKeys))
+	if len(m.sortedEntries) != len(before) {
+		t.Fatalf("exact SeekGE changed sorted-entry length from %d to %d", len(before), len(m.sortedEntries))
 	}
 	for i := range before {
-		if m.sortedKeys[i] != before[i] {
-			t.Fatalf("exact SeekGE changed sorted key %d from %q to %q", i, before[i], m.sortedKeys[i])
+		if m.sortedEntries[i] != before[i] {
+			t.Fatalf("exact SeekGE changed sorted entry %d from %d to %d", i, before[i], m.sortedEntries[i])
 		}
 	}
 }
