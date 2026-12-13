@@ -495,7 +495,7 @@ func rebindNativeGraphSeed(t *testing.T, dir string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rootpublication.StableRelativeNamespaceSupported() {
+	if !rootpublication.StableNamespaceCreationSupported() {
 		before := nativeGraphAssetContents(t, dir)
 		err := backenddb.RebindDurableRootSnapshotLayoutV1(layoutMainDir, "")
 		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {

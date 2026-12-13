@@ -35,7 +35,7 @@ func TestNativeVectorPartitionSourceImportTransportReplayV2(t *testing.T) {
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
 	source, replay := t.TempDir(), t.TempDir()
 	runNativeVectorSourceImportV2(t, source, replay, false)
-	if !rootpublication.StableRelativeNamespaceSupported() {
+	if !rootpublication.StableNamespaceCreationSupported() {
 		return // The producer completed after asserting the copied-seed refusal.
 	}
 	runNativeVectorSourceImportV2(t, replay, "", true)
