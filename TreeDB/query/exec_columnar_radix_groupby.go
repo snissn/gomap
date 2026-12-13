@@ -57,23 +57,26 @@ type radixAggSpec struct {
 }
 
 type radixGroupByPlan struct {
-	shape              radixKeyShape
-	numIntKeys         int
-	hasStrKey          bool
-	intKeys            [2]radixIntKeySource
-	strKeySlot         int
-	origKeyRole        []uint8 // 0=int0, 1=int1, 2=str; length == len(cp.groupKeys)
-	aggs               []radixAggSpec
-	aggInputs          []radixAggInput
-	countStarOnly      bool
-	dictPreAggStr      bool // single string key + COUNT(*)-only: per-part O(dictLen) pre-agg
-	dictPreAggStrAggs  bool // single string key + general aggs: per-part O(dictLen) pre-agg
-	dictPreAggStrNoAgg bool // single string key + 0 aggs: per-part O(dictLen) dedup
-	aggWireBytes       int  // total wire bytes for agg states when dictPreAggStrAggs is true
-	nullMaskBytes      int  // 1, 4, or 8 bytes
-	aggNullBase        uint // first bit index in nullMask for aggInputs
-	valInputCount      int
-	fixedBytes         int // bytes before variable string payload (includes strLen4 if hasStrKey)
+	shape               radixKeyShape
+	numIntKeys          int
+	hasStrKey           bool
+	intKeys             [2]radixIntKeySource
+	strKeySlot          int
+	origKeyRole         []uint8 // 0=int0, 1=int1, 2=str; length == len(cp.groupKeys)
+	aggs                []radixAggSpec
+	aggInputs           []radixAggInput
+	countStarOnly       bool
+	dictPreAggStr       bool   // single string key + COUNT(*)-only: per-part O(dictLen) pre-agg
+	dictPreAggStrAggs   bool   // single string key + general aggs: per-part O(dictLen) pre-agg
+	dictPreAggStrNoAgg  bool   // single string key + 0 aggs: per-part O(dictLen) dedup
+	supportsLocalPreAgg bool   // Int64 / Int64Pair / Int64String / Int64Int64String adaptive local pre-agg
+	preAggBit           uint64 // bit in byte 0 of nullMask marking a pre-aggregated tuple
+	preAggFixedBytes    int    // fixed header bytes of a pre-aggregated tuple (before variable string)
+	aggWireBytes        int    // total wire bytes for agg states when pre-aggregating general aggs
+	nullMaskBytes       int    // 1, 4, or 8 bytes
+	aggNullBase         uint   // first bit index in nullMask for aggInputs
+	valInputCount       int
+	fixedBytes          int // bytes before variable string payload (includes strLen4 if hasStrKey)
 }
 
 func isRadixIntColumnType(vt collections.ColumnStoreValueType) bool {
@@ -321,13 +324,22 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 	plan.dictPreAggStr = plan.shape == radixShapeString && plan.countStarOnly
 	plan.dictPreAggStrAggs = plan.shape == radixShapeString && !plan.countStarOnly && len(plan.aggs) > 0
 	plan.dictPreAggStrNoAgg = plan.shape == radixShapeString && len(plan.aggs) == 0
+	plan.supportsLocalPreAgg = plan.shape == radixShapeInt64 ||
+		plan.shape == radixShapeInt64Pair ||
+		plan.shape == radixShapeInt64String ||
+		plan.shape == radixShapeInt64Int64String
 
 	keyNullBits := plan.numIntKeys
 	if plan.hasStrKey {
 		keyNullBits++
 	}
-	plan.aggNullBase = uint(keyNullBits)
-	totalNullBits := keyNullBits + len(plan.aggInputs)
+	if plan.supportsLocalPreAgg {
+		plan.preAggBit = uint64(1) << uint(keyNullBits)
+		plan.aggNullBase = uint(keyNullBits + 1)
+	} else {
+		plan.aggNullBase = uint(keyNullBits)
+	}
+	totalNullBits := int(plan.aggNullBase) + len(plan.aggInputs)
 	switch {
 	case totalNullBits <= 8:
 		plan.nullMaskBytes = 1
@@ -377,6 +389,18 @@ func (cp *CompiledPlan) compileRadixGroupByPlan() (*radixGroupByPlan, bool) {
 		}
 	}
 	plan.fixedBytes = fixed
+	if plan.supportsLocalPreAgg {
+		preFixed := plan.nullMaskBytes + plan.numIntKeys*8
+		if plan.countStarOnly {
+			preFixed += 8 // int64 count
+		} else if len(plan.aggs) > 0 {
+			preFixed += plan.aggWireBytes
+		}
+		if plan.hasStrKey {
+			preFixed += 4 // uint32 string length prefix
+		}
+		plan.preAggFixedBytes = preFixed
+	}
 	return plan, true
 }
 
@@ -627,6 +651,7 @@ type radixPhase1Worker struct {
 	dictAggs    []radixAggState
 	extractVals [2][]int64
 	extractNull [2][]uint8
+	localPreAgg *radixLocalPreAgg
 	scratch     *ExecutorScratch
 }
 
@@ -696,6 +721,10 @@ func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
 }
 
 func (w *radixPhase1Worker) release() {
+	if w.localPreAgg != nil {
+		releaseRadixLocalPreAgg(w.localPreAgg)
+		w.localPreAgg = nil
+	}
 	if w.scratch != nil {
 		w.scratch.Release()
 		w.scratch = nil
@@ -711,6 +740,590 @@ func (w *radixPhase1Worker) release() {
 	}
 	w.bufs = nil
 	w.counts = nil
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 adaptive L2-resident per-worker local pre-aggregator
+// ---------------------------------------------------------------------------
+
+const (
+	radixLocalPreAggBuckets     = 8192
+	radixLocalPreAggMaxEntries  = 4096 // 50% load -> 32 KiB directory (L1-resident)
+	radixLocalPreAggMinBuckets  = 512
+	radixLocalPreAggEarlyCheck  = 512
+	radixLocalPreAggBypassInit  = 65536
+	radixLocalPreAggBypassMax   = 1 << 20
+	radixLocalPreAggPartSkipMax = 16
+	radixMaxPooledLocalPreAgg   = 4 << 20 // 4 MiB max local pre-agg returned to pool
+)
+
+type radixLocalEntryI64Dict struct {
+	k0       int64
+	code     uint32
+	nullMask uint8
+}
+
+type radixLocalEntryI64I64Dict struct {
+	k0       int64
+	k1       int64
+	code     uint32
+	nullMask uint8
+}
+
+type radixLocalPreAgg struct {
+	plan       *radixGroupByPlan
+	sem        NullSemantics
+	buckets    int
+	maxEntries int
+	earlyCheck int
+	mask       uint64
+
+	slotMeta []uint16 // packed (gen<<8) | h2
+	slots    []uint16 // entry index (< maxEntries <= 4096)
+	gen      uint8
+	count    int
+
+	entI64        []radixEntryI64
+	entPair       []radixEntryI64Pair
+	entI64Dict    []radixLocalEntryI64Dict
+	entI64I64Dict []radixLocalEntryI64I64Dict
+	counts        []int64
+	aggs          []radixAggState
+
+	// Adaptive hit-rate bypass state
+	windowRows   int
+	earlyChecked bool
+	bypassLeft   int
+	bypassStep   int
+	partSkipLeft int
+	partSkipStep int
+	disabled     bool
+}
+
+var radixLocalPreAggPool sync.Pool
+
+func (p *radixGroupByPlan) localPreAggBytes(buckets, maxEntries int) int64 {
+	n := int64(buckets) * 4 // slotMeta (2B) + slots (2B)
+	switch p.shape {
+	case radixShapeInt64:
+		n += int64(maxEntries) * radixEntryI64Bytes
+	case radixShapeInt64Pair:
+		n += int64(maxEntries) * radixEntryPairBytes
+	case radixShapeInt64String:
+		n += int64(maxEntries) * 16
+	case radixShapeInt64Int64String:
+		n += int64(maxEntries) * 24
+	}
+	if p.countStarOnly {
+		n += int64(maxEntries) * 8
+	} else if len(p.aggs) > 0 {
+		n += int64(maxEntries) * int64(len(p.aggs)) * radixAggStateBytes
+	}
+	return n
+}
+
+func chooseRadixLocalPreAggSize(plan *radixGroupByPlan, budget int64) (buckets, maxEntries int, ok bool) {
+	buckets = radixLocalPreAggBuckets
+	maxEntries = radixLocalPreAggMaxEntries
+	if budget >= 0 {
+		for buckets > radixLocalPreAggMinBuckets && plan.localPreAggBytes(buckets, maxEntries) > budget {
+			buckets >>= 1
+			maxEntries >>= 1
+		}
+		if plan.localPreAggBytes(buckets, maxEntries) > budget {
+			return 0, 0, false
+		}
+	}
+	return buckets, maxEntries, true
+}
+
+func acquireRadixLocalPreAgg(plan *radixGroupByPlan, sem NullSemantics, budget int64) *radixLocalPreAgg {
+	buckets, maxEntries, ok := chooseRadixLocalPreAggSize(plan, budget)
+	if !ok {
+		return &radixLocalPreAgg{plan: plan, sem: sem, disabled: true}
+	}
+	var lp *radixLocalPreAgg
+	if v := radixLocalPreAggPool.Get(); v != nil {
+		lp = v.(*radixLocalPreAgg)
+	} else {
+		lp = &radixLocalPreAgg{}
+	}
+	lp.plan = plan
+	lp.sem = sem
+	lp.buckets = buckets
+	lp.maxEntries = maxEntries
+	lp.earlyCheck = min(radixLocalPreAggEarlyCheck, maxEntries/2)
+	lp.mask = uint64(buckets - 1)
+	lp.count = 0
+	lp.windowRows = 0
+	lp.earlyChecked = false
+	lp.bypassLeft = 0
+	lp.bypassStep = radixLocalPreAggBypassInit
+	lp.partSkipLeft = 0
+	lp.partSkipStep = 0
+	lp.disabled = false
+
+	if cap(lp.slotMeta) < buckets || cap(lp.slots) < buckets {
+		lp.slotMeta = make([]uint16, buckets)
+		lp.slots = make([]uint16, buckets)
+		lp.gen = 1
+	} else {
+		lp.advanceEpoch(buckets)
+	}
+
+	switch plan.shape {
+	case radixShapeInt64:
+		if cap(lp.entI64) < maxEntries {
+			lp.entI64 = make([]radixEntryI64, maxEntries)
+		} else {
+			lp.entI64 = lp.entI64[:maxEntries]
+		}
+	case radixShapeInt64Pair:
+		if cap(lp.entPair) < maxEntries {
+			lp.entPair = make([]radixEntryI64Pair, maxEntries)
+		} else {
+			lp.entPair = lp.entPair[:maxEntries]
+		}
+	case radixShapeInt64String:
+		if cap(lp.entI64Dict) < maxEntries {
+			lp.entI64Dict = make([]radixLocalEntryI64Dict, maxEntries)
+		} else {
+			lp.entI64Dict = lp.entI64Dict[:maxEntries]
+		}
+	case radixShapeInt64Int64String:
+		if cap(lp.entI64I64Dict) < maxEntries {
+			lp.entI64I64Dict = make([]radixLocalEntryI64I64Dict, maxEntries)
+		} else {
+			lp.entI64I64Dict = lp.entI64I64Dict[:maxEntries]
+		}
+	}
+
+	if plan.countStarOnly {
+		if cap(lp.counts) < maxEntries {
+			lp.counts = make([]int64, maxEntries)
+		} else {
+			lp.counts = lp.counts[:maxEntries]
+		}
+	} else if len(plan.aggs) > 0 {
+		need := maxEntries * len(plan.aggs)
+		if cap(lp.aggs) < need {
+			lp.aggs = make([]radixAggState, need)
+		} else {
+			lp.aggs = lp.aggs[:need]
+		}
+	}
+	return lp
+}
+
+func releaseRadixLocalPreAgg(lp *radixLocalPreAgg) {
+	if lp == nil {
+		return
+	}
+	if lp.disabled && cap(lp.slotMeta) == 0 {
+		return
+	}
+	totalCap := int64(cap(lp.slotMeta))*2 +
+		int64(cap(lp.slots))*2 +
+		int64(cap(lp.counts))*8 +
+		int64(cap(lp.aggs))*radixAggStateBytes +
+		int64(cap(lp.entI64))*radixEntryI64Bytes +
+		int64(cap(lp.entPair))*radixEntryPairBytes +
+		int64(cap(lp.entI64Dict))*16 +
+		int64(cap(lp.entI64I64Dict))*24
+	if totalCap > radixMaxPooledLocalPreAgg {
+		return
+	}
+	lp.plan = nil
+	lp.count = 0
+	lp.windowRows = 0
+	radixLocalPreAggPool.Put(lp)
+}
+
+func (lp *radixLocalPreAgg) advanceEpoch(wantBuckets int) {
+	lp.gen++
+	if lp.gen == 0 {
+		clear(lp.slotMeta[:cap(lp.slotMeta)])
+		lp.gen = 1
+	}
+	lp.slotMeta = lp.slotMeta[:wantBuckets]
+	lp.slots = lp.slots[:wantBuckets]
+}
+
+func (lp *radixLocalPreAgg) resetWindow() {
+	lp.advanceEpoch(lp.buckets)
+	lp.count = 0
+	lp.windowRows = 0
+	lp.earlyChecked = false
+}
+
+func (lp *radixLocalPreAgg) findOrInsertI64(k int64, isNull uint8) (idx int, isNew bool) {
+	h := radixHashInt64(k, isNull != 0, 0)
+	curGenHi := uint16(lp.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := lp.slotMeta
+	slots := lp.slots
+	mask := lp.mask
+	slot := h & mask
+	for {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
+			break
+		}
+		if m == wantMeta {
+			i := int(slots[slot])
+			e := &lp.entI64[i]
+			if e.key == k && e.isNull == isNull {
+				return i, false
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	idx = lp.count
+	lp.count++
+	lp.entI64[idx] = radixEntryI64{key: k, isNull: isNull}
+	meta[slot] = wantMeta
+	slots[slot] = uint16(idx)
+	return idx, true
+}
+
+func (lp *radixLocalPreAgg) findOrInsertPair(k0, k1 int64, nullMask uint8) (idx int, isNew bool) {
+	h := radixHashInt64Pair(k0, k1, nullMask, 0)
+	curGenHi := uint16(lp.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := lp.slotMeta
+	slots := lp.slots
+	mask := lp.mask
+	slot := h & mask
+	for {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
+			break
+		}
+		if m == wantMeta {
+			i := int(slots[slot])
+			e := &lp.entPair[i]
+			if e.k0 == k0 && e.k1 == k1 && e.nullMask == nullMask {
+				return i, false
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	idx = lp.count
+	lp.count++
+	lp.entPair[idx] = radixEntryI64Pair{k0: k0, k1: k1, nullMask: nullMask}
+	meta[slot] = wantMeta
+	slots[slot] = uint16(idx)
+	return idx, true
+}
+
+func (lp *radixLocalPreAgg) findOrInsertI64Dict(k0 int64, code uint32, nullMask uint8) (idx int, isNew bool) {
+	h := pairHash(k0, int64(code))
+	if nullMask != 0 {
+		h ^= fmix64(uint64(nullMask) * 0x517cc1b727220a95)
+	}
+	curGenHi := uint16(lp.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := lp.slotMeta
+	slots := lp.slots
+	mask := lp.mask
+	slot := h & mask
+	for {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
+			break
+		}
+		if m == wantMeta {
+			i := int(slots[slot])
+			e := &lp.entI64Dict[i]
+			if e.k0 == k0 && e.code == code && e.nullMask == nullMask {
+				return i, false
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	idx = lp.count
+	lp.count++
+	lp.entI64Dict[idx] = radixLocalEntryI64Dict{k0: k0, code: code, nullMask: nullMask}
+	meta[slot] = wantMeta
+	slots[slot] = uint16(idx)
+	return idx, true
+}
+
+func (lp *radixLocalPreAgg) findOrInsertI64I64Dict(k0, k1 int64, code uint32, nullMask uint8) (idx int, isNew bool) {
+	h := pairHash(int64(pairHash(k0, k1)), int64(code))
+	if nullMask != 0 {
+		h ^= fmix64(uint64(nullMask) * 0x517cc1b727220a95)
+	}
+	curGenHi := uint16(lp.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := lp.slotMeta
+	slots := lp.slots
+	mask := lp.mask
+	slot := h & mask
+	for {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
+			break
+		}
+		if m == wantMeta {
+			i := int(slots[slot])
+			e := &lp.entI64I64Dict[i]
+			if e.k0 == k0 && e.k1 == k1 && e.code == code && e.nullMask == nullMask {
+				return i, false
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	idx = lp.count
+	lp.count++
+	lp.entI64I64Dict[idx] = radixLocalEntryI64I64Dict{k0: k0, k1: k1, code: code, nullMask: nullMask}
+	meta[slot] = wantMeta
+	slots[slot] = uint16(idx)
+	return idx, true
+}
+
+// flushCrossPart emits all buffered Int64 / Int64Pair pre-aggregated tuples
+// into w.bufs and resets the local pre-agg epoch.
+func (w *radixPhase1Worker) flushLocalPreAggCrossPart(
+	ctx context.Context,
+	store *radixSpillStore,
+	shift uint,
+	bufLimit int,
+) error {
+	lp := w.localPreAgg
+	if lp == nil || lp.count == 0 {
+		return nil
+	}
+	plan := lp.plan
+	maskBytes := plan.nullMaskBytes
+	preFlag := byte(plan.preAggBit)
+	numAggs := len(plan.aggs)
+	need := plan.preAggFixedBytes
+	if numAggs == 0 {
+		preFlag = 0
+		need = plan.fixedBytes
+	}
+
+	switch plan.shape {
+	case radixShapeInt64:
+		for i := 0; i < lp.count; i++ {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			e := &lp.entI64[i]
+			h := radixHashInt64(e.key, e.isNull != 0, 0)
+			partIdx := int(h >> shift)
+			b, n, err := w.reserveBuf(partIdx, need, store)
+			if err != nil {
+				return err
+			}
+			writeNullMask(b[n:], uint64(e.isNull|preFlag), maskBytes)
+			off := n + maskBytes
+			binary.LittleEndian.PutUint64(b[off:], uint64(e.key))
+			off += 8
+			if plan.countStarOnly {
+				binary.LittleEndian.PutUint64(b[off:], uint64(lp.counts[i]))
+			} else if numAggs > 0 {
+				base := i * numAggs
+				writePreAggStates(b[off:], plan.aggs, lp.aggs[base:base+numAggs])
+			}
+			w.bufs[partIdx] = b
+			w.counts[partIdx]++
+			if len(b) >= bufLimit {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
+		}
+
+	case radixShapeInt64Pair:
+		for i := 0; i < lp.count; i++ {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			e := &lp.entPair[i]
+			h := radixHashInt64Pair(e.k0, e.k1, e.nullMask, 0)
+			partIdx := int(h >> shift)
+			b, n, err := w.reserveBuf(partIdx, need, store)
+			if err != nil {
+				return err
+			}
+			writeNullMask(b[n:], uint64(e.nullMask|preFlag), maskBytes)
+			off := n + maskBytes
+			binary.LittleEndian.PutUint64(b[off:], uint64(e.k0))
+			binary.LittleEndian.PutUint64(b[off+8:], uint64(e.k1))
+			off += 16
+			if plan.countStarOnly {
+				binary.LittleEndian.PutUint64(b[off:], uint64(lp.counts[i]))
+			} else if numAggs > 0 {
+				base := i * numAggs
+				writePreAggStates(b[off:], plan.aggs, lp.aggs[base:base+numAggs])
+			}
+			w.bufs[partIdx] = b
+			w.counts[partIdx]++
+			if len(b) >= bufLimit {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	lp.resetWindow()
+	return nil
+}
+
+// flushLocalPreAggDictPart emits all buffered (Int64, DictCode) or
+// (Int64, Int64, DictCode) pre-aggregated tuples for the current batch's
+// string dictionary into w.bufs and resets the local pre-agg epoch.
+func (w *radixPhase1Worker) flushLocalPreAggDictPart(
+	ctx context.Context,
+	sc *collections.ProjectedColumnSlice,
+	store *radixSpillStore,
+	shift uint,
+	bufLimit int,
+) error {
+	lp := w.localPreAgg
+	if lp == nil || lp.count == 0 {
+		return nil
+	}
+	plan := lp.plan
+	maskBytes := plan.nullMaskBytes
+	preFlag := byte(plan.preAggBit)
+	numAggs := len(plan.aggs)
+	hdrNeed := plan.preAggFixedBytes
+	if numAggs == 0 {
+		preFlag = 0
+		hdrNeed = plan.fixedBytes
+	}
+
+	switch plan.shape {
+	case radixShapeInt64String:
+		for i := 0; i < lp.count; i++ {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			e := &lp.entI64Dict[i]
+			var sb []byte
+			var ss string
+			var useStr bool
+			var strLen int
+			var h uint64
+			if e.nullMask&2 != 0 {
+				h = radixHashInt64String(e.k0, nil, e.nullMask, 0)
+			} else {
+				sb, ss, useStr = radixDictEntry(sc, e.code)
+				if useStr {
+					strLen = len(ss)
+					sSeed := fmix64(uint64(e.k0)) ^ uint64(e.nullMask)*0x9e3779b97f4a7c15
+					h = xxh3.HashStringSeed(ss, sSeed)
+				} else {
+					strLen = len(sb)
+					h = radixHashInt64String(e.k0, sb, e.nullMask, 0)
+				}
+			}
+			partIdx := int(h >> shift)
+			b, n, err := w.reserveBuf(partIdx, hdrNeed+strLen, store)
+			if err != nil {
+				return err
+			}
+			writeNullMask(b[n:], uint64(e.nullMask|preFlag), maskBytes)
+			off := n + maskBytes
+			binary.LittleEndian.PutUint64(b[off:], uint64(e.k0))
+			off += 8
+			if plan.countStarOnly {
+				binary.LittleEndian.PutUint64(b[off:], uint64(lp.counts[i]))
+				off += 8
+			} else if numAggs > 0 {
+				base := i * numAggs
+				off += writePreAggStates(b[off:], plan.aggs, lp.aggs[base:base+numAggs])
+			}
+			binary.LittleEndian.PutUint32(b[off:], uint32(strLen))
+			off += 4
+			if strLen > 0 {
+				if useStr {
+					copy(b[off:], ss)
+				} else {
+					copy(b[off:], sb)
+				}
+			}
+			w.bufs[partIdx] = b
+			w.counts[partIdx]++
+			if len(b) >= bufLimit {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
+		}
+
+	case radixShapeInt64Int64String:
+		for i := 0; i < lp.count; i++ {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			e := &lp.entI64I64Dict[i]
+			var sb []byte
+			var ss string
+			var useStr bool
+			var strLen int
+			var h uint64
+			if e.nullMask&4 != 0 {
+				h = radixHashInt64Int64String(e.k0, e.k1, nil, e.nullMask, 0)
+			} else {
+				sb, ss, useStr = radixDictEntry(sc, e.code)
+				if useStr {
+					strLen = len(ss)
+					base := pairHash(e.k0, e.k1) ^ uint64(e.nullMask)*0x9e3779b97f4a7c15
+					h = xxh3.HashStringSeed(ss, base)
+				} else {
+					strLen = len(sb)
+					h = radixHashInt64Int64String(e.k0, e.k1, sb, e.nullMask, 0)
+				}
+			}
+			partIdx := int(h >> shift)
+			b, n, err := w.reserveBuf(partIdx, hdrNeed+strLen, store)
+			if err != nil {
+				return err
+			}
+			writeNullMask(b[n:], uint64(e.nullMask|preFlag), maskBytes)
+			off := n + maskBytes
+			binary.LittleEndian.PutUint64(b[off:], uint64(e.k0))
+			binary.LittleEndian.PutUint64(b[off+8:], uint64(e.k1))
+			off += 16
+			if plan.countStarOnly {
+				binary.LittleEndian.PutUint64(b[off:], uint64(lp.counts[i]))
+				off += 8
+			} else if numAggs > 0 {
+				base := i * numAggs
+				off += writePreAggStates(b[off:], plan.aggs, lp.aggs[base:base+numAggs])
+			}
+			binary.LittleEndian.PutUint32(b[off:], uint32(strLen))
+			off += 4
+			if strLen > 0 {
+				if useStr {
+					copy(b[off:], ss)
+				} else {
+					copy(b[off:], sb)
+				}
+			}
+			w.bufs[partIdx] = b
+			w.counts[partIdx]++
+			if len(b) >= bufLimit {
+				if err := w.flushPart(partIdx, store); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	lp.resetWindow()
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,6 +2320,43 @@ func (t *radixPartTable) mergeAggStates(entryIdx int, src []radixAggState) {
 	}
 }
 
+func writePreAggStates(dst []byte, aggs []radixAggSpec, states []radixAggState) int {
+	off := 0
+	for ai, spec := range aggs {
+		st := states[ai]
+		binary.LittleEndian.PutUint64(dst[off:], uint64(st.count))
+		off += 8
+		if spec.wireBytes >= 16 {
+			binary.LittleEndian.PutUint64(dst[off:], uint64(st.i64))
+			off += 8
+		}
+		if spec.wireBytes == 24 {
+			binary.LittleEndian.PutUint64(dst[off:], uint64(st.hi))
+			off += 8
+		}
+	}
+	return off
+}
+
+func readPreAggStates(src []byte, aggs []radixAggSpec, dst []radixAggState) int {
+	off := 0
+	for ai, spec := range aggs {
+		cnt := int64(binary.LittleEndian.Uint64(src[off:]))
+		off += 8
+		var i64Val, hiVal int64
+		if spec.wireBytes >= 16 {
+			i64Val = int64(binary.LittleEndian.Uint64(src[off:]))
+			off += 8
+		}
+		if spec.wireBytes == 24 {
+			hiVal = int64(binary.LittleEndian.Uint64(src[off:]))
+			off += 8
+		}
+		dst[ai] = radixAggState{count: cnt, i64: i64Val, hi: hiVal}
+	}
+	return off
+}
+
 func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 	p := t.plan
 	maskBytes := p.nullMaskBytes
@@ -1722,6 +2372,19 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 		valBuf = t.valBufScratch[:p.valInputCount]
 	}
 
+	var stateStack [8]radixAggState
+	var states []radixAggState
+	if !p.countStarOnly && len(p.aggs) > 0 && (p.dictPreAggStrAggs || p.supportsLocalPreAgg) {
+		if len(p.aggs) <= len(stateStack) {
+			states = stateStack[:len(p.aggs)]
+		} else {
+			states = make([]radixAggState, len(p.aggs))
+		}
+	}
+
+	preFlag := byte(p.preAggBit)
+	preFixed := p.preAggFixedBytes
+
 	switch p.shape {
 	case radixShapeInt64:
 		if p.countStarOnly {
@@ -1733,6 +2396,19 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 					}
 				}
 				rowIter++
+				if preFlag != 0 && chunk[pos]&preFlag != 0 {
+					_ = chunk[pos+preFixed-1]
+					isNull := chunk[pos] & 1
+					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+					rowCnt := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
+					pos += preFixed
+					idx, err := t.findOrInsertI64(k0, isNull)
+					if err != nil {
+						return err
+					}
+					t.counts[idx] += rowCnt
+					continue
+				}
 				_ = chunk[pos+fixed-1]
 				isNull := chunk[pos] & 1
 				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
@@ -1754,6 +2430,19 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 				}
 			}
 			rowIter++
+			if preFlag != 0 && chunk[pos]&preFlag != 0 {
+				_ = chunk[pos+preFixed-1]
+				isNull := chunk[pos] & 1
+				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+				readPreAggStates(chunk[pos+valStart:], p.aggs, states)
+				pos += preFixed
+				idx, err := t.findOrInsertI64(k0, isNull)
+				if err != nil {
+					return err
+				}
+				t.mergeAggStates(idx, states)
+				continue
+			}
 			_ = chunk[pos+fixed-1]
 			var mask uint64
 			if maskBytes == 1 {
@@ -1784,6 +2473,20 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 					}
 				}
 				rowIter++
+				if preFlag != 0 && chunk[pos]&preFlag != 0 {
+					_ = chunk[pos+preFixed-1]
+					keyMask := chunk[pos] & 3
+					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+					k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
+					rowCnt := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+16:]))
+					pos += preFixed
+					idx, err := t.findOrInsertPair(k0, k1, keyMask)
+					if err != nil {
+						return err
+					}
+					t.counts[idx] += rowCnt
+					continue
+				}
 				_ = chunk[pos+fixed-1]
 				keyMask := chunk[pos] & 3
 				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
@@ -1806,6 +2509,20 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 				}
 			}
 			rowIter++
+			if preFlag != 0 && chunk[pos]&preFlag != 0 {
+				_ = chunk[pos+preFixed-1]
+				keyMask := chunk[pos] & 3
+				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+				k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
+				readPreAggStates(chunk[pos+valStart:], p.aggs, states)
+				pos += preFixed
+				idx, err := t.findOrInsertPair(k0, k1, keyMask)
+				if err != nil {
+					return err
+				}
+				t.mergeAggStates(idx, states)
+				continue
+			}
 			_ = chunk[pos+fixed-1]
 			var mask uint64
 			if maskBytes == 1 {
@@ -1955,6 +2672,7 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 	case radixShapeInt64String:
 		if p.countStarOnly {
 			lenOff := maskBytes + 8
+			preLenOff := preFixed - 4
 			fixed := p.fixedBytes
 			for pos < n {
 				if rowIter&1023 == 0 {
@@ -1963,6 +2681,22 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 					}
 				}
 				rowIter++
+				if preFlag != 0 && chunk[pos]&preFlag != 0 {
+					_ = chunk[pos+preFixed-1]
+					keyMask := chunk[pos] & 3
+					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+					rowCnt := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
+					strLen := int(binary.LittleEndian.Uint32(chunk[pos+preLenOff:]))
+					sStart := pos + preFixed
+					sEnd := sStart + strLen
+					pos = sEnd
+					idx, err := t.findOrInsertI64Str(k0, chunk[sStart:sEnd], keyMask)
+					if err != nil {
+						return err
+					}
+					t.counts[idx] += rowCnt
+					continue
+				}
 				_ = chunk[pos+fixed-1]
 				keyMask := chunk[pos] & 3
 				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
@@ -1980,6 +2714,7 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 		}
 		valStart := maskBytes + 8
 		lenOff := valStart + p.valInputCount*8
+		preLenOff := preFixed - 4
 		fixed := p.fixedBytes
 		for pos < n {
 			if rowIter&1023 == 0 {
@@ -1988,6 +2723,22 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 				}
 			}
 			rowIter++
+			if preFlag != 0 && chunk[pos]&preFlag != 0 {
+				_ = chunk[pos+preFixed-1]
+				keyMask := chunk[pos] & 3
+				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+				readPreAggStates(chunk[pos+valStart:], p.aggs, states)
+				strLen := int(binary.LittleEndian.Uint32(chunk[pos+preLenOff:]))
+				sStart := pos + preFixed
+				sEnd := sStart + strLen
+				pos = sEnd
+				idx, err := t.findOrInsertI64Str(k0, chunk[sStart:sEnd], keyMask)
+				if err != nil {
+					return err
+				}
+				t.mergeAggStates(idx, states)
+				continue
+			}
 			_ = chunk[pos+fixed-1]
 			var mask uint64
 			if maskBytes == 1 {
@@ -2014,6 +2765,7 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 	case radixShapeInt64Int64String:
 		if p.countStarOnly {
 			lenOff := maskBytes + 16
+			preLenOff := preFixed - 4
 			fixed := p.fixedBytes
 			for pos < n {
 				if rowIter&1023 == 0 {
@@ -2022,6 +2774,23 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 					}
 				}
 				rowIter++
+				if preFlag != 0 && chunk[pos]&preFlag != 0 {
+					_ = chunk[pos+preFixed-1]
+					keyMask := chunk[pos] & 7
+					k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+					k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
+					rowCnt := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+16:]))
+					strLen := int(binary.LittleEndian.Uint32(chunk[pos+preLenOff:]))
+					sStart := pos + preFixed
+					sEnd := sStart + strLen
+					pos = sEnd
+					idx, err := t.findOrInsertI64I64Str(k0, k1, chunk[sStart:sEnd], keyMask)
+					if err != nil {
+						return err
+					}
+					t.counts[idx] += rowCnt
+					continue
+				}
 				_ = chunk[pos+fixed-1]
 				keyMask := chunk[pos] & 7
 				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
@@ -2040,6 +2809,7 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 		}
 		valStart := maskBytes + 16
 		lenOff := valStart + p.valInputCount*8
+		preLenOff := preFixed - 4
 		fixed := p.fixedBytes
 		for pos < n {
 			if rowIter&1023 == 0 {
@@ -2048,6 +2818,23 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 				}
 			}
 			rowIter++
+			if preFlag != 0 && chunk[pos]&preFlag != 0 {
+				_ = chunk[pos+preFixed-1]
+				keyMask := chunk[pos] & 7
+				k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
+				k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
+				readPreAggStates(chunk[pos+valStart:], p.aggs, states)
+				strLen := int(binary.LittleEndian.Uint32(chunk[pos+preLenOff:]))
+				sStart := pos + preFixed
+				sEnd := sStart + strLen
+				pos = sEnd
+				idx, err := t.findOrInsertI64I64Str(k0, k1, chunk[sStart:sEnd], keyMask)
+				if err != nil {
+					return err
+				}
+				t.mergeAggStates(idx, states)
+				continue
+			}
 			_ = chunk[pos+fixed-1]
 			var mask uint64
 			if maskBytes == 1 {
@@ -2254,10 +3041,12 @@ func repartitionRadixChunk(
 	n := len(chunk)
 	rowIter := 0
 
-	var lenOff int
+	var lenOff, preLenOff int
 	if plan.hasStrKey {
 		lenOff = plan.fixedBytes - 4
+		preLenOff = plan.preAggFixedBytes - 4
 	}
+	preFlag := byte(plan.preAggBit)
 
 	for pos < n {
 		if rowIter&1023 == 0 {
@@ -2267,31 +3056,38 @@ func repartitionRadixChunk(
 		}
 		rowIter++
 		start := pos
+		isPre := preFlag != 0 && chunk[pos]&preFlag != 0
+		hdrBytes := plan.fixedBytes
+		strLenOff := lenOff
+		if isPre {
+			hdrBytes = plan.preAggFixedBytes
+			strLenOff = preLenOff
+		}
 		var h uint64
 		switch plan.shape {
 		case radixShapeInt64:
 			isNull := (chunk[pos] & 1) != 0
 			k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
-			pos += plan.fixedBytes
+			pos += hdrBytes
 			h = radixHashInt64(k0, isNull, nextSeed)
 		case radixShapeInt64Pair:
 			keyMask := chunk[pos] & 3
 			k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
 			k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
-			pos += plan.fixedBytes
+			pos += hdrBytes
 			h = radixHashInt64Pair(k0, k1, keyMask, nextSeed)
 		case radixShapeString:
 			isNull := (chunk[pos] & 1) != 0
-			strLen := int(binary.LittleEndian.Uint32(chunk[pos+lenOff:]))
-			sStart := pos + plan.fixedBytes
+			strLen := int(binary.LittleEndian.Uint32(chunk[pos+strLenOff:]))
+			sStart := pos + hdrBytes
 			sEnd := sStart + strLen
 			pos = sEnd
 			h = radixHashString(chunk[sStart:sEnd], isNull, nextSeed)
 		case radixShapeInt64String:
 			keyMask := chunk[pos] & 3
 			k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
-			strLen := int(binary.LittleEndian.Uint32(chunk[pos+lenOff:]))
-			sStart := pos + plan.fixedBytes
+			strLen := int(binary.LittleEndian.Uint32(chunk[pos+strLenOff:]))
+			sStart := pos + hdrBytes
 			sEnd := sStart + strLen
 			pos = sEnd
 			h = radixHashInt64String(k0, chunk[sStart:sEnd], keyMask, nextSeed)
@@ -2299,8 +3095,8 @@ func repartitionRadixChunk(
 			keyMask := chunk[pos] & 7
 			k0 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes:]))
 			k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
-			strLen := int(binary.LittleEndian.Uint32(chunk[pos+lenOff:]))
-			sStart := pos + plan.fixedBytes
+			strLen := int(binary.LittleEndian.Uint32(chunk[pos+strLenOff:]))
+			sStart := pos + hdrBytes
 			sEnd := sStart + strLen
 			pos = sEnd
 			h = radixHashInt64Int64String(k0, k1, chunk[sStart:sEnd], keyMask, nextSeed)
@@ -2833,11 +3629,34 @@ func batchMatchesRadixPlan(batch *collections.ProjectedColumnBatch, plan *radixG
 	return true
 }
 
+func radixDictLen(c *collections.ProjectedColumnSlice) int {
+	if c.DictBytes != nil {
+		return len(c.DictBytes)
+	}
+	if len(c.DictOffsets) > 1 {
+		return len(c.DictOffsets) - 1
+	}
+	if c.Dict != nil {
+		return len(c.Dict)
+	}
+	return 0
+}
+
+func radixDictEntry(c *collections.ProjectedColumnSlice, code uint32) (sb []byte, ss string, useStr bool) {
+	if c.DictBytes != nil {
+		return c.DictBytes[code], "", false
+	}
+	if len(c.DictOffsets) > 1 {
+		return c.DictArena[c.DictOffsets[code]:c.DictOffsets[code+1]], "", false
+	}
+	return nil, c.Dict[code], true
+}
+
 func stringColReady(c *collections.ProjectedColumnSlice, n int) bool {
 	if c.Kind != collections.ProjectedColumnString {
 		return false
 	}
-	if c.DictBytes != nil || c.Dict != nil {
+	if c.DictBytes != nil || len(c.DictOffsets) > 1 || c.Dict != nil {
 		return len(c.DictCodes) == n
 	}
 	return len(c.Strings) == n
@@ -2902,34 +3721,40 @@ func (k *radixHoistedIntKey) read(r int) (int64, bool) {
 }
 
 type radixHoistedStrKey struct {
-	dictBytes [][]byte
-	dict      []string
-	dictCodes []int64
-	strings   []string
-	valid     []bool
-	missing   []bool
-	hasNull   bool
-	kind      uint8 // 0 = DictBytes, 1 = Dict, 2 = Strings
+	dictBytes   [][]byte
+	dictArena   []byte
+	dictOffsets []uint32
+	dict        []string
+	dictCodes   []int64
+	strings     []string
+	valid       []bool
+	missing     []bool
+	hasNull     bool
+	kind        uint8 // 0 = DictBytes, 1 = FlatDict (DictArena+DictOffsets), 2 = Dict, 3 = Strings
 }
 
 func hoistRadixStrKey(c *collections.ProjectedColumnSlice) radixHoistedStrKey {
 	var kind uint8
 	if c.DictBytes != nil {
 		kind = 0
-	} else if c.Dict != nil {
+	} else if len(c.DictOffsets) > 1 {
 		kind = 1
-	} else {
+	} else if c.Dict != nil {
 		kind = 2
+	} else {
+		kind = 3
 	}
 	return radixHoistedStrKey{
-		dictBytes: c.DictBytes,
-		dict:      c.Dict,
-		dictCodes: c.DictCodes,
-		strings:   c.Strings,
-		valid:     c.Valid,
-		missing:   c.Missing,
-		hasNull:   c.Valid != nil || c.Missing != nil,
-		kind:      kind,
+		dictBytes:   c.DictBytes,
+		dictArena:   c.DictArena,
+		dictOffsets: c.DictOffsets,
+		dict:        c.Dict,
+		dictCodes:   c.DictCodes,
+		strings:     c.Strings,
+		valid:       c.Valid,
+		missing:     c.Missing,
+		hasNull:     c.Valid != nil || c.Missing != nil,
+		kind:        kind,
 	}
 }
 
@@ -2945,6 +3770,12 @@ func (s *radixHoistedStrKey) read(r int) (strBytes []byte, strVal string, useStr
 		}
 		return s.dictBytes[code], "", false, false
 	case 1:
+		code := s.dictCodes[r]
+		if uint32(code) >= uint32(len(s.dictOffsets)-1) {
+			return nil, "", false, true
+		}
+		return s.dictArena[s.dictOffsets[code]:s.dictOffsets[code+1]], "", false, false
+	case 2:
 		code := s.dictCodes[r]
 		if uint32(code) >= uint32(len(s.dict)) {
 			return nil, "", false, true
@@ -3113,12 +3944,8 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 	if c.Kind != collections.ProjectedColumnString {
 		return false
 	}
-	var dictLen int
-	if c.DictBytes != nil {
-		dictLen = len(c.DictBytes)
-	} else if c.Dict != nil {
-		dictLen = len(c.Dict)
-	} else {
+	dictLen := radixDictLen(c)
+	if dictLen == 0 {
 		return false
 	}
 	if cap(*vals) < dictLen {
@@ -3140,6 +3967,18 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 				ns[ci] = 0
 			}
 		}
+	} else if len(c.DictOffsets) > 1 {
+		arena := c.DictArena
+		offs := c.DictOffsets
+		for ci := 0; ci < dictLen; ci++ {
+			v, isNull := evalRadixExtractBytes(field, arena[offs[ci]:offs[ci+1]])
+			vs[ci] = v
+			if isNull {
+				ns[ci] = 1
+			} else {
+				ns[ci] = 0
+			}
+		}
 	} else {
 		for ci, s := range c.Dict {
 			v, isNull := evalRadixExtractBytes(field, []byte(s))
@@ -3154,6 +3993,270 @@ func prepareExtractLUT(c *collections.ProjectedColumnSlice, field extractFieldKi
 	return true
 }
 
+func (cp *CompiledPlan) tryLocalPreAggBatch(
+	ctx context.Context,
+	plan *radixGroupByPlan,
+	batch *collections.ProjectedColumnBatch,
+	w *radixPhase1Worker,
+	store *radixSpillStore,
+	shift uint,
+	bufLimit int,
+	perWorkerPreAggBudget int64,
+	hasExtLUT [2]bool,
+	filtered bool,
+	matched []int,
+) (done bool, startRow int, remMatched []int, err error) {
+	if !plan.supportsLocalPreAgg {
+		return false, 0, matched, nil
+	}
+	var sc *collections.ProjectedColumnSlice
+	var strCodes []int64
+	var scValid, scMissing []bool
+	var strNullable bool
+	var uDict uint32
+	isDictShape := plan.shape == radixShapeInt64String || plan.shape == radixShapeInt64Int64String
+	if isDictShape {
+		sc = &batch.Columns[plan.strKeySlot]
+		dLen := radixDictLen(sc)
+		if dLen <= 0 {
+			return false, 0, matched, nil
+		}
+		strCodes = sc.DictCodes
+		scValid = sc.Valid
+		scMissing = sc.Missing
+		strNullable = scValid != nil || scMissing != nil
+		uDict = uint32(dLen)
+	}
+
+	if w.localPreAgg == nil {
+		w.localPreAgg = acquireRadixLocalPreAgg(plan, cp.opts.NullSemantics, perWorkerPreAggBudget)
+	}
+	lp := w.localPreAgg
+	if lp.disabled {
+		return false, 0, matched, nil
+	}
+
+	if isDictShape {
+		if lp.partSkipLeft > 0 {
+			lp.partSkipLeft--
+			return false, 0, matched, nil
+		}
+	} else {
+		rowCount := batch.Rows
+		if filtered {
+			rowCount = len(matched)
+		}
+		if lp.bypassLeft > 0 {
+			if lp.bypassLeft >= rowCount {
+				lp.bypassLeft -= rowCount
+				return false, 0, matched, nil
+			}
+			lp.bypassLeft = 0
+		}
+	}
+
+	var hk0, hk1 radixHoistedIntKey
+	if plan.numIntKeys >= 1 {
+		hk0 = hoistRadixIntKey(&batch.Columns[plan.intKeys[0].colSlot], plan.intKeys[0], hasExtLUT[0], w.extractVals[0], w.extractNull[0])
+	}
+	if plan.numIntKeys == 2 {
+		hk1 = hoistRadixIntKey(&batch.Columns[plan.intKeys[1].colSlot], plan.intKeys[1], hasExtLUT[1], w.extractVals[1], w.extractNull[1])
+	}
+
+	numAggs := len(plan.aggs)
+	var hAggStack [8]radixHoistedAggInput
+	var hAggs []radixHoistedAggInput
+	if !plan.countStarOnly && numAggs > 0 {
+		if len(plan.aggInputs) <= len(hAggStack) {
+			hAggs = hAggStack[:len(plan.aggInputs)]
+		} else {
+			hAggs = make([]radixHoistedAggInput, len(plan.aggInputs))
+		}
+		hoistRadixAggInputs(batch, plan, hAggs)
+	}
+
+	sem := cp.opts.NullSemantics
+	aggs := plan.aggs
+	countStarOnly := plan.countStarOnly
+
+	flushLP := func() error {
+		if isDictShape {
+			return w.flushLocalPreAggDictPart(ctx, sc, store, shift, bufLimit)
+		}
+		return w.flushLocalPreAggCrossPart(ctx, store, shift, bufLimit)
+	}
+
+	triggerBypass := func() {
+		if isDictShape {
+			if lp.partSkipStep == 0 {
+				lp.partSkipStep = 1
+			} else {
+				lp.partSkipStep = min(lp.partSkipStep*2, radixLocalPreAggPartSkipMax)
+			}
+			lp.partSkipLeft = lp.partSkipStep
+		} else {
+			lp.bypassLeft = lp.bypassStep
+			lp.bypassStep = min(lp.bypassStep*2, radixLocalPreAggBypassMax)
+		}
+	}
+
+	ingestRow := func(r int) (bypassNow bool, err error) {
+		var idx int
+		var isNew bool
+		switch plan.shape {
+		case radixShapeInt64:
+			k0, isNull := hk0.read(r)
+			var nm uint8
+			if isNull {
+				nm = 1
+				k0 = 0
+			}
+			idx, isNew = lp.findOrInsertI64(k0, nm)
+		case radixShapeInt64Pair:
+			k0, n0 := hk0.read(r)
+			k1, n1 := hk1.read(r)
+			var nm uint8
+			if n0 {
+				nm |= 1
+				k0 = 0
+			}
+			if n1 {
+				nm |= 2
+				k1 = 0
+			}
+			idx, isNew = lp.findOrInsertPair(k0, k1, nm)
+		case radixShapeInt64String:
+			k0, n0 := hk0.read(r)
+			var nm uint8
+			if n0 {
+				nm |= 1
+				k0 = 0
+			}
+			var code uint32
+			if strNullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+				nm |= 2
+			} else if uc := uint32(strCodes[r]); uc < uDict {
+				code = uc
+			} else {
+				nm |= 2
+			}
+			idx, isNew = lp.findOrInsertI64Dict(k0, code, nm)
+		case radixShapeInt64Int64String:
+			k0, n0 := hk0.read(r)
+			k1, n1 := hk1.read(r)
+			var nm uint8
+			if n0 {
+				nm |= 1
+				k0 = 0
+			}
+			if n1 {
+				nm |= 2
+				k1 = 0
+			}
+			var code uint32
+			if strNullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+				nm |= 4
+			} else if uc := uint32(strCodes[r]); uc < uDict {
+				code = uc
+			} else {
+				nm |= 4
+			}
+			idx, isNew = lp.findOrInsertI64I64Dict(k0, k1, code, nm)
+		}
+
+		if countStarOnly {
+			if isNew {
+				lp.counts[idx] = 1
+			} else {
+				lp.counts[idx]++
+			}
+		} else if numAggs > 0 {
+			base := idx * numAggs
+			dst := lp.aggs[base : base+numAggs]
+			if isNew {
+				clear(dst)
+			}
+			accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
+		}
+
+		lp.windowRows++
+		if !isNew {
+			return false, nil
+		}
+
+		if !lp.earlyChecked && lp.count == lp.earlyCheck {
+			lp.earlyChecked = true
+			if lp.windowRows*4 < lp.count*5 {
+				if err := flushLP(); err != nil {
+					return false, err
+				}
+				triggerBypass()
+				return true, nil
+			}
+		}
+		if lp.count == lp.maxEntries {
+			lowHitRate := lp.windowRows*3 < lp.maxEntries*4
+			if err := flushLP(); err != nil {
+				return false, err
+			}
+			if lowHitRate {
+				triggerBypass()
+				return true, nil
+			}
+			if isDictShape {
+				lp.partSkipStep = 0
+			} else {
+				lp.bypassStep = radixLocalPreAggBypassInit
+			}
+		}
+		return false, nil
+	}
+
+	if filtered {
+		for i, r := range matched {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			bypass, err := ingestRow(r)
+			if err != nil {
+				return false, 0, nil, err
+			}
+			if bypass {
+				return false, 0, matched[i+1:], nil
+			}
+		}
+	} else {
+		vis := batch.Visible
+		for r := 0; r < batch.Rows; r++ {
+			if r&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, 0, nil, err
+				}
+			}
+			if vis != nil && !vis[r] {
+				continue
+			}
+			bypass, err := ingestRow(r)
+			if err != nil {
+				return false, 0, nil, err
+			}
+			if bypass {
+				return false, r + 1, nil, nil
+			}
+		}
+	}
+
+	if isDictShape {
+		if err := w.flushLocalPreAggDictPart(ctx, sc, store, shift, bufLimit); err != nil {
+			return false, 0, nil, err
+		}
+		lp.partSkipStep = 0
+	}
+	return true, 0, nil, nil
+}
+
 func (cp *CompiledPlan) partitionBatchRadix(
 	ctx context.Context,
 	plan *radixGroupByPlan,
@@ -3165,29 +4268,26 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	perWorkerPreAggBudget int64, // < 0 means unbounded; >= 0 caps per-worker dict pre-agg bytes
 	filtered bool,
 	matched []int,
+	dictFilterLUT []uint8, // non-nil when all filter preds are dict preds on plan.strKeySlot
 ) error {
 	// Ultra-fast path 1: single dictionary-encoded string key + COUNT(*)-only.
 	// Aggregate per-part dictionary counts in O(dictLen) with zero hashing per
 	// row, then emit only surviving local dictionary entries.
 	if plan.dictPreAggStr {
 		sc := &batch.Columns[plan.strKeySlot]
-		if sc.DictBytes != nil || sc.Dict != nil {
-			dictLen := len(sc.DictBytes)
-			if sc.DictBytes == nil {
-				dictLen = len(sc.Dict)
-			}
+		if dictLen := radixDictLen(sc); dictLen > 0 {
 			maxDictBytes := int64(8 << 20)
 			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
 				maxDictBytes = perWorkerPreAggBudget
 			}
-			if dictLen > 0 && dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
 				codes := sc.DictCodes
 				var nullCnt int64
 				scValid := sc.Valid
 				scMissing := sc.Missing
 				nullable := scValid != nil || scMissing != nil
 				uDict := uint32(dictLen)
-				useSparse := filtered && len(matched) < dictLen/4 && int64(dictLen)*16 <= maxDictBytes
+				useSparse := filtered && dictFilterLUT == nil && len(matched) < dictLen/4 && int64(dictLen)*16 <= maxDictBytes
 
 				if useSparse {
 					curGen := w.nextDictGen(dictLen)
@@ -3240,23 +4340,17 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							}
 						}
 						cnt := dc[uc]
+						sb, ss, useStr := radixDictEntry(sc, uc)
 						var h uint64
-						var sb []byte
-						var ss string
-						useStr := false
-						if sc.DictBytes != nil {
-							sb = sc.DictBytes[uc]
-							h = radixHashString(sb, false, 0)
-						} else {
-							ss = sc.Dict[uc]
-							useStr = true
-							h = xxh3.HashString(ss)
-						}
-						partIdx := int(h >> shift)
-						strLen := len(sb)
+						var strLen int
 						if useStr {
 							strLen = len(ss)
+							h = xxh3.HashString(ss)
+						} else {
+							strLen = len(sb)
+							h = radixHashString(sb, false, 0)
 						}
+						partIdx := int(h >> shift)
 						b, n, err := w.reserveBuf(partIdx, 13+strLen, store)
 						if err != nil {
 							return err
@@ -3313,7 +4407,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							for _, c := range codes {
 								if uc := uint32(c); uc < uDict {
 									dc[uc]++
-								} else {
+								} else if dictFilterLUT == nil {
 									nullCnt++
 								}
 							}
@@ -3323,12 +4417,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 									continue
 								}
 								if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
-									nullCnt++
+									if dictFilterLUT == nil {
+										nullCnt++
+									}
 									continue
 								}
 								if uc := uint32(codes[r]); uc < uDict {
 									dc[uc]++
-								} else {
+								} else if dictFilterLUT == nil {
 									nullCnt++
 								}
 							}
@@ -3337,7 +4433,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 
 					// Emit active dictionary entries into partition buffers.
 					for ci, cnt := range dc {
-						if cnt == 0 {
+						if cnt == 0 || (dictFilterLUT != nil && dictFilterLUT[ci] == 0) {
 							continue
 						}
 						if ci&1023 == 0 {
@@ -3345,23 +4441,17 @@ func (cp *CompiledPlan) partitionBatchRadix(
 								return err
 							}
 						}
+						sb, ss, useStr := radixDictEntry(sc, uint32(ci))
 						var h uint64
-						var sb []byte
-						var ss string
-						useStr := false
-						if sc.DictBytes != nil {
-							sb = sc.DictBytes[ci]
-							h = radixHashString(sb, false, 0)
-						} else {
-							ss = sc.Dict[ci]
-							useStr = true
-							h = xxh3.HashString(ss)
-						}
-						partIdx := int(h >> shift)
-						strLen := len(sb)
+						var strLen int
 						if useStr {
 							strLen = len(ss)
+							h = xxh3.HashString(ss)
+						} else {
+							strLen = len(sb)
+							h = radixHashString(sb, false, 0)
 						}
+						partIdx := int(h >> shift)
 						b, n, err := w.reserveBuf(partIdx, 13+strLen, store)
 						if err != nil {
 							return err
@@ -3383,7 +4473,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						}
 					}
 				}
-				if nullCnt > 0 {
+				if nullCnt > 0 && dictFilterLUT == nil {
 					h := radixHashString(nil, true, 0)
 					partIdx := int(h >> shift)
 					b, n, err := w.reserveBuf(partIdx, 13, store)
@@ -3412,18 +4502,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	// per-row string hashing/memmove), then emit only active unique local groups.
 	if plan.dictPreAggStrAggs {
 		sc := &batch.Columns[plan.strKeySlot]
-		if sc.DictBytes != nil || sc.Dict != nil {
-			dictLen := len(sc.DictBytes)
-			if sc.DictBytes == nil {
-				dictLen = len(sc.Dict)
-			}
+		if dictLen := radixDictLen(sc); dictLen > 0 {
 			numAggs := len(plan.aggs)
 			maxPreAggBytes := int64(16 << 20)
 			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
 				maxPreAggBytes = perWorkerPreAggBudget
 			}
 			needBytes := int64(dictLen) * (int64(numAggs)*radixAggStateBytes + 8)
-			if dictLen > 0 && dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
+			if dictLen <= 1<<19 && needBytes <= maxPreAggBytes {
 				curGen := w.nextDictGen(dictLen)
 				gen := w.dictGen
 				needStates := dictLen * numAggs
@@ -3477,6 +4563,33 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						if uc >= uDict {
 							nullSeen = true
 							accumulateRowIntoAggStates(nullAggs, aggs, hAggs, r, sem)
+							continue
+						}
+						base := int(uc) * numAggs
+						dst := dictAggs[base : base+numAggs]
+						if gen[uc] != curGen {
+							gen[uc] = curGen
+							clear(dst)
+							active = append(active, uc)
+						}
+						accumulateRowIntoAggStates(dst, aggs, hAggs, r, sem)
+					}
+				} else if dictFilterLUT != nil {
+					vis := batch.Visible
+					for r := 0; r < batch.Rows; r++ {
+						if r&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+							continue
+						}
+						uc := uint32(codes[r])
+						if uc >= uDict || dictFilterLUT[uc] == 0 {
 							continue
 						}
 						base := int(uc) * numAggs
@@ -3552,24 +4665,18 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							return err
 						}
 					}
+					sb, ss, useStr := radixDictEntry(sc, uc)
 					var h uint64
-					var sb []byte
-					var ss string
-					useStr := false
-					if sc.DictBytes != nil {
-						sb = sc.DictBytes[uc]
-						h = radixHashString(sb, false, 0)
-					} else {
-						ss = sc.Dict[uc]
-						useStr = true
+					var strLen int
+					if useStr {
+						strLen = len(ss)
 						h = xxh3.HashString(ss)
+					} else {
+						strLen = len(sb)
+						h = radixHashString(sb, false, 0)
 					}
 					partIdx := int(h >> shift)
 					base := int(uc) * numAggs
-					strLen := len(sb)
-					if useStr {
-						strLen = len(ss)
-					}
 					b, n, err := w.reserveBuf(partIdx, plan.fixedBytes+strLen, store)
 					if err != nil {
 						return err
@@ -3607,16 +4714,12 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	// Ultra-fast path 3: single dictionary-encoded string key with 0 aggregates (DISTINCT).
 	if plan.dictPreAggStrNoAgg {
 		sc := &batch.Columns[plan.strKeySlot]
-		if sc.DictBytes != nil || sc.Dict != nil {
-			dictLen := len(sc.DictBytes)
-			if sc.DictBytes == nil {
-				dictLen = len(sc.Dict)
-			}
+		if dictLen := radixDictLen(sc); dictLen > 0 {
 			maxDictBytes := int64(8 << 20)
 			if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
 				maxDictBytes = perWorkerPreAggBudget
 			}
-			if dictLen > 0 && dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
+			if dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes {
 				curGen := w.nextDictGen(dictLen)
 				gen := w.dictGen
 				active := w.dictActive[:0]
@@ -3640,6 +4743,22 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							}
 						} else {
 							nullSeen = true
+						}
+					}
+				} else if dictFilterLUT != nil {
+					vis := batch.Visible
+					for r := 0; r < batch.Rows; r++ {
+						if vis != nil && !vis[r] {
+							continue
+						}
+						if nullable && ((scMissing != nil && scMissing[r]) || (scValid != nil && !scValid[r])) {
+							continue
+						}
+						if uc := uint32(codes[r]); uc < uDict && dictFilterLUT[uc] != 0 {
+							if gen[uc] != curGen {
+								gen[uc] = curGen
+								active = append(active, uc)
+							}
 						}
 					}
 				} else {
@@ -3669,23 +4788,17 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							return err
 						}
 					}
+					sb, ss, useStr := radixDictEntry(sc, uc)
 					var h uint64
-					var sb []byte
-					var ss string
-					useStr := false
-					if sc.DictBytes != nil {
-						sb = sc.DictBytes[uc]
-						h = radixHashString(sb, false, 0)
-					} else {
-						ss = sc.Dict[uc]
-						useStr = true
-						h = xxh3.HashString(ss)
-					}
-					partIdx := int(h >> shift)
-					strLen := len(sb)
+					var strLen int
 					if useStr {
 						strLen = len(ss)
+						h = xxh3.HashString(ss)
+					} else {
+						strLen = len(sb)
+						h = radixHashString(sb, false, 0)
 					}
+					partIdx := int(h >> shift)
 					b, n, err := w.reserveBuf(partIdx, 5+strLen, store)
 					if err != nil {
 						return err
@@ -3740,13 +4853,37 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		}
 	}
 
+	// Adaptive two-level per-worker local pre-aggregation for Int64, Int64Pair,
+	// (Int64, DictCode), and (Int64, Int64, DictCode). Automatically bypasses
+	// high-cardinality streams after a tiny probe window.
+	startRow := 0
+	if plan.supportsLocalPreAgg {
+		done, sr, remM, err := cp.tryLocalPreAggBatch(ctx, plan, batch, w, store, shift, bufLimit, perWorkerPreAggBudget, hasExtLUT, filtered, matched)
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		startRow = sr
+		if filtered {
+			matched = remM
+			if len(matched) == 0 {
+				return nil
+			}
+		} else if startRow >= batch.Rows {
+			return nil
+		}
+	}
+
 	// Fast inner loops for the hottest non-null dense shapes with direct slab writes.
 	if !filtered && batch.Visible == nil && plan.shape == radixShapeInt64 && !plan.intKeys[0].isExtract && plan.nullMaskBytes == 1 {
 		kc := &batch.Columns[plan.intKeys[0].colSlot]
 		if kc.Valid == nil && kc.Missing == nil {
 			if plan.countStarOnly {
 				vals := kc.Int64s
-				for r, k0 := range vals {
+				for r := startRow; r < len(vals); r++ {
+					k0 := vals[r]
 					if r&4095 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
@@ -3789,7 +4926,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					k0s := kc.Int64s
 					if !v0Float {
 						v0s := batch.Columns[v0Slot].Int64s
-						for r := 0; r < batch.Rows; r++ {
+						for r := startRow; r < batch.Rows; r++ {
 							if r&4095 == 0 {
 								if err := ctx.Err(); err != nil {
 									return err
@@ -3815,7 +4952,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						}
 					} else {
 						v0s := batch.Columns[v0Slot].Float64s
-						for r := 0; r < batch.Rows; r++ {
+						for r := startRow; r < batch.Rows; r++ {
 							if r&4095 == 0 {
 								if err := ctx.Err(); err != nil {
 									return err
@@ -3862,7 +4999,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		if allDense && plan.countStarOnly {
 			k0s := c0.Int64s
 			k1s := c1.Int64s
-			for r := 0; r < batch.Rows; r++ {
+			for r := startRow; r < batch.Rows; r++ {
 				if r&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -3904,7 +5041,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				k1s := c1.Int64s
 				if !v0Float {
 					v0s := batch.Columns[v0Slot].Int64s
-					for r := 0; r < batch.Rows; r++ {
+					for r := startRow; r < batch.Rows; r++ {
 						if r&4095 == 0 {
 							if err := ctx.Err(); err != nil {
 								return err
@@ -3932,7 +5069,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					}
 				} else {
 					v0s := batch.Columns[v0Slot].Float64s
-					for r := 0; r < batch.Rows; r++ {
+					for r := startRow; r < batch.Rows; r++ {
 						if r&4095 == 0 {
 							if err := ctx.Err(); err != nil {
 								return err
@@ -3984,7 +5121,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				k1s := c1.Int64s
 				v0s := batch.Columns[v0Slot].Int64s
 				v1s := batch.Columns[v1Slot].Int64s
-				for r := 0; r < batch.Rows; r++ {
+				for r := startRow; r < batch.Rows; r++ {
 					if r&4095 == 0 {
 						if err := ctx.Err(); err != nil {
 							return err
@@ -4078,7 +5215,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 				return nil
 			}
-			for r := 0; r < batch.Rows; r++ {
+			for r := startRow; r < batch.Rows; r++ {
 				if r&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -4165,7 +5302,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 				return nil
 			}
-			for r := 0; r < batch.Rows; r++ {
+			for r := startRow; r < batch.Rows; r++ {
 				if r&4095 == 0 {
 					if err := ctx.Err(); err != nil {
 						return err
@@ -4415,7 +5552,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		return nil
 	}
 	vis := batch.Visible
-	for r := 0; r < batch.Rows; r++ {
+	for r := startRow; r < batch.Rows; r++ {
 		if r&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -4492,6 +5629,17 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	sameColDictFilter := false
+	if hasFastFilter && len(fastFilter) > 0 &&
+		(plan.dictPreAggStr || plan.dictPreAggStrAggs || plan.dictPreAggStrNoAgg) {
+		sameColDictFilter = true
+		for i := range fastFilter {
+			if !isDictPredKind(fastFilter[i].kind) || fastFilter[i].slotIdx != plan.strKeySlot {
+				sameColDictFilter = false
+				break
+			}
+		}
+	}
 	emptyMeta := RowMeta{}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
@@ -4521,57 +5669,107 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 			return errRadixFallback
 		}
 
-		filtered := false
-		var matched []int
-		if cp.filterExpr != nil {
-			filtered = true
-			fastMatched := false
-			if hasFastFilter {
-				if m, fastOK := evalColumnarDictFilterMask(batch, fastFilter, ws.selRows[:0], &ws.lutScratch, cp.opts.NullSemantics); fastOK {
-					matched = m
-					ws.selRows = m[:0]
-					fastMatched = true
-				}
-			}
-			if !fastMatched {
-				if ws.scratch == nil {
-					ws.scratch = AcquireExecutorScratch(maxMem)
-					ws.scratch.EnsureTuple(cp.totalRowSlots)
-				}
-				sel := ws.selRows[:0]
-				vis := batch.Visible
-				for r := 0; r < batch.Rows; r++ {
-					if r&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					if vis != nil && !vis[r] {
-						continue
-					}
-					fillTupleFromColumnBatch(ws.scratch.Tuple, batch.Columns, r)
-					pass, evalErr := cp.filterExpr.EvalBool(ws.scratch.Tuple, emptyMeta, &ws.scratch.RowArena, cp.opts.NullSemantics)
-					ws.scratch.RowArena.Reset()
-					if evalErr != nil {
-						return evalErr
-					}
-					if pass {
-						sel = append(sel, r)
-					}
-				}
-				matched = sel
-				ws.selRows = sel[:0]
-			}
-			if len(matched) == 0 {
-				return nil
-			}
-		}
-
 		perWorkerPreAggBudget := int64(-1)
 		if maxMem > 0 {
 			perWorkerPreAggBudget = maxMem / int64(8*workers)
 		}
-		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, shift, workerBufBytes, perWorkerPreAggBudget, filtered, matched)
+
+		filtered := false
+		var matched []int
+		var dictFilterLUT []uint8
+		if cp.filterExpr != nil {
+			pushedDictFilter := false
+			if sameColDictFilter && validateDictFilterBatch(batch, fastFilter, cp.opts.NullSemantics) {
+				sc := &batch.Columns[plan.strKeySlot]
+				dictLen := radixDictLen(sc)
+				fitsPreAgg := false
+				if dictLen > 0 {
+					switch {
+					case plan.dictPreAggStr, plan.dictPreAggStrNoAgg:
+						maxDictBytes := int64(8 << 20)
+						if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxDictBytes {
+							maxDictBytes = perWorkerPreAggBudget
+						}
+						fitsPreAgg = dictLen <= 1<<20 && int64(dictLen)*8 <= maxDictBytes
+					case plan.dictPreAggStrAggs:
+						maxPreAggBytes := int64(16 << 20)
+						if perWorkerPreAggBudget >= 0 && perWorkerPreAggBudget < maxPreAggBytes {
+							maxPreAggBytes = perWorkerPreAggBudget
+						}
+						needBytes := int64(dictLen) * (int64(len(plan.aggs))*radixAggStateBytes + 8)
+						fitsPreAgg = dictLen <= 1<<19 && needBytes <= maxPreAggBytes
+					}
+				}
+				if fitsPreAgg {
+					luts, _, impossible := buildAllDictPredLUTs(batch, fastFilter, &ws.lutScratch)
+					if impossible {
+						return nil
+					}
+					lut := luts[0]
+					for li := 1; li < len(luts); li++ {
+						other := luts[li]
+						anyHit := false
+						for ci := range lut {
+							if lut[ci] != 0 && other[ci] != 0 {
+								anyHit = true
+							} else {
+								lut[ci] = 0
+							}
+						}
+						if !anyHit {
+							return nil
+						}
+					}
+					dictFilterLUT = lut
+					pushedDictFilter = true
+				}
+			}
+			if !pushedDictFilter {
+				filtered = true
+				fastMatched := false
+				if hasFastFilter {
+					if m, fastOK := evalColumnarDictFilterMask(batch, fastFilter, ws.selRows[:0], &ws.lutScratch, cp.opts.NullSemantics); fastOK {
+						matched = m
+						ws.selRows = m[:0]
+						fastMatched = true
+					}
+				}
+				if !fastMatched {
+					if ws.scratch == nil {
+						ws.scratch = AcquireExecutorScratch(maxMem)
+						ws.scratch.EnsureTuple(cp.totalRowSlots)
+					}
+					sel := ws.selRows[:0]
+					vis := batch.Visible
+					for r := 0; r < batch.Rows; r++ {
+						if r&1023 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						if vis != nil && !vis[r] {
+							continue
+						}
+						fillTupleFromColumnBatch(ws.scratch.Tuple, batch.Columns, r)
+						pass, evalErr := cp.filterExpr.EvalBool(ws.scratch.Tuple, emptyMeta, &ws.scratch.RowArena, cp.opts.NullSemantics)
+						ws.scratch.RowArena.Reset()
+						if evalErr != nil {
+							return evalErr
+						}
+						if pass {
+							sel = append(sel, r)
+						}
+					}
+					matched = sel
+					ws.selRows = sel[:0]
+				}
+				if len(matched) == 0 {
+					return nil
+				}
+			}
+		}
+
+		return cp.partitionBatchRadix(ctx, plan, batch, ws, store, shift, workerBufBytes, perWorkerPreAggBudget, filtered, matched, dictFilterLUT)
 	})
 	if err != nil {
 		if errors.Is(err, errRadixFallback) {
@@ -4580,9 +5778,14 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 		return nil, true, err
 	}
 
-	// Flush all remaining worker staging buffers into partition store and free them.
+	// Flush all remaining worker local pre-aggregators and staging buffers into partition store.
 	for i, ws := range wStates {
 		if ws != nil {
+			if ws.localPreAgg != nil && ws.localPreAgg.count > 0 {
+				if err := ws.flushLocalPreAggCrossPart(ctx, store, shift, workerBufBytes); err != nil {
+					return nil, true, err
+				}
+			}
 			if err := ws.flushAll(store); err != nil {
 				return nil, true, err
 			}
