@@ -1699,16 +1699,58 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
 		statShard.fallbackCallsTotal.Add(1)
-		return t.getManyAppendFallback(keys, out, arena)
+		return t.getManyAppendFallbackFrom(keys, out, arena, 0, t.pager != nil && t.pager.VerifyOnRead())
 	}
 	verifyAlways := false
 	if t.pager != nil {
 		verifyAlways = t.pager.VerifyOnRead()
 	}
 
+	var (
+		firstLeaf node.Node
+		firstRef  page.ChildRef
+		firstIdx  = -1
+	)
+	for i, key := range keys {
+		ref, groupable, err := t.probeLeafForGetMany(key, verifyAlways, &firstLeaf)
+		if err == ErrKeyNotFound {
+			out[i] = nil
+			continue
+		}
+		if err != nil {
+			return arena, err
+		}
+		if !groupable {
+			statShard.fallbackCallsTotal.Add(1)
+			arena, err = t.appendLeafValueFromNode(&firstLeaf, key, out, i, arena)
+			if err != nil {
+				return arena, err
+			}
+			return t.getManyAppendFallbackFrom(keys, out, arena, i+1, verifyAlways)
+		}
+		firstRef = ref
+		firstIdx = i
+		break
+	}
+	if firstIdx < 0 {
+		return arena, nil
+	}
+
 	scratch := getGetManyScratch(len(keys))
 	defer putGetManyScratch(scratch)
-	for i, key := range keys {
+	{
+		groupIdx := scratch.getOrAddGroup(firstRef)
+		probeIdx := len(scratch.probes)
+		scratch.probes = append(scratch.probes, getManyLeafProbe{
+			key:      keys[firstIdx],
+			outIndex: firstIdx,
+			next:     scratch.groups[groupIdx].first,
+		})
+		scratch.groups[groupIdx].first = probeIdx
+		scratch.groups[groupIdx].count++
+	}
+	for i := firstIdx + 1; i < len(keys); i++ {
+		key := keys[i]
 		ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
 		if err == ErrKeyNotFound {
 			out[i] = nil
@@ -1719,7 +1761,7 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 		}
 		if !groupable {
 			statShard.fallbackCallsTotal.Add(1)
-			return t.getManyAppendFallback(keys, out, arena)
+			return t.getManyAppendFallbackFrom(keys, out, arena, firstIdx, verifyAlways)
 		}
 
 		groupIdx := scratch.getOrAddGroup(ref)
@@ -1783,18 +1825,77 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	if t == nil {
 		return errors.New("missing tree")
 	}
-	if len(keys) < getManyLeafGroupMinKeys {
-		statShard.fallbackCallsTotal.Add(1)
-		return t.getManyViewFallback(keys, fn)
-	}
 	verifyAlways := false
 	if t.pager != nil {
 		verifyAlways = t.pager.VerifyOnRead()
 	}
+	if len(keys) < getManyLeafGroupMinKeys {
+		statShard.fallbackCallsTotal.Add(1)
+		return t.getManyViewDirect(keys, fn, verifyAlways)
+	}
+
+	var (
+		firstLeaf node.Node
+		firstRef  page.ChildRef
+		firstIdx  = -1
+	)
+	for i, key := range keys {
+		ref, groupable, err := t.probeLeafForGetMany(key, verifyAlways, &firstLeaf)
+		if err == ErrKeyNotFound {
+			if err := fn(i, key, nil, false); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !groupable {
+			statShard.fallbackCallsTotal.Add(1)
+			var pointerScratch *leafRefPageScratch
+			if err := t.visitLeafValueFromNode(&firstLeaf, key, i, fn, &pointerScratch); err != nil {
+				if pointerScratch != nil {
+					putLeafRefPageScratch(pointerScratch)
+				}
+				return err
+			}
+			for j := i + 1; j < len(keys); j++ {
+				if err := t.visitPointView(keys[j], j, fn, verifyAlways, &pointerScratch); err != nil {
+					if pointerScratch != nil {
+						putLeafRefPageScratch(pointerScratch)
+					}
+					return err
+				}
+			}
+			if pointerScratch != nil {
+				putLeafRefPageScratch(pointerScratch)
+			}
+			return nil
+		}
+		firstRef = ref
+		firstIdx = i
+		break
+	}
+	if firstIdx < 0 {
+		return nil
+	}
 
 	scratch := getGetManyScratch(len(keys))
 	defer putGetManyScratch(scratch)
-	for i, key := range keys {
+	{
+		groupIdx := scratch.getOrAddGroup(firstRef)
+		probeIdx := len(scratch.probes)
+		scratch.probes = append(scratch.probes, getManyLeafProbe{
+			key:      keys[firstIdx],
+			outIndex: firstIdx,
+			next:     scratch.groups[groupIdx].first,
+		})
+		scratch.groups[groupIdx].first = probeIdx
+		scratch.groups[groupIdx].count++
+		scratch.present[firstIdx] = true
+	}
+	for i := firstIdx + 1; i < len(keys); i++ {
+		key := keys[i]
 		ref, groupable, err := t.findLeafRefForGetMany(key, verifyAlways)
 		if err == ErrKeyNotFound {
 			continue
@@ -1804,7 +1905,7 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		}
 		if !groupable {
 			statShard.fallbackCallsTotal.Add(1)
-			return t.getManyViewFallback(keys, fn)
+			return t.getManyViewDirectFrom(keys, firstIdx, fn, verifyAlways)
 		}
 
 		groupIdx := scratch.getOrAddGroup(ref)
@@ -1849,68 +1950,222 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		}
 	}
 
-	for i, key := range keys {
+	for i := firstIdx; i < len(keys); i++ {
 		if scratch.present[i] {
 			continue
 		}
-		if err := fn(i, key, nil, false); err != nil {
+		if err := fn(i, keys[i], nil, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (t *Tree) getManyViewFallback(keys [][]byte, fn GetManyViewFunc) error {
-	var scratch []byte
-	for i, key := range keys {
-		out, err := t.GetAppend(key, scratch[:0])
-		if err == ErrKeyNotFound {
-			if err := fn(i, key, nil, false); err != nil {
+func (t *Tree) getManyViewDirect(keys [][]byte, fn GetManyViewFunc, verifyAlways bool) error {
+	return t.getManyViewDirectFrom(keys, 0, fn, verifyAlways)
+}
+
+func (t *Tree) getManyViewDirectFrom(keys [][]byte, start int, fn GetManyViewFunc, verifyAlways bool) error {
+	var pointerScratch *leafRefPageScratch
+	for i := start; i < len(keys); i++ {
+		if err := t.visitPointView(keys[i], i, fn, verifyAlways, &pointerScratch); err != nil {
+			if pointerScratch != nil {
+				putLeafRefPageScratch(pointerScratch)
+			}
+			return err
+		}
+	}
+	if pointerScratch != nil {
+		putLeafRefPageScratch(pointerScratch)
+	}
+	return nil
+}
+
+func (t *Tree) visitPointView(key []byte, outIndex int, fn GetManyViewFunc, verifyAlways bool, pointerScratch **leafRefPageScratch) error {
+	if t.pointDefinitelyAbsent(key) {
+		return fn(outIndex, key, nil, false)
+	}
+	currRef := page.PageChildRef(t.rootPageID)
+	for depth := 0; depth < maxTraversalDepth; depth++ {
+		if currRef.Kind == page.ChildRefLeafLog {
+			var n node.Node
+			lease, err := t.loadLeafNodeForGetMany(&n, currRef, verifyAlways)
+			if err != nil {
+				lease.Release()
+				return err
+			}
+			err = t.visitLeafValueFromNode(&n, key, outIndex, fn, pointerScratch)
+			lease.Release()
+			return err
+		}
+		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+			if oob {
+				return fn(outIndex, key, nil, false)
+			}
+			currRef = page.PageChildRef(childID)
+			continue
+		}
+		var n node.Node
+		if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
+			return err
+		}
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			if depth != 0 {
+				return node.ErrPrimaryDirectory
+			}
+			var err error
+			var inline node.PrimaryDirectoryEntry
+			currRef, inline, err = t.selectPrimaryOperand(n.Data(), key, nil, nil, false)
+			if inline.InlineAbsence() {
+				return fn(outIndex, key, nil, false)
+			}
+			if err != nil {
 				return err
 			}
 			continue
-		}
-		if err != nil {
-			return err
-		}
-		val := out
-		if len(val) == 0 {
-			val = treeGetManyEmptyValue
-		}
-		if err := fn(i, key, val, true); err != nil {
-			return err
-		}
-		if cap(out) <= 1<<20 {
-			scratch = out[:0]
-		} else {
-			scratch = nil
+		case page.PageTypeInternal:
+			if depth == 0 {
+				if low, high, ok, err := n.InternalFenceBounds(); err != nil {
+					return err
+				} else if ok {
+					if len(low) > 0 && compareTreeKey(key, low) < 0 {
+						return fn(outIndex, key, nil, false)
+					}
+					if len(high) > 0 && compareTreeKey(key, high) >= 0 {
+						return fn(outIndex, key, nil, false)
+					}
+				}
+			}
+			if n.InternalLeafLogRefsEnabled() {
+				childRef, _, err := n.SearchInternalChildRef(key)
+				if err != nil {
+					return err
+				}
+				currRef = childRef
+			} else {
+				if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
+					currRef = page.PageChildRef(childID)
+					continue
+				}
+				childID, _, err := n.SearchInternalChildID(key)
+				if err != nil {
+					return err
+				}
+				currRef = page.PageChildRef(childID)
+			}
+		case page.PageTypeLeaf:
+			return t.visitLeafValueFromNode(&n, key, outIndex, fn, pointerScratch)
+		default:
+			return fmt.Errorf("invalid page type %d", n.Type())
 		}
 	}
-	return nil
+	return errors.New("tree too deep")
 }
 
-func (t *Tree) getManyAppendFallback(keys [][]byte, out [][]byte, arena []byte) ([]byte, error) {
-	for i, key := range keys {
-		start := len(arena)
-		nextArena, err := t.GetAppend(key, arena)
-		if err == ErrKeyNotFound {
-			out[i] = nil
-			continue
-		}
+func (t *Tree) getManyAppendFallbackFrom(keys [][]byte, out [][]byte, arena []byte, startIdx int, verifyAlways bool) ([]byte, error) {
+	for i := startIdx; i < len(keys); i++ {
+		var err error
+		arena, err = t.appendPointValue(keys[i], out, i, arena, verifyAlways)
 		if err != nil {
 			return arena, err
 		}
-		arena = nextArena
-		if len(arena) == start {
-			out[i] = treeGetManyEmptyValue
-			continue
-		}
-		out[i] = arena[start:len(arena):len(arena)]
 	}
 	return arena, nil
 }
 
+func (t *Tree) appendPointValue(key []byte, out [][]byte, outIndex int, arena []byte, verifyAlways bool) ([]byte, error) {
+	if t.pointDefinitelyAbsent(key) {
+		out[outIndex] = nil
+		return arena, nil
+	}
+	currRef := page.PageChildRef(t.rootPageID)
+	for depth := 0; depth < maxTraversalDepth; depth++ {
+		if currRef.Kind == page.ChildRefLeafLog {
+			var n node.Node
+			lease, err := t.loadLeafNodeForGetMany(&n, currRef, verifyAlways)
+			if err != nil {
+				lease.Release()
+				return arena, err
+			}
+			arena, err = t.appendLeafValueFromNode(&n, key, out, outIndex, arena)
+			lease.Release()
+			return arena, err
+		}
+		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {
+			if oob {
+				out[outIndex] = nil
+				return arena, nil
+			}
+			currRef = page.PageChildRef(childID)
+			continue
+		}
+		var n node.Node
+		if err := t.loadChildRefViewInto(&n, currRef, verifyAlways, false); err != nil {
+			return arena, err
+		}
+		switch n.Type() {
+		case page.PageTypePrimaryDirectory:
+			if depth != 0 {
+				return arena, node.ErrPrimaryDirectory
+			}
+			var err error
+			var inline node.PrimaryDirectoryEntry
+			currRef, inline, err = t.selectPrimaryOperand(n.Data(), key, nil, nil, false)
+			if inline.InlineAbsence() {
+				out[outIndex] = nil
+				return arena, nil
+			}
+			if err != nil {
+				return arena, err
+			}
+			continue
+		case page.PageTypeInternal:
+			if depth == 0 {
+				if low, high, ok, err := n.InternalFenceBounds(); err != nil {
+					return arena, err
+				} else if ok {
+					if len(low) > 0 && compareTreeKey(key, low) < 0 {
+						out[outIndex] = nil
+						return arena, nil
+					}
+					if len(high) > 0 && compareTreeKey(key, high) >= 0 {
+						out[outIndex] = nil
+						return arena, nil
+					}
+				}
+			}
+			if n.InternalLeafLogRefsEnabled() {
+				childRef, _, err := n.SearchInternalChildRef(key)
+				if err != nil {
+					return arena, err
+				}
+				currRef = childRef
+			} else {
+				if childID, ok := t.cacheInternalRouteAndSearch(currRef.Page, &n, key, verifyAlways); ok {
+					currRef = page.PageChildRef(childID)
+					continue
+				}
+				childID, _, err := n.SearchInternalChildID(key)
+				if err != nil {
+					return arena, err
+				}
+				currRef = page.PageChildRef(childID)
+			}
+		case page.PageTypeLeaf:
+			return t.appendLeafValueFromNode(&n, key, out, outIndex, arena)
+		default:
+			return arena, fmt.Errorf("invalid page type %d", n.Type())
+		}
+	}
+	return arena, errors.New("tree too deep")
+}
+
 func (t *Tree) findLeafRefForGetMany(key []byte, verifyAlways bool) (page.ChildRef, bool, error) {
+	return t.probeLeafForGetMany(key, verifyAlways, nil)
+}
+
+func (t *Tree) probeLeafForGetMany(key []byte, verifyAlways bool, dst *node.Node) (page.ChildRef, bool, error) {
 	if t == nil {
 		return page.ChildRef{}, false, errors.New("missing tree")
 	}
@@ -1979,6 +2234,9 @@ func (t *Tree) findLeafRefForGetMany(key []byte, verifyAlways bool) (page.ChildR
 				currRef = page.PageChildRef(childID)
 			}
 		case page.PageTypeLeaf:
+			if dst != nil {
+				*dst = n
+			}
 			return currRef, false, nil
 		default:
 			return page.ChildRef{}, false, fmt.Errorf("invalid page type %d", n.Type())

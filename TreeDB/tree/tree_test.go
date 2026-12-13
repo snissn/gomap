@@ -911,3 +911,429 @@ func TestTreeGet_InternalFenceBoundsPrunesOutOfRange(t *testing.T) {
 		t.Fatalf("expected in-fence query to descend and fail differently, got %v", err)
 	}
 }
+
+func TestTreeGetManyViewAndAppend_PagerDirectZeroAlloc(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 256*1024)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer p.Close()
+
+	// Reserve meta pages 0, 1.
+	if _, err := p.Alloc(2); err != nil {
+		t.Fatalf("Alloc meta: %v", err)
+	}
+
+	vr := newMapValueReader()
+	ptrVal := []byte("pointer-backed-value-payload")
+	valPtr := vr.Add(ptrVal)
+
+	// Build 4 leaves with inline, empty, tombstone, and pointer entries.
+	const numLeaves = 4
+	const keysPerLeaf = 32
+	leafIDs := make([]uint64, numLeaves)
+	leafMins := make([][]byte, numLeaves)
+	allKeys := make([][]byte, 0, numLeaves*keysPerLeaf)
+	want := make(map[string][]byte)
+	wantFound := make(map[string]bool)
+
+	for l := 0; l < numLeaves; l++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			t.Fatalf("Alloc leaf: %v", err)
+		}
+		buf := make([]byte, page.PageSize)
+		lb := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, node.BuilderOptions{LeafPrefixCompression: true})
+		lb.SetPageID(pid)
+		for j := 0; j < keysPerLeaf; j++ {
+			idx := l*keysPerLeaf + j
+			k := []byte(fmt.Sprintf("tenant/prod/item/%04d/%02d", l, j))
+			if j == 0 {
+				leafMins[l] = k
+			}
+			allKeys = append(allKeys, k)
+			switch idx % 8 {
+			case 0:
+				// Pointer value
+				if err := lb.AddLeafEntry(k, nil, node.FlagPointer, valPtr); err != nil {
+					t.Fatalf("AddLeafEntry ptr: %v", err)
+				}
+				want[string(k)] = ptrVal
+				wantFound[string(k)] = true
+			case 1:
+				// Empty inline value
+				if err := lb.AddLeafEntry(k, nil, node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry empty: %v", err)
+				}
+				want[string(k)] = []byte{}
+				wantFound[string(k)] = true
+			case 2:
+				// Tombstone
+				if err := lb.AddLeafEntry(k, nil, node.FlagTombstone, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry tombstone: %v", err)
+				}
+				wantFound[string(k)] = false
+			default:
+				v := []byte(fmt.Sprintf("val-%06d", idx))
+				if err := lb.AddLeafEntry(k, v, node.FlagInline, page.ValuePtr{}); err != nil {
+					t.Fatalf("AddLeafEntry inline: %v", err)
+				}
+				want[string(k)] = v
+				wantFound[string(k)] = true
+			}
+		}
+		lb.Finish()
+		if err := p.Write(pid, buf); err != nil {
+			t.Fatalf("Write leaf: %v", err)
+		}
+		leafIDs[l] = pid
+	}
+
+	rootID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("Alloc root: %v", err)
+	}
+	rootBuf := make([]byte, page.PageSize)
+	rb := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, node.BuilderOptions{InternalBaseDelta: true})
+	rb.SetPageID(rootID)
+	rb.SetInternalFenceBounds(leafMins[0], []byte("tenant/prod/item/9999"))
+	for l := 0; l < numLeaves; l++ {
+		if err := rb.AddInternalChild(leafMins[l], leafIDs[l]); err != nil {
+			t.Fatalf("AddInternalChild: %v", err)
+		}
+	}
+	rb.Finish()
+	if err := p.Write(rootID, rootBuf); err != nil {
+		t.Fatalf("Write root: %v", err)
+	}
+
+	tr := New(p, vr, rootID)
+
+	// Build a batch >= getManyLeafGroupMinKeys starting with fence-pruned missing keys,
+	// then present inline, empty, tombstone, pointer, and in-range missing keys.
+	largeKeys := make([][]byte, 0, getManyLeafGroupMinKeys+32)
+	largeKeys = append(largeKeys, []byte("aaa-below-fence"), []byte("zzz-above-fence"))
+	largeKeys = append(largeKeys, allKeys[:getManyLeafGroupMinKeys+20]...)
+	largeKeys = append(largeKeys, []byte("tenant/prod/item/0001/99-missing"))
+
+	smallKeys := largeKeys[:16]
+
+	for _, tc := range []struct {
+		name string
+		keys [][]byte
+	}{
+		{name: "small_batch", keys: smallKeys},
+		{name: "large_batch", keys: largeKeys},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := GetManyReadStatsSnapshot()
+			seen := make([]bool, len(tc.keys))
+			err := tr.GetManyView(tc.keys, func(i int, key, value []byte, found bool) error {
+				if seen[i] {
+					return fmt.Errorf("duplicate callback for index %d", i)
+				}
+				seen[i] = true
+				if !bytes.Equal(key, tc.keys[i]) {
+					return fmt.Errorf("key mismatch at %d", i)
+				}
+				expFound := wantFound[string(key)]
+				if found != expFound {
+					return fmt.Errorf("index %d key %q found=%v want %v", i, key, found, expFound)
+				}
+				if expFound {
+					if value == nil {
+						return fmt.Errorf("index %d key %q value=nil want non-nil", i, key)
+					}
+					if !bytes.Equal(value, want[string(key)]) {
+						return fmt.Errorf("index %d key %q value=%q want %q", i, key, value, want[string(key)])
+					}
+				} else if value != nil {
+					return fmt.Errorf("index %d key %q missing value=%q want nil", i, key, value)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("GetManyView: %v", err)
+			}
+			for i, ok := range seen {
+				if !ok {
+					t.Fatalf("missed callback for index %d", i)
+				}
+			}
+			after := GetManyReadStatsSnapshot()
+			if after.FallbackCallsTotal-before.FallbackCallsTotal != 1 {
+				t.Fatalf("FallbackCallsTotal delta=%d want 1", after.FallbackCallsTotal-before.FallbackCallsTotal)
+			}
+			if after.GroupedCallsTotal-before.GroupedCallsTotal != 0 {
+				t.Fatalf("GroupedCallsTotal delta=%d want 0", after.GroupedCallsTotal-before.GroupedCallsTotal)
+			}
+
+			out := make([][]byte, len(tc.keys))
+			for i := range out {
+				out[i] = []byte("stale")
+			}
+			arena := make([]byte, 0, len(tc.keys)*64)
+			arena, err = tr.GetManyAppend(tc.keys, out, arena)
+			if err != nil {
+				t.Fatalf("GetManyAppend: %v", err)
+			}
+			for i, k := range tc.keys {
+				expFound := wantFound[string(k)]
+				if !expFound {
+					if out[i] != nil {
+						t.Fatalf("GetManyAppend out[%d]=%q want nil", i, out[i])
+					}
+					continue
+				}
+				if out[i] == nil || !bytes.Equal(out[i], want[string(k)]) {
+					t.Fatalf("GetManyAppend out[%d]=%q want %q", i, out[i], want[string(k)])
+				}
+			}
+		})
+	}
+
+	// Verify 0 allocs/op on warm pager inline batch (small and large).
+	inlineOnly := make([][]byte, 0, getManyLeafGroupMinKeys+8)
+	for _, k := range allKeys {
+		if wantFound[string(k)] && !bytes.Equal(want[string(k)], ptrVal) {
+			inlineOnly = append(inlineOnly, k)
+		}
+	}
+	if len(inlineOnly) < getManyLeafGroupMinKeys+4 {
+		t.Fatalf("need at least %d inline keys, got %d", getManyLeafGroupMinKeys+4, len(inlineOnly))
+	}
+	for _, tc := range []struct {
+		name string
+		keys [][]byte
+	}{
+		{name: "view_small_0alloc", keys: inlineOnly[:16]},
+		{name: "view_large_0alloc", keys: inlineOnly[:getManyLeafGroupMinKeys+4]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Warm route cache.
+			if err := tr.GetManyView(tc.keys, func(int, []byte, []byte, bool) error { return nil }); err != nil {
+				t.Fatalf("warm GetManyView: %v", err)
+			}
+			var sink int
+			allocs := testing.AllocsPerRun(200, func() {
+				if err := tr.GetManyView(tc.keys, func(_ int, _, val []byte, found bool) error {
+					if found {
+						sink += len(val)
+					}
+					return nil
+				}); err != nil {
+					t.Fatalf("GetManyView: %v", err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("GetManyView(%s) allocs/op = %v, want 0 (sink=%d)", tc.name, allocs, sink)
+			}
+		})
+	}
+
+	t.Run("append_large_0alloc", func(t *testing.T) {
+		batch := inlineOnly[:getManyLeafGroupMinKeys+4]
+		out := make([][]byte, len(batch))
+		arena := make([]byte, 0, len(batch)*64)
+		allocs := testing.AllocsPerRun(200, func() {
+			var err error
+			arena, err = tr.GetManyAppend(batch, out, arena[:0])
+			if err != nil {
+				t.Fatalf("GetManyAppend: %v", err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("GetManyAppend(large) allocs/op = %v, want 0", allocs)
+		}
+	})
+}
+
+func TestTreeGetManyViewAndAppend_MixedLeafLogAndPager(t *testing.T) {
+	dir := t.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)
+	if err != nil {
+		t.Fatalf("pager.Open: %v", err)
+	}
+	defer p.Close()
+
+	if _, err := p.Alloc(2); err != nil {
+		t.Fatalf("Alloc meta: %v", err)
+	}
+	pagerLeafID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("Alloc pager leaf: %v", err)
+	}
+	llMidID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("Alloc ll mid: %v", err)
+	}
+	pagerMidID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("Alloc pager mid: %v", err)
+	}
+	rootID, err := p.Alloc(1)
+	if err != nil {
+		t.Fatalf("Alloc root: %v", err)
+	}
+
+	// Build leaf-log leaf for keys "a000".."a039"
+	tracked := &trackedLeafLogPageReader{trackedValueReader: &trackedValueReader{mapValueReader: newMapValueReader()}}
+	llBuf := make([]byte, page.PageSize)
+	llLeaf := node.NewNode(llBuf)
+	llLeaf.SetType(page.PageTypeLeaf)
+	llLeaf.SetPageID(10)
+	for i := 0; i < 40; i++ {
+		k := []byte(fmt.Sprintf("a%03d", i))
+		v := []byte(fmt.Sprintf("va%03d", i))
+		if err := llLeaf.AddLeafEntry(k, v, node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry ll: %v", err)
+		}
+	}
+	llLeaf.UpdateChecksum()
+	llPtr := page.LeafLogPtr{FileID: 1, Offset: 16, RecordLengthHint: page.PageSize}
+	tracked.values[llPtr.ValuePtr()] = llBuf
+
+	// Build pager leaf for keys "b000".."b039"
+	pBuf := make([]byte, page.PageSize)
+	pLeaf := node.NewNode(pBuf)
+	pLeaf.SetType(page.PageTypeLeaf)
+	pLeaf.SetPageID(pagerLeafID)
+	for i := 0; i < 40; i++ {
+		k := []byte(fmt.Sprintf("b%03d", i))
+		v := []byte(fmt.Sprintf("vb%03d", i))
+		if err := pLeaf.AddLeafEntry(k, v, node.FlagInline, page.ValuePtr{}); err != nil {
+			t.Fatalf("AddLeafEntry pager: %v", err)
+		}
+	}
+	pLeaf.UpdateChecksum()
+	if err := p.Write(pagerLeafID, pBuf); err != nil {
+		t.Fatalf("Write pager leaf: %v", err)
+	}
+
+	// Mid internal 1: points to LeafLogChildRef
+	llMidBuf := make([]byte, page.PageSize)
+	llMid := node.NewBuilder(llMidBuf, page.PageTypeInternal)
+	llMid.SetPageID(llMidID)
+	if err := llMid.AddInternalChildRef([]byte("a000"), page.LeafLogChildRef(llPtr)); err != nil {
+		t.Fatalf("AddInternalChildRef ll: %v", err)
+	}
+	llMid.Finish()
+	if err := p.Write(llMidID, llMidBuf); err != nil {
+		t.Fatalf("Write ll mid: %v", err)
+	}
+
+	// Mid internal 2: points to PageChildRef
+	pagerMidBuf := make([]byte, page.PageSize)
+	pagerMid := node.NewBuilder(pagerMidBuf, page.PageTypeInternal)
+	pagerMid.SetPageID(pagerMidID)
+	if err := pagerMid.AddInternalChildRef([]byte("b000"), page.PageChildRef(pagerLeafID)); err != nil {
+		t.Fatalf("AddInternalChildRef pager: %v", err)
+	}
+	pagerMid.Finish()
+	if err := p.Write(pagerMidID, pagerMidBuf); err != nil {
+		t.Fatalf("Write pager mid: %v", err)
+	}
+
+	// Root internal node pointing to both mid internal nodes + fence bounds.
+	rootBuf := make([]byte, page.PageSize)
+	rb := node.NewBuilder(rootBuf, page.PageTypeInternal)
+	rb.SetPageID(rootID)
+	rb.SetInternalFenceBounds([]byte("a000"), []byte("c000"))
+	if err := rb.AddInternalChild([]byte("a000"), llMidID); err != nil {
+		t.Fatalf("AddInternalChild llMid: %v", err)
+	}
+	if err := rb.AddInternalChild([]byte("b000"), pagerMidID); err != nil {
+		t.Fatalf("AddInternalChild pagerMid: %v", err)
+	}
+	rb.Finish()
+	if err := p.Write(rootID, rootBuf); err != nil {
+		t.Fatalf("Write root: %v", err)
+	}
+
+	tr := New(p, tracked, rootID)
+
+	// Leading fence-pruned miss, then leaf-log keys, then pager keys -> triggers
+	// mid-batch fallback from grouped leaf-log to direct pager without duplicating
+	// callbacks for the leading misses!
+	keys := make([][]byte, 0, getManyLeafGroupMinKeys+16)
+	keys = append(keys, []byte("000-miss"), []byte("zzz-miss"))
+	for i := 0; i < 40; i++ {
+		keys = append(keys, []byte(fmt.Sprintf("a%03d", i)))
+	}
+	for i := 0; i < 38; i++ {
+		keys = append(keys, []byte(fmt.Sprintf("b%03d", i)))
+	}
+
+	counts := make([]int, len(keys))
+	err = tr.GetManyView(keys, func(i int, key, val []byte, found bool) error {
+		counts[i]++
+		if i < 2 {
+			if found || val != nil {
+				return fmt.Errorf("index %d should be missing", i)
+			}
+			return nil
+		}
+		if !found || string(val) != "v"+string(key) {
+			return fmt.Errorf("index %d key=%q got=%q found=%v", i, key, val, found)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("GetManyView mixed: %v", err)
+	}
+	for i, c := range counts {
+		if c != 1 {
+			t.Fatalf("index %d visited %d times, want 1", i, c)
+		}
+	}
+
+	out := make([][]byte, len(keys))
+	for i := range out {
+		out[i] = []byte("stale")
+	}
+	if _, err := tr.GetManyAppend(keys, out, make([]byte, 0, len(keys)*16)); err != nil {
+		t.Fatalf("GetManyAppend mixed: %v", err)
+	}
+	for i, k := range keys {
+		if i < 2 {
+			if out[i] != nil {
+				t.Fatalf("GetManyAppend mixed out[%d]=%q want nil", i, out[i])
+			}
+			continue
+		}
+		if string(out[i]) != "v"+string(k) {
+			t.Fatalf("GetManyAppend mixed out[%d]=%q want %q", i, out[i], "v"+string(k))
+		}
+	}
+}
+
+func BenchmarkTreeGetManyView_PagerLeaves(b *testing.B) {
+	tt := buildTestThreeLevelVarlenTree(b, node.BuilderOptions{InternalBaseDelta: true}, true)
+	for _, batchSize := range []int{16, 128} {
+		keys := make([][]byte, batchSize)
+		for i := range keys {
+			keys[i] = tt.keys[(i*7)%len(tt.keys)]
+		}
+		// Warm route cache.
+		if err := tt.tree.GetManyView(keys, func(int, []byte, []byte, bool) error { return nil }); err != nil {
+			b.Fatalf("warm GetManyView: %v", err)
+		}
+		b.Run(fmt.Sprintf("batch_%d", batchSize), func(b *testing.B) {
+			var sink int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := tt.tree.GetManyView(keys, func(_ int, _, val []byte, found bool) error {
+					if found {
+						sink += len(val)
+					}
+					return nil
+				}); err != nil {
+					b.Fatalf("GetManyView: %v", err)
+				}
+			}
+			_ = sink
+		})
+	}
+}
