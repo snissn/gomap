@@ -31,9 +31,15 @@ func TestAppendOnlyHashIndexCollisionsWrapAroundAndGrow(t *testing.T) {
 	const collidingHash = uint64(0xdeadbeef0000000f)
 
 	entries := make([]appendOnlyEntry, 0, 64)
+	extKeys := make([][]byte, 0, 64)
 	addEntry := func(k string) int {
 		i := len(entries)
-		entries = append(entries, appendOnlyEntry{key: []byte(k)})
+		extIdx := uint32(len(extKeys))
+		extKeys = append(extKeys, []byte(k))
+		entries = append(entries, appendOnlyEntry{
+			keyLoc: appendOnlyKeyLocExtBit | extIdx,
+			keyLen: uint32(len(k)),
+		})
 		return i
 	}
 
@@ -43,7 +49,7 @@ func TestAppendOnlyHashIndexCollisionsWrapAroundAndGrow(t *testing.T) {
 	for i := 0; i < numKeys; i++ {
 		k := fmt.Sprintf("colliding-key-%03d", i)
 		entryIdx := addEntry(k)
-		idx.setWithHash(entries, []byte(k), collidingHash, entryIdx, 1)
+		idx.setWithHash(entries, nil, extKeys, []byte(k), collidingHash, entryIdx, 1)
 		wantIdx[k] = entryIdx
 	}
 
@@ -61,7 +67,7 @@ func TestAppendOnlyHashIndexCollisionsWrapAroundAndGrow(t *testing.T) {
 	for i := 0; i < numKeys; i += 3 {
 		k := fmt.Sprintf("colliding-key-%03d", i)
 		entryIdx := addEntry(k)
-		idx.setWithHash(entries, []byte(k), collidingHash, entryIdx, 1)
+		idx.setWithHash(entries, nil, extKeys, []byte(k), collidingHash, entryIdx, 1)
 		wantIdx[k] = entryIdx
 	}
 	if idx.len() != numKeys {
@@ -70,14 +76,14 @@ func TestAppendOnlyHashIndexCollisionsWrapAroundAndGrow(t *testing.T) {
 
 	// Verify all lookups hit the latest index.
 	for k, want := range wantIdx {
-		got, ok := idx.getWithHash(entries, []byte(k), collidingHash)
+		got, ok := idx.getWithHash(entries, nil, extKeys, []byte(k), collidingHash)
 		if !ok || got != want {
 			t.Fatalf("getWithHash(%q) = (%d, %v), want (%d, true)", k, got, ok, want)
 		}
 	}
 
 	// Verify miss with the same colliding hash.
-	if got, ok := idx.getWithHash(entries, []byte("missing-colliding-key"), collidingHash); ok {
+	if got, ok := idx.getWithHash(entries, nil, extKeys, []byte("missing-colliding-key"), collidingHash); ok {
 		t.Fatalf("unexpected hit for missing colliding key: idx=%d", got)
 	}
 
@@ -324,8 +330,8 @@ func TestAppendOnlyBuildSortedLatestIndicesOrdering(t *testing.T) {
 	indices := m.buildSortedLatestIndicesLocked()
 	active := m.entries[:m.count]
 	for i := 1; i < len(indices); i++ {
-		prev := appendOnlyEntryKey(&active[indices[i-1]])
-		cur := appendOnlyEntryKey(&active[indices[i]])
+		prev := m.entryKeyLocked(&active[indices[i-1]])
+		cur := m.entryKeyLocked(&active[indices[i]])
 		if bytes.Compare(prev, cur) >= 0 {
 			m.mu.Unlock()
 			t.Fatalf("indices not strictly sorted at %d: prev=%q cur=%q", i, prev, cur)
@@ -333,14 +339,15 @@ func TestAppendOnlyBuildSortedLatestIndicesOrdering(t *testing.T) {
 	}
 	// Check that overwritten keys point to their latest values.
 	for _, idx := range indices {
-		k := string(appendOnlyEntryKey(&active[idx]))
-		if k == "a" && string(active[idx].value) != "v2" {
+		k := string(m.entryKeyLocked(&active[idx]))
+		val := m.entryValueLocked(&active[idx])
+		if k == "a" && string(val) != "v2" {
 			m.mu.Unlock()
-			t.Fatalf("key 'a' value=%q want v2", active[idx].value)
+			t.Fatalf("key 'a' value=%q want v2", val)
 		}
-		if k == "" && string(active[idx].value) != "v-empty-2" {
+		if k == "" && string(val) != "v-empty-2" {
 			m.mu.Unlock()
-			t.Fatalf("empty key value=%q want v-empty-2", active[idx].value)
+			t.Fatalf("empty key value=%q want v-empty-2", val)
 		}
 	}
 	m.mu.Unlock()
