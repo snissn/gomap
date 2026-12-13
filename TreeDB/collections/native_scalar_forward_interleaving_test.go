@@ -2,6 +2,7 @@ package collections
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -66,7 +67,12 @@ func scalarForwardRequireIDs(t *testing.T, r HybridSearchResponse, want ...strin
 // goroutine starts, prove that duplicate cold constructions meet at publication.
 func TestNativeScalarForwardConcurrentColdPublication(t *testing.T) {
 	owner, manager, c := openNativeScalarForwardPublic(t)
-	if _, err := c.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{[]byte(`{"tenant":"a","content":"alpha beta"}`), []byte(`{"tenant":"b","content":"alpha beta"}`)}); err != nil {
+	// Give non-matching doc "b" a compressible tenant value so the scalar outer
+	// leaf compresses under live LZ4 too, ensuring SearchHybrid reuses the same
+	// compressed leaf read path primed by SearchText rather than lazily growing
+	// b.reader.input for a tiny uncompressed leaf.
+	nonMatchingDoc := []byte(fmt.Sprintf(`{"tenant":"%s","content":"alpha beta"}`, strings.Repeat("b", 512)))
+	if _, err := c.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{[]byte(`{"tenant":"a","content":"alpha beta"}`), nonMatchingDoc}); err != nil {
 		t.Fatal(err)
 	}
 	if err := owner.Checkpoint(); err != nil {

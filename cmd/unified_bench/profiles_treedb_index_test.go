@@ -490,6 +490,7 @@ type savedTreeDBFlagState struct {
 	columnarLeaves          bool
 	packedValuePtr          bool
 	internalBaseDelta       bool
+	pagerSyncConcurrency    int
 	leafPageReadCache       int
 	leafPageWriteAdmission  string
 	chunkSize               int64
@@ -537,6 +538,7 @@ func saveTreeDBFlagState() savedTreeDBFlagState {
 		columnarLeaves:          *treedbIndexColumnarLeaves,
 		packedValuePtr:          *treedbIndexPackedValuePtr,
 		internalBaseDelta:       *treedbIndexInternalBaseDelta,
+		pagerSyncConcurrency:    *treedbPagerSyncConcurrency,
 		leafPageReadCache:       *treedbLeafPageReadCacheEntries,
 		leafPageWriteAdmission:  *treedbLeafPageReadCacheWriteAdmission,
 		chunkSize:               *treedbChunkSize,
@@ -580,6 +582,7 @@ func restoreTreeDBFlagState(s savedTreeDBFlagState) {
 	*treedbIndexColumnarLeaves = s.columnarLeaves
 	*treedbIndexPackedValuePtr = s.packedValuePtr
 	*treedbIndexInternalBaseDelta = s.internalBaseDelta
+	*treedbPagerSyncConcurrency = s.pagerSyncConcurrency
 	*treedbLeafPageReadCacheEntries = s.leafPageReadCache
 	*treedbLeafPageReadCacheWriteAdmission = s.leafPageWriteAdmission
 	*treedbChunkSize = s.chunkSize
@@ -623,6 +626,7 @@ func resetTreeDBIndexFlagsForTest() {
 	*treedbIndexColumnarLeaves = false
 	*treedbIndexPackedValuePtr = false
 	*treedbIndexInternalBaseDelta = false
+	*treedbPagerSyncConcurrency = 0
 	*treedbLeafPageReadCacheWriteAdmission = "immediate"
 	*treedbChunkSize = defaultTreeDBChunkSizeBytes
 	*treedbVlogCompression = "default"
@@ -893,7 +897,7 @@ func TestApplyProfile_FastKeepsDefaultFlushThreshold(t *testing.T) {
 	}
 }
 
-func TestApplyProfile_DurableAndBalancedDoNotEnableIndexOptimizations(t *testing.T) {
+func TestApplyProfile_DurableAlignsWithProfileCommandWALDurable(t *testing.T) {
 	saved := saveTreeDBFlagState()
 	defer restoreTreeDBFlagState(saved)
 
@@ -901,9 +905,122 @@ func TestApplyProfile_DurableAndBalancedDoNotEnableIndexOptimizations(t *testing
 	if err := applyProfile("durable", map[string]bool{}); err != nil {
 		t.Fatalf("applyProfile durable: %v", err)
 	}
-	if *treedbIndexOptimizations {
-		t.Fatalf("did not expect durable profile to set treedb-index-optimizations")
+	if !*treedbIndexOptimizations {
+		t.Fatalf("expected durable profile to set treedb-index-optimizations")
 	}
+	if got := *treedbVlogCompression; got != "block" {
+		t.Fatalf("expected durable profile to set treedb-vlog-compression=block, got %q", got)
+	}
+	if got := *treedbVlogBlockCodec; got != "zstd" {
+		t.Fatalf("expected durable profile to set treedb-vlog-block-codec=zstd, got %q", got)
+	}
+	if got := *treedbVlogAutoPolicy; got != "balanced" {
+		t.Fatalf("expected durable profile to set treedb-vlog-auto-policy=balanced, got %q", got)
+	}
+	if got := *treedbVlogCompressionAutotune; got != "medium" {
+		t.Fatalf("expected durable profile to set treedb-vlog-compression-autotune=medium, got %q", got)
+	}
+	if got := *treedbVlogDictIncompressibleHoldBytes; got != 64<<20 {
+		t.Fatalf("expected durable profile to set treedb-vlog-dict-incompressible-hold-bytes=64MiB, got %d", got)
+	}
+	if got := *treedbVlogDictProbeIntervalBytes; got != 32<<20 {
+		t.Fatalf("expected durable profile to set treedb-vlog-dict-probe-interval-bytes=32MiB, got %d", got)
+	}
+	if got := *treedbPagerSyncConcurrency; got != 4 {
+		t.Fatalf("expected durable profile to set treedb-pager-sync-concurrency=4, got %d", got)
+	}
+	if *treedbPreferAppendAlloc {
+		t.Fatalf("expected durable profile to leave treedb-prefer-append-alloc=false")
+	}
+	if *treedbDisableWAL {
+		t.Fatalf("expected durable profile to keep WAL enabled")
+	}
+	if *treedbRelaxedSync {
+		t.Fatalf("expected durable profile to keep synchronous writes")
+	}
+	if *treedbDisableReadChecksum {
+		t.Fatalf("expected durable profile to preserve verified read integrity")
+	}
+
+	opts, _, err := buildTreeDBOptions("")
+	if err != nil {
+		t.Fatalf("buildTreeDBOptions durable: %v", err)
+	}
+	if opts.ResolvedProfile != treedb.ProfileCommandWALDurable {
+		t.Fatalf("ResolvedProfile=%q want %q", opts.ResolvedProfile, treedb.ProfileCommandWALDurable)
+	}
+	if opts.Durability != treedb.DurabilityDurable {
+		t.Fatalf("Durability=%v want DurabilityDurable", opts.Durability)
+	}
+	if opts.ValueLog.ReadIntegrity != treedb.IntegrityVerify {
+		t.Fatalf("ReadIntegrity=%v want IntegrityVerify", opts.ValueLog.ReadIntegrity)
+	}
+	if opts.PagerSyncConcurrency != 4 {
+		t.Fatalf("PagerSyncConcurrency=%d want 4", opts.PagerSyncConcurrency)
+	}
+	if opts.WALMaxSegmentBytes != 256<<20 {
+		t.Fatalf("WALMaxSegmentBytes=%d want 256MiB", opts.WALMaxSegmentBytes)
+	}
+	if opts.CommandWALSegmentTargetBytes != 256<<20 {
+		t.Fatalf("CommandWALSegmentTargetBytes=%d want 256MiB", opts.CommandWALSegmentTargetBytes)
+	}
+	if !opts.LeafPrefixCompression || !opts.IndexColumnarLeaves || !opts.IndexPackedValuePtr {
+		t.Fatalf("expected durable profile leaf index optimizations enabled: prefix=%t columnar=%t packed=%t",
+			opts.LeafPrefixCompression, opts.IndexColumnarLeaves, opts.IndexPackedValuePtr)
+	}
+	if !opts.IndexInternalPrefixCompression || !opts.IndexInternalCompactChildRefs || !opts.IndexShortestSeparators {
+		t.Fatalf("expected durable profile internal index optimizations enabled: internalPrefix=%t compactRefs=%t shortestSep=%t",
+			opts.IndexInternalPrefixCompression, opts.IndexInternalCompactChildRefs, opts.IndexShortestSeparators)
+	}
+	if opts.ValueLog.AllowOuterLeafZSTD {
+		t.Fatalf("AllowOuterLeafZSTD=true want false so live outer-leaf flushes use fast LZ4")
+	}
+	if opts.ValueLog.Compression != treedb.ValueLogCompressionBlock || opts.ValueLog.BlockCodec != treedb.ValueLogBlockZSTD {
+		t.Fatalf("vlog compression=(%v,%v) want (block,zstd)", opts.ValueLog.Compression, opts.ValueLog.BlockCodec)
+	}
+}
+
+func TestApplyProfile_DurablePreservesExplicitCLIOverrides(t *testing.T) {
+	saved := saveTreeDBFlagState()
+	defer restoreTreeDBFlagState(saved)
+
+	resetTreeDBIndexFlagsForTest()
+	*treedbIndexOptimizations = false
+	*treedbPagerSyncConcurrency = 2
+	*treedbVlogCompression = "block"
+	*treedbVlogBlockCodec = "lz4"
+	explicitFlags = map[string]bool{
+		"treedb-index-optimizations":    true,
+		"treedb-pager-sync-concurrency": true,
+		"treedb-vlog-compression":       true,
+		"treedb-vlog-block-codec":       true,
+	}
+	if err := applyProfile("durable", explicitFlags); err != nil {
+		t.Fatalf("applyProfile durable with overrides: %v", err)
+	}
+	opts, _, err := buildTreeDBOptions("")
+	if err != nil {
+		t.Fatalf("buildTreeDBOptions durable with overrides: %v", err)
+	}
+	if opts.PagerSyncConcurrency != 2 {
+		t.Fatalf("PagerSyncConcurrency=%d want explicit 2", opts.PagerSyncConcurrency)
+	}
+	if opts.ValueLog.BlockCodec != treedb.ValueLogBlockLZ4 {
+		t.Fatalf("BlockCodec=%v want explicit lz4", opts.ValueLog.BlockCodec)
+	}
+	if opts.LeafPrefixCompression || opts.IndexColumnarLeaves || opts.IndexPackedValuePtr ||
+		opts.IndexInternalPrefixCompression || opts.IndexInternalCompactChildRefs || opts.IndexShortestSeparators {
+		t.Fatalf("expected explicit -treedb-index-optimizations=false to keep all index optimizations disabled")
+	}
+	if opts.WALMaxSegmentBytes != 256<<20 || opts.CommandWALSegmentTargetBytes != 256<<20 {
+		t.Fatalf("expected unset command-WAL segment targets to default to 256MiB, got wal=%d cmd=%d",
+			opts.WALMaxSegmentBytes, opts.CommandWALSegmentTargetBytes)
+	}
+}
+
+func TestApplyProfile_BalancedDoesNotEnableIndexOptimizations(t *testing.T) {
+	saved := saveTreeDBFlagState()
+	defer restoreTreeDBFlagState(saved)
 
 	resetTreeDBIndexFlagsForTest()
 	if err := applyProfile("balanced", map[string]bool{}); err != nil {
@@ -911,6 +1028,14 @@ func TestApplyProfile_DurableAndBalancedDoNotEnableIndexOptimizations(t *testing
 	}
 	if *treedbIndexOptimizations {
 		t.Fatalf("did not expect balanced profile to set treedb-index-optimizations")
+	}
+	opts, _, err := buildTreeDBOptions("")
+	if err != nil {
+		t.Fatalf("buildTreeDBOptions balanced: %v", err)
+	}
+	if opts.LeafPrefixCompression || opts.IndexColumnarLeaves || opts.IndexPackedValuePtr ||
+		opts.IndexInternalPrefixCompression || opts.IndexInternalCompactChildRefs || opts.IndexShortestSeparators {
+		t.Fatalf("did not expect balanced profile to enable index optimizations")
 	}
 }
 

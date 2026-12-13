@@ -1073,6 +1073,21 @@ func attachUnifiedBenchTreeDBProfile(opts *treedb.Options, profile treedb.Profil
 	opts.ResolvedProfile = proof.ResolvedProfile
 	opts.DeprecatedProfileAlias = proof.DeprecatedProfileAlias
 	opts.UnsafeBenchmarkProfile = proof.UnsafeBenchmarkProfile
+	if !flagExplicit("treedb-pager-sync-concurrency") && opts.PagerSyncConcurrency == 0 {
+		opts.PagerSyncConcurrency = proof.PagerSyncConcurrency
+	}
+	if opts.WALMaxSegmentBytes == 0 {
+		opts.WALMaxSegmentBytes = proof.WALMaxSegmentBytes
+	}
+	if opts.CommandWALSegmentTargetBytes == 0 {
+		opts.CommandWALSegmentTargetBytes = proof.CommandWALSegmentTargetBytes
+	}
+	opts.ValueLog.AllowOuterLeafZSTD = proof.ValueLog.AllowOuterLeafZSTD
+	if *treedbIndexOptimizations {
+		opts.IndexInternalPrefixCompression = proof.IndexInternalPrefixCompression
+		opts.IndexInternalCompactChildRefs = proof.IndexInternalCompactChildRefs
+		opts.IndexShortestSeparators = proof.IndexShortestSeparators
+	}
 	if proof.ResolvedProfile == treedb.ProfileNoWALFast {
 		// Match the verified production mmap policy that Open reapplies.
 		opts.ValueLog.CurrentWritableMmap = proof.ValueLog.CurrentWritableMmap

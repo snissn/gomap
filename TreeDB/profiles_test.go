@@ -482,11 +482,24 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 	if opts.ValueLog.BlockCodec != ValueLogBlockZSTD {
 		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockZSTD for command_wal_durable profile, got %v", opts.ValueLog.BlockCodec)
 	}
+	if opts.ValueLog.AllowOuterLeafZSTD {
+		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for command_wal_durable profile so live leaf_vlog flushes use fast LZ4")
+	}
 	if opts.WALMaxSegmentBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("WALMaxSegmentBytes=%d want %d", opts.WALMaxSegmentBytes, commandWALProfileSegmentBytes)
 	}
 	if opts.CommandWALSegmentTargetBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("CommandWALSegmentTargetBytes=%d want %d", opts.CommandWALSegmentTargetBytes, commandWALProfileSegmentBytes)
+	}
+
+	optIn := Options{
+		ValueLog: ValueLogOptions{
+			AllowOuterLeafZSTD: true,
+		},
+	}
+	ApplyProfile(&optIn, ProfileCommandWALDurable)
+	if !optIn.ValueLog.AllowOuterLeafZSTD {
+		t.Fatal("expected ApplyProfile(ProfileCommandWALDurable) to preserve explicit ValueLog.AllowOuterLeafZSTD=true")
 	}
 }
 
@@ -523,6 +536,16 @@ func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing
 	}
 	if opts.CommandWALSegmentTargetBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("CommandWALSegmentTargetBytes=%d want %d", opts.CommandWALSegmentTargetBytes, commandWALProfileSegmentBytes)
+	}
+
+	optIn := Options{
+		ValueLog: ValueLogOptions{
+			AllowOuterLeafZSTD: true,
+		},
+	}
+	ApplyProfile(&optIn, ProfileCommandWALDurable)
+	if !optIn.ValueLog.AllowOuterLeafZSTD {
+		t.Fatal("expected ApplyProfile(ProfileCommandWALDurable) to preserve explicit ValueLog.AllowOuterLeafZSTD=true")
 	}
 }
 
@@ -640,6 +663,9 @@ func TestApplyProfile_DurableAliasUsesCanonicalCommandWALBundle(t *testing.T) {
 	}
 	if opts.ValueLog.CurrentWritableMmap {
 		t.Fatalf("expected ValueLog.CurrentWritableMmap=false for durable profile")
+	}
+	if opts.ValueLog.AllowOuterLeafZSTD {
+		t.Fatalf("expected ValueLog.AllowOuterLeafZSTD=false for durable alias")
 	}
 	if !opts.CommandWAL || opts.ResolvedProfile != ProfileCommandWALDurable {
 		t.Fatalf("durable alias did not resolve to canonical command WAL: %+v", opts)

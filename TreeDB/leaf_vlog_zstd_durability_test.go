@@ -197,10 +197,15 @@ func TestLeafVlogZSTD_DurabilityDurable_ReopenCrashRecoveryAndIntegrity(t *testi
 				t.Fatalf("crash helper failed: %v\n%s", err, out)
 			}
 
-			// 2. Verify outer-leaf pages in leaf_vlog were compressed with ZSTD
-			//    (and not downgraded to LZ4).
+			// 2. Verify outer-leaf pages in leaf_vlog used the expected codec:
+			//    command_wal_durable_auto defaults to live LZ4 (AllowOuterLeafZSTD=false),
+			//    while explicit_block_zstd opts live outer-leaf flushes into ZSTD.
 			zstdFrames, lz4Frames, segPaths := countLeafVlogCodecs(t, dir)
-			if zstdFrames == 0 || lz4Frames != 0 {
+			if mode == "command_wal_durable_auto" {
+				if lz4Frames == 0 || zstdFrames != 0 {
+					t.Fatalf("leaf_vlog codecs after checkpoint: zstd=%d lz4=%d segs=%d, want zstd=0 and lz4>0", zstdFrames, lz4Frames, len(segPaths))
+				}
+			} else if zstdFrames == 0 || lz4Frames != 0 {
 				t.Fatalf("leaf_vlog codecs after checkpoint: zstd=%d lz4=%d segs=%d, want zstd>0 and lz4=0", zstdFrames, lz4Frames, len(segPaths))
 			}
 
