@@ -278,6 +278,8 @@ func (w *Writer) AppendRawFramesWritevInto(records []Record, k int, dst []page.V
 		w.rawWritevIovecs.Add(callStat.iovecs)
 		w.rawWritevFlushes.Add(1)
 		w.size += int64(queuedBytes)
+		w.writtenFileBytes += int64(queuedBytes)
+		w.notifyFlushedFileSize(w.writtenFileBytes)
 		iovs = iovs[:0]
 		meta = meta[:0]
 		queuedBytes = 0

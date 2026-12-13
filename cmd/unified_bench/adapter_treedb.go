@@ -1088,7 +1088,7 @@ func attachUnifiedBenchTreeDBProfile(opts *treedb.Options, profile treedb.Profil
 		opts.IndexInternalCompactChildRefs = proof.IndexInternalCompactChildRefs
 		opts.IndexShortestSeparators = proof.IndexShortestSeparators
 	}
-	if proof.ResolvedProfile == treedb.ProfileNoWALFast {
+	if proof.ResolvedProfile != treedb.ProfileBenchUnsafe {
 		// Match the verified production mmap policy that Open reapplies.
 		opts.ValueLog.CurrentWritableMmap = proof.ValueLog.CurrentWritableMmap
 	}

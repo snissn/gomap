@@ -31864,6 +31864,11 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		if setter, ok := any(l.vlog).(rawWritevStrategySetter); ok {
 			setter.SetRawWritevStrategy(db.valueLogRawWritevMinAvgBytes, db.valueLogRawWritevMinRecords)
 		}
+		if setter, ok := any(l.vlog).(interface {
+			SetFlushedSizeObserver(func(fileID uint32, flushedBytes int64))
+		}); ok {
+			setter.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
+		}
 		l.vlogLiveBytes.Store(0)
 		if oldPath != "" {
 			if l.vlogClosedSizes == nil {
@@ -31909,6 +31914,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 		l.vlogModeWriter = nil
 		db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
 		w.SetRawWritevStrategy(db.valueLogRawWritevMinAvgBytes, db.valueLogRawWritevMinRecords)
+		w.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
 		l.vlog = w
 		l.vlogSeq = nextSeq
 		l.vlogLiveBytes.Store(0)
@@ -32007,9 +32013,24 @@ func (db *DB) restoreValueLogWriterMuHeld(l *lane, path string, seq int) error {
 	w.SetCipher(db.frameCipher)
 	db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
 	w.SetRawWritevStrategy(db.valueLogRawWritevMinAvgBytes, db.valueLogRawWritevMinRecords)
+	w.SetFlushedSizeObserver(db.noteValueLogFlushedFileSize)
 	l.vlog = w
 	l.vlogCaps = computeVlogWriterCaps(w)
 	return nil
+}
+
+func (db *DB) noteValueLogFlushedFileSize(fileID uint32, flushedBytes int64) {
+	if db == nil || fileID == 0 || flushedBytes <= 0 {
+		return
+	}
+	if db.valueLogReader != nil {
+		db.valueLogReader.NoteFlushedFileSize(fileID, flushedBytes)
+	}
+	if notifier, ok := db.backend.(interface {
+		NoteValueLogFlushedFileSize(fileID uint32, size int64)
+	}); ok {
+		notifier.NoteValueLogFlushedFileSize(fileID, flushedBytes)
+	}
 }
 
 func (db *DB) registerValueLogSegment(path string, fileID uint32) error {

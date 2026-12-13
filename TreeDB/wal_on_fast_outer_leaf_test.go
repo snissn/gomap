@@ -30,8 +30,8 @@ func TestWALOnFast256B_LiveOuterLeafUsesLZ4AndOptInUsesZSTD(t *testing.T) {
 		if opts.ValueLog.ReadIntegrity != treedb.IntegrityVerify {
 			t.Fatalf("ProfileCommandWALRelaxed ReadIntegrity=%v, want IntegrityVerify", opts.ValueLog.ReadIntegrity)
 		}
-		if opts.ValueLog.CurrentWritableMmap {
-			t.Fatalf("ProfileCommandWALRelaxed CurrentWritableMmap=true, want false")
+		if !opts.ValueLog.CurrentWritableMmap {
+			t.Fatalf("ProfileCommandWALRelaxed CurrentWritableMmap=false, want true")
 		}
 		opts.FlushThreshold = 256 << 10
 		opts.BackgroundCheckpointInterval = -1

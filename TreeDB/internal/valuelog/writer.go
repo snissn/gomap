@@ -111,6 +111,7 @@ type Writer struct {
 	cleanupTokens          [2]*rootpublication.StableResourceToken
 	failedPredecessor      writerPredecessor
 	producedFrameObserver  ProducedFrameObserver
+	flushedSizeObserver    func(fileID uint32, flushedBytes int64)
 	f                      *os.File
 	stableParent           *os.File
 	stableParentErr        error
@@ -177,6 +178,23 @@ type Writer struct {
 	keepSafetyMargin       float64
 	cipher                 *crypto.FrameCipher
 	cipherScratch          []byte
+}
+
+// SetFlushedSizeObserver installs an optional callback invoked with the
+// segment's monotonic kernel-written byte frontier after each write/writev/Flush
+// so active-segment mmap readers can verify end <= verifiedFileSize without Stat().
+func (w *Writer) SetFlushedSizeObserver(fn func(fileID uint32, flushedBytes int64)) {
+	if w == nil {
+		return
+	}
+	w.flushedSizeObserver = fn
+}
+
+func (w *Writer) notifyFlushedFileSize(flushedBytes int64) {
+	if w == nil || w.flushedSizeObserver == nil || w.fileID == 0 || flushedBytes <= 0 {
+		return
+	}
+	w.flushedSizeObserver(w.fileID, flushedBytes)
 }
 
 // SetCipher configures an optional FrameCipher for encrypt-after-compress
@@ -353,6 +371,7 @@ func (w *Writer) writeAllToFile(buf []byte) error {
 		}
 	}
 	w.writtenFileBytes += int64(written)
+	w.notifyFlushedFileSize(w.writtenFileBytes)
 	if !durabilitycut.Enabled() && w.syncFn == nil && w.writtenFileBytes-w.writebackBytes >= valuelogWritebackStrideBytes {
 		w.writebackBytes = w.writtenFileBytes
 		_ = stableio.BeginWriteback(w.f, uint64(w.writtenFileBytes))
@@ -390,6 +409,10 @@ func (w *Writer) flushNoTrim() error {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
+		if w.size > w.writtenFileBytes {
+			w.writtenFileBytes = w.size
+		}
+		w.notifyFlushedFileSize(w.writtenFileBytes)
 	}
 	return nil
 }
@@ -1304,6 +1327,8 @@ func (w *Writer) RotateToWithSync(path string, fileID uint32, syncCurrent bool) 
 	w.pendingStableSuccessor = nil
 	w.bw = nil
 	w.size, w.fileID = info.Size(), fileID
+	w.writtenFileBytes = w.size
+	w.writebackBytes = w.size
 	w.appendMax = defaultBufferSize
 	w.appendBuf = w.appendBuf[:0]
 	w.closeMu.Lock()

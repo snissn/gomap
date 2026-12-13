@@ -265,12 +265,24 @@ func openFile(path string, id uint32, dictLookup DictLookup, templateLookup Temp
 	return vf, nil
 }
 
+func atomicMaxInt64(dst *atomic.Int64, val int64) {
+	for {
+		cur := dst.Load()
+		if cur >= val {
+			return
+		}
+		if dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
 func (f *File) noteVerifiedFileSize(size int64) {
 	if f == nil || size <= 0 {
 		return
 	}
-	f.fileSize.Store(size)
-	f.verifiedFileSize.Store(size)
+	atomicMaxInt64(&f.fileSize, size)
+	atomicMaxInt64(&f.verifiedFileSize, size)
 }
 
 var (
@@ -1702,32 +1714,34 @@ type Manager struct {
 
 	refreshScans atomic.Uint64
 
-	disableReadChecksum         bool
-	dictLookup                  DictLookup
-	cipher                      *crypto.FrameCipher
-	templateLookup              TemplateLookup
-	templateDecodeOpts          templ.DecodeOptions
-	templateDefCache            *templateDefCache
-	groupedFrameCacheEntries    int
-	groupedFrameCacheMaxRaw     int
-	groupedFrameCacheMaxBytes   int64
-	groupedFrameCacheBudget     *groupedFrameCacheBudget
-	groupedFrameEvictCursor     atomic.Uint64
-	groupedFramePeersMu         sync.RWMutex
-	groupedFramePeers           []*Manager
-	groupedFrameBudgetOwner     *Manager
-	currentWritableMmap         atomic.Bool
-	skipCurrentLeafMmapCache    atomic.Bool
-	currentWritableReadBarrier  atomic.Value
-	stableResourcePins          *rootpublication.IdentityPinRegistry
-	retiredCount                int                   // tracked zombies; protected by mu
-	retirementParents           *retirementParentPool // lazy cold ownership, protected by mu
-	recoveredStableDeleteDirs   map[string]bool
-	stableDeleteRecoveryEnabled bool
-	deferredDeletionSync        func(dir string, resource durabilitycut.Resource) error
-	onSegmentRetiredMu          sync.Mutex
-	onSegmentRetired            func(fileID uint32)
-	onRetiredBorrowReleased     func(fileID uint32)
+	disableReadChecksum              bool
+	dictLookup                       DictLookup
+	cipher                           *crypto.FrameCipher
+	templateLookup                   TemplateLookup
+	templateDecodeOpts               templ.DecodeOptions
+	templateDefCache                 *templateDefCache
+	groupedFrameCacheEntries         int
+	groupedFrameCacheMaxRaw          int
+	groupedFrameCacheMaxBytes        int64
+	groupedFrameCacheBudget          *groupedFrameCacheBudget
+	groupedFrameEvictCursor          atomic.Uint64
+	groupedFramePeersMu              sync.RWMutex
+	groupedFramePeers                []*Manager
+	groupedFrameBudgetOwner          *Manager
+	currentWritableMmap              atomic.Bool
+	currentWritableLeafReserveBytes  atomic.Int64
+	currentWritableValueReserveBytes atomic.Int64
+	skipCurrentLeafMmapCache         atomic.Bool
+	currentWritableReadBarrier       atomic.Value
+	stableResourcePins               *rootpublication.IdentityPinRegistry
+	retiredCount                     int                   // tracked zombies; protected by mu
+	retirementParents                *retirementParentPool // lazy cold ownership, protected by mu
+	recoveredStableDeleteDirs        map[string]bool
+	stableDeleteRecoveryEnabled      bool
+	deferredDeletionSync             func(dir string, resource durabilitycut.Resource) error
+	onSegmentRetiredMu               sync.Mutex
+	onSegmentRetired                 func(fileID uint32)
+	onRetiredBorrowReleased          func(fileID uint32)
 }
 
 // PreparedReadProfile reports the configuration that bounds value-log reads
@@ -1943,6 +1957,21 @@ func (m *Manager) SetCurrentWritableMmapEnabled(enabled bool) {
 	m.currentWritableMmap.Store(enabled)
 }
 
+// NoteFlushedFileSize records the monotonic kernel-written byte frontier for
+// fileID so active-segment mmap readers can verify end <= verifiedFileSize in
+// a single atomic load without calling Stat().
+func (m *Manager) NoteFlushedFileSize(fileID uint32, size int64) {
+	if m == nil || fileID == 0 || size <= 0 {
+		return
+	}
+	m.mu.RLock()
+	f := m.files[fileID]
+	m.mu.RUnlock()
+	if f != nil {
+		f.noteVerifiedFileSize(size)
+	}
+}
+
 // SetSkipCurrentMappedLeafFrameCache skips decoded frame admission on mapped
 // reads of current leaf segments when the caller already caches decoded pages.
 func (m *Manager) SetSkipCurrentMappedLeafFrameCache(skip bool) {
@@ -1998,6 +2027,16 @@ func (m *Manager) SetCurrentWritableReadBarrierWithSize(fn func(fileID uint32) (
 		return
 	}
 	m.currentWritableReadBarrier.Store(fn)
+	// Installing a new read barrier invalidates any prior verifiedFileSize fast
+	// path on currently writable segments so subsequent reads consult the new
+	// barrier before trusting cached flush frontiers.
+	m.mu.RLock()
+	for _, f := range m.files {
+		if f != nil && f.currentWritable.Load() {
+			f.verifiedFileSize.Store(0)
+		}
+	}
+	m.mu.RUnlock()
 }
 
 func (m *Manager) currentWritableBarrier() func(uint32) (int64, error) {
@@ -2781,6 +2820,9 @@ func (m *Manager) PromoteCurrentWritableReplacing(fileID, previousFileID uint32)
 	}
 	f.currentWritable.Store(true)
 	m.currentWritableByLane[key] = fileID
+	if f.currentWritablePersistentMmapEnabled() {
+		f.reserveCurrentWritableMmapLocked()
+	}
 	return nil
 }
 
@@ -3716,6 +3758,32 @@ func (m *Manager) SealedMapDeniedByReasonStats() (countCap uint64, bytesCap uint
 	return countCap, bytesCap
 }
 
+func effectiveMappedFileBytes(f *File, data []byte) uint64 {
+	if len(data) == 0 {
+		return 0
+	}
+	mapped := uint64(len(data))
+	if f == nil {
+		return mapped
+	}
+	actual := f.fileSize.Load()
+	if verified := f.verifiedFileSize.Load(); verified > actual {
+		actual = verified
+	}
+	if actual <= 0 && f.File != nil {
+		if info, err := f.File.Stat(); err == nil {
+			if sz := info.Size(); sz > 0 {
+				f.noteVerifiedFileSize(sz)
+				actual = sz
+			}
+		}
+	}
+	if actual > 0 && uint64(actual) < mapped {
+		return uint64(actual)
+	}
+	return mapped
+}
+
 func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (bool, sealedLazyMmapDenyReason) {
 	if m == nil || target == nil {
 		return false, sealedLazyMmapDenyCountCap
@@ -3735,6 +3803,30 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 	}
 	targetData, _ := target.mmapData.Load().([]byte)
 	targetMapped := len(targetData) > 0
+	targetEffectiveCurrent := effectiveMappedFileBytes(target, targetData)
+
+	var targetBytes uint64
+	if maxBytes > 0 {
+		if targetSize > 0 {
+			targetBytes = uint64(targetSize)
+		}
+		if targetBytes == 0 {
+			if known := target.fileSize.Load(); known > 0 {
+				targetBytes = uint64(known)
+			} else if target.File != nil {
+				if info, err := target.File.Stat(); err == nil {
+					if sz := info.Size(); sz > 0 {
+						targetBytes = uint64(sz)
+						target.noteVerifiedFileSize(sz)
+					}
+				}
+			}
+		}
+		if targetBytes > uint64(maxBytes) {
+			return false, sealedLazyMmapDenyBytesCap
+		}
+	}
+
 	mappedSealed := 0
 	var mappedSealedBytes uint64
 	for _, f := range m.files {
@@ -3747,43 +3839,82 @@ func (m *Manager) allowSealedLazyMmapLocked(target *File, targetSize int64) (boo
 		data, _ := f.mmapData.Load().([]byte)
 		if len(data) > 0 {
 			mappedSealed++
-			mappedSealedBytes += uint64(len(data))
-			if !targetMapped && mappedSealed >= maxSegments {
-				return false, sealedLazyMmapDenyCountCap
-			}
+			mappedSealedBytes += effectiveMappedFileBytes(f, data)
 		}
 	}
-	if maxBytes > 0 {
-		targetBytes := uint64(targetSize)
-		if targetBytes == 0 {
-			if known := target.fileSize.Load(); known > 0 {
-				targetBytes = uint64(known)
-			} else if info, err := target.File.Stat(); err == nil {
-				if sz := info.Size(); sz > 0 {
-					targetBytes = uint64(sz)
-					target.noteVerifiedFileSize(sz)
-				}
-			}
+
+	needEvict := func() (bool, sealedLazyMmapDenyReason) {
+		if !targetMapped && mappedSealed >= maxSegments {
+			return true, sealedLazyMmapDenyCountCap
 		}
-		if targetBytes > 0 {
+		if maxBytes > 0 && targetBytes > 0 {
 			limit := uint64(maxBytes)
 			if targetMapped {
-				currentBytes := uint64(len(targetData))
-				if targetBytes > currentBytes {
+				if targetBytes > targetEffectiveCurrent {
 					projected := targetBytes
-					if mappedSealedBytes > currentBytes {
-						projected += mappedSealedBytes - currentBytes
+					if mappedSealedBytes > targetEffectiveCurrent {
+						projected += mappedSealedBytes - targetEffectiveCurrent
 					}
 					if projected > limit {
-						return false, sealedLazyMmapDenyBytesCap
+						return true, sealedLazyMmapDenyBytesCap
 					}
 				}
 			} else if mappedSealedBytes+targetBytes > limit {
-				return false, sealedLazyMmapDenyBytesCap
+				return true, sealedLazyMmapDenyBytesCap
 			}
 		}
+		return false, sealedLazyMmapDenyNone
 	}
-	return true, sealedLazyMmapDenyNone
+
+	for {
+		over, reason := needEvict()
+		if !over {
+			return true, sealedLazyMmapDenyNone
+		}
+		// Pick the coldest mapped sealed segment in the same class (lowest hit
+		// count, tie-breaking by lowest file ID) that can still be retired.
+		var victim *File
+		var victimHits uint64
+		var victimBytes uint64
+		for _, f := range m.files {
+			if f == nil || f == target || f.currentWritable.Load() {
+				continue
+			}
+			if isLeafLogFileID(f.ID) != targetIsLeaf {
+				continue
+			}
+			data, _ := f.mmapData.Load().([]byte)
+			if len(data) == 0 {
+				continue
+			}
+			if deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
+				continue
+			}
+			hits := f.totalMmapReadHits()
+			if victim == nil || hits < victimHits || (hits == victimHits && f.ID < victim.ID) {
+				victim = f
+				victimHits = hits
+				victimBytes = effectiveMappedFileBytes(f, data)
+			}
+		}
+		if victim == nil {
+			return false, reason
+		}
+		victim.remapMu.Lock()
+		retired := victim.retirePersistentMmapToDeadLocked()
+		victim.remapMu.Unlock()
+		if !retired {
+			return false, reason
+		}
+		if mappedSealed > 0 {
+			mappedSealed--
+		}
+		if mappedSealedBytes >= victimBytes {
+			mappedSealedBytes -= victimBytes
+		} else {
+			mappedSealedBytes = 0
+		}
+	}
 }
 
 func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint32) bool {
@@ -3816,7 +3947,7 @@ func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint
 			continue
 		}
 		mappedSealed++
-		mappedSealedBytes += uint64(len(data))
+		mappedSealedBytes += effectiveMappedFileBytes(f, data)
 	}
 	projectedMappedSealed := mappedSealed
 	if targetMapped {
@@ -3826,23 +3957,16 @@ func (m *Manager) allowDemotedCurrentMmapLocked(target *File, nextCurrentID uint
 		return false
 	}
 	if maxBytes > 0 {
-		targetBytes := uint64(len(targetData))
-		if known := target.fileSize.Load(); known > int64(targetBytes) {
-			targetBytes = uint64(known)
-		} else if target.File != nil {
+		if target.File != nil {
 			if info, err := target.File.Stat(); err == nil {
-				if sz := info.Size(); sz > int64(targetBytes) {
-					targetBytes = uint64(sz)
+				if sz := info.Size(); sz > 0 {
 					target.noteVerifiedFileSize(sz)
 				}
 			}
 		}
+		targetBytes := effectiveMappedFileBytes(target, targetData)
 		limit := uint64(maxBytes)
-		if targetMapped {
-			if mappedSealedBytes+targetBytes > limit {
-				return false
-			}
-		} else if mappedSealedBytes+targetBytes > limit {
+		if mappedSealedBytes+targetBytes > limit {
 			return false
 		}
 	}
