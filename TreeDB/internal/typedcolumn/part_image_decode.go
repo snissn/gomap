@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -2423,7 +2424,7 @@ func (i ColumnPartImage) DictionaryEntriesForColumnInto(target string, scratch [
 	case 0:
 		entries, found, err = decodeRawDictionarySectionForColumn(dictionaryBytes, target)
 	case EncodingDictionaryDense:
-		entries, found, err = decodeDenseDictionarySectionForColumn(dictionaryBytes, target)
+		entries, nextScratch, found, err = decodeDenseDictionarySectionForColumnInto(dictionaryBytes, target, nextScratch)
 	default:
 		return nil, nextScratch, false, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
 	}
@@ -2482,51 +2483,77 @@ func decodeRawDictionarySectionForColumn(dictionaryBytes []byte, target string) 
 }
 
 func decodeDenseDictionarySectionForColumn(dictionaryBytes []byte, target string) ([]dictCodeValue, bool, error) {
+	entries, _, found, err := decodeDenseDictionarySectionForColumnInto(dictionaryBytes, target, nil)
+	return entries, found, err
+}
+
+func decodeDenseDictionarySectionForColumnInto(dictionaryBytes []byte, target string, scratch []byte) ([]dictCodeValue, []byte, bool, error) {
 	dec := columnPartImageDecoder{data: dictionaryBytes}
 	magic, err := dec.u32()
 	if err != nil {
-		return nil, false, err
+		return nil, scratch, false, err
 	}
 	if magic != dictionaryDenseMagic {
-		return nil, false, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
+		return nil, scratch, false, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
 	}
 	version, err := dec.u16()
 	if err != nil {
-		return nil, false, err
+		return nil, scratch, false, err
 	}
-	if version != dictionaryDenseVersion {
-		return nil, false, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
+	if version != dictionaryDenseVersion && version != dictionaryIndexedVersion {
+		return nil, scratch, false, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
 	}
 	if reserved, err := dec.u16(); err != nil {
-		return nil, false, err
+		return nil, scratch, false, err
 	} else if reserved != 0 {
-		return nil, false, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
+		return nil, scratch, false, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
 	}
 	count, err := dec.u32()
 	if err != nil {
-		return nil, false, err
+		return nil, scratch, false, err
+	}
+	if version == dictionaryIndexedVersion {
+		table, err := parseIndexedDictionaryTable(dictionaryBytes, &dec, count)
+		if err != nil {
+			return nil, scratch, false, err
+		}
+		for _, col := range table {
+			if col.name != target {
+				continue
+			}
+			blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
+			if err != nil {
+				return nil, nextScratch, false, err
+			}
+			entries, err := decodeIndexedDictionaryColumnCodeValues(blockBytes, col.entryCount, col.flags&dictionaryIndexedFlagDense != 0)
+			if err != nil {
+				return nil, nextScratch, false, err
+			}
+			return entries, nextScratch, true, nil
+		}
+		return nil, scratch, false, nil
 	}
 	total, err := dec.boundedCount(count, 8, "dictionaries")
 	if err != nil {
-		return nil, false, err
+		return nil, scratch, false, err
 	}
 	for idx := 0; idx < total; idx++ {
 		name, err := dec.str()
 		if err != nil {
-			return nil, false, err
+			return nil, scratch, false, err
 		}
 		entryCount, err := dec.u32()
 		if err != nil {
-			return nil, false, err
+			return nil, scratch, false, err
 		}
 		entries, err := dec.boundedCount(entryCount, 4, "dictionary entries")
 		if err != nil {
-			return nil, false, err
+			return nil, scratch, false, err
 		}
 		if name != target {
 			for j := 0; j < entries; j++ {
 				if err := dec.skipStr(); err != nil {
-					return nil, false, err
+					return nil, scratch, false, err
 				}
 			}
 			continue
@@ -2535,13 +2562,13 @@ func decodeDenseDictionarySectionForColumn(dictionaryBytes []byte, target string
 		for j := 0; j < entries; j++ {
 			value, err := dec.str()
 			if err != nil {
-				return nil, false, err
+				return nil, scratch, false, err
 			}
 			out[j] = dictCodeValue{code: int64(j), value: value}
 		}
-		return out, true, nil
+		return out, scratch, true, nil
 	}
-	return nil, false, nil
+	return nil, scratch, false, nil
 }
 
 type DictionaryDecodeMode struct {
@@ -2805,7 +2832,7 @@ func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map
 	if err != nil {
 		return nil, err
 	}
-	if version != dictionaryDenseVersion {
+	if version != dictionaryDenseVersion && version != dictionaryIndexedVersion {
 		return nil, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
 	}
 	if reserved, err := dec.u16(); err != nil {
@@ -2816,6 +2843,9 @@ func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map
 	count, err := dec.u32()
 	if err != nil {
 		return nil, err
+	}
+	if version == dictionaryIndexedVersion {
+		return lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes, &dec, count, codes, lowCardinality)
 	}
 	total, err := dec.boundedCount(count, 8, "dictionaries")
 	if err != nil {
@@ -3132,7 +3162,7 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 	if err != nil {
 		return DecodedDictionaries{}, err
 	}
-	if version != dictionaryDenseVersion {
+	if version != dictionaryDenseVersion && version != dictionaryIndexedVersion {
 		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
 	}
 	if reserved, err := dec.u16(); err != nil {
@@ -3143,6 +3173,9 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 	count, err := dec.u32()
 	if err != nil {
 		return DecodedDictionaries{}, err
+	}
+	if version == dictionaryIndexedVersion {
+		return decodeIndexedDictionarySectionForModes(dictionaryBytes, &dec, count, modes, lowCardinality)
 	}
 	total, err := dec.boundedCount(count, 8, "dictionaries")
 	if err != nil {
@@ -3372,7 +3405,7 @@ func decodeDenseDictionarySection(dictionaryBytes []byte) (map[string]map[string
 	if err != nil {
 		return nil, err
 	}
-	if version != dictionaryDenseVersion {
+	if version != dictionaryDenseVersion && version != dictionaryIndexedVersion {
 		return nil, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
 	}
 	if reserved, err := dec.u16(); err != nil {
@@ -3383,6 +3416,9 @@ func decodeDenseDictionarySection(dictionaryBytes []byte) (map[string]map[string
 	count, err := dec.u32()
 	if err != nil {
 		return nil, err
+	}
+	if version == dictionaryIndexedVersion {
+		return decodeIndexedDictionarySection(dictionaryBytes, &dec, count)
 	}
 	total, err := dec.boundedCount(count, 8, "dictionaries")
 	if err != nil {
@@ -3420,6 +3456,645 @@ func decodeDenseDictionarySection(dictionaryBytes []byte) (map[string]map[string
 	}
 	if err := dec.finish(); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+var (
+	indexedDictionaryBlocksDecoded        atomic.Int64
+	indexedDictionaryDecompressedRawBytes atomic.Int64
+)
+
+type indexedDictionaryColumnEntry struct {
+	name          string
+	entryCount    int
+	flags         uint16
+	codec         Compression
+	offset        int
+	compressedLen int
+	rawLen        int
+}
+
+func uint64ToNonNegativeInt(value uint64, label string) (int, error) {
+	if value > uint64(math.MaxInt) {
+		return 0, fmt.Errorf("typedcolumn: %s=%d exceeds host int", label, value)
+	}
+	return int(value), nil
+}
+
+func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32) ([]indexedDictionaryColumnEntry, error) {
+	total, err := dec.boundedCount(count, dictionaryIndexedMinEntryBytes, "indexed dictionaries")
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]indexedDictionaryColumnEntry, 0, total)
+	seenNames := make(map[string]struct{}, total)
+	for idx := 0; idx < total; idx++ {
+		name, err := dec.str()
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seenNames[name]; exists {
+			return nil, fmt.Errorf("typedcolumn: duplicate dictionary %s", name)
+		}
+		seenNames[name] = struct{}{}
+		entryCountU32, err := dec.u32()
+		if err != nil {
+			return nil, err
+		}
+		entryCount, err := dec.countToInt(entryCountU32, "dictionary entries")
+		if err != nil {
+			return nil, err
+		}
+		flags, err := dec.u16()
+		if err != nil {
+			return nil, err
+		}
+		if flags&^dictionaryIndexedFlagDense != 0 {
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s unsupported flags=0x%x", name, flags)
+		}
+		codecU16, err := dec.u16()
+		if err != nil {
+			return nil, err
+		}
+		if codecU16 > math.MaxUint8 {
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s compression code=%d is unsupported", name, codecU16)
+		}
+		codec := Compression(codecU16)
+		switch codec {
+		case CompressionNone, CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ:
+		default:
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s compression=%s is unsupported", name, codec)
+		}
+		offsetU64, err := dec.u64()
+		if err != nil {
+			return nil, err
+		}
+		offset, err := uint64ToNonNegativeInt(offsetU64, "indexed dictionary offset")
+		if err != nil {
+			return nil, err
+		}
+		compressedLenU64, err := dec.u64()
+		if err != nil {
+			return nil, err
+		}
+		compressedLen, err := uint64ToNonNegativeInt(compressedLenU64, "indexed dictionary compressed length")
+		if err != nil {
+			return nil, err
+		}
+		rawLenU64, err := dec.u64()
+		if err != nil {
+			return nil, err
+		}
+		rawLen, err := uint64ToNonNegativeInt(rawLenU64, "indexed dictionary raw length")
+		if err != nil {
+			return nil, err
+		}
+		if codec == CompressionNone {
+			if compressedLen != rawLen {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s uncompressed length=%d raw=%d mismatch", name, compressedLen, rawLen)
+			}
+		} else {
+			if compressedLen == 0 || rawLen == 0 {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s compressed/raw length=(%d,%d) is invalid", name, compressedLen, rawLen)
+			}
+			if rawLen > maxCompressedDictionarySectionRawBytes {
+				return nil, fmt.Errorf("typedcolumn: indexed dictionary %s raw bytes=%d exceeds max=%d", name, rawLen, maxCompressedDictionarySectionRawBytes)
+			}
+		}
+		minEntryBytes := uint64(12)
+		if flags&dictionaryIndexedFlagDense != 0 {
+			minEntryBytes = 4
+		}
+		if uint64(entryCount)*minEntryBytes > uint64(rawLen) {
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s entry count=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+		}
+		entries = append(entries, indexedDictionaryColumnEntry{
+			name:          name,
+			entryCount:    entryCount,
+			flags:         flags,
+			codec:         codec,
+			offset:        offset,
+			compressedLen: compressedLen,
+			rawLen:        rawLen,
+		})
+	}
+	expectedOffset := dec.offset
+	for _, entry := range entries {
+		if entry.offset != expectedOffset {
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s offset=%d want %d", entry.name, entry.offset, expectedOffset)
+		}
+		if entry.compressedLen > len(dictionaryBytes)-expectedOffset {
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s offset=%d len=%d exceeds section bytes=%d", entry.name, entry.offset, entry.compressedLen, len(dictionaryBytes))
+		}
+		expectedOffset += entry.compressedLen
+	}
+	if expectedOffset != len(dictionaryBytes) {
+		return nil, fmt.Errorf("typedcolumn: indexed dictionary trailing section bytes=%d", len(dictionaryBytes)-expectedOffset)
+	}
+	return entries, nil
+}
+
+func decompressDictionaryColumnBlockInto(name string, payload []byte, codec Compression, rawLen int, scratch []byte) ([]byte, []byte, error) {
+	if rawLen == 0 {
+		if codec != CompressionNone || len(payload) != 0 {
+			return nil, scratch, fmt.Errorf("typedcolumn: dictionary column %s empty block has codec=%s len=%d", name, codec, len(payload))
+		}
+		return nil, scratch, nil
+	}
+	if codec == CompressionNone {
+		if len(payload) != rawLen {
+			return nil, scratch, fmt.Errorf("typedcolumn: dictionary column %s bytes=%d want raw bytes=%d", name, len(payload), rawLen)
+		}
+		indexedDictionaryBlocksDecoded.Add(1)
+		return payload, scratch, nil
+	}
+	if rawLen < 0 || rawLen > maxCompressedDictionarySectionRawBytes {
+		return nil, scratch, fmt.Errorf("typedcolumn: dictionary column %s compressed raw bytes=%d invalid or exceeds max=%d", name, rawLen, maxCompressedDictionarySectionRawBytes)
+	}
+	indexedDictionaryBlocksDecoded.Add(1)
+	indexedDictionaryDecompressedRawBytes.Add(int64(rawLen))
+	if codec == CompressionZSTD {
+		out, err := decodeZstdPayload("dictionary column "+name, payload, rawLen, scratch)
+		if err != nil {
+			return nil, scratch, err
+		}
+		nextScratch := scratch
+		if cap(out) <= zstdDecoderRingMaxMemory {
+			nextScratch = out[:0]
+		}
+		return out, nextScratch, nil
+	}
+	blockSection := ColumnPartImageSection{
+		Kind:        ColumnPartImageSectionDictionaries,
+		Compression: codec,
+		Length:      len(payload),
+		RawBytes:    rawLen,
+	}
+	out, err := sectionPayloadBytesWithKnownRawLength(blockSection, payload, rawLen, maxCompressedDictionarySectionRawBytes, "dictionary column "+name)
+	return out, scratch, err
+}
+
+func decodeIndexedDictionaryColumnCodeValues(blockBytes []byte, entries int, dense bool) ([]dictCodeValue, error) {
+	dec := columnPartImageDecoder{data: blockBytes}
+	out := make([]dictCodeValue, entries)
+	if dense {
+		for j := 0; j < entries; j++ {
+			value, err := dec.str()
+			if err != nil {
+				return nil, err
+			}
+			out[j] = dictCodeValue{code: int64(j), value: value}
+		}
+	} else {
+		for j := 0; j < entries; j++ {
+			code, err := dec.i64()
+			if err != nil {
+				return nil, err
+			}
+			value, err := dec.str()
+			if err != nil {
+				return nil, err
+			}
+			out[j] = dictCodeValue{code: code, value: value}
+		}
+	}
+	if err := dec.finish(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func decodeIndexedDictionarySection(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32) (map[string]map[string]int64, error) {
+	table, err := parseIndexedDictionaryTable(dictionaryBytes, dec, count)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]map[string]int64, len(table))
+	var scratch []byte
+	for _, col := range table {
+		blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
+		scratch = nextScratch
+		if err != nil {
+			return nil, err
+		}
+		blockDec := columnPartImageDecoder{data: blockBytes}
+		values := make(map[string]int64, col.entryCount)
+		if col.flags&dictionaryIndexedFlagDense != 0 {
+			for j := 0; j < col.entryCount; j++ {
+				value, err := blockDec.str()
+				if err != nil {
+					return nil, err
+				}
+				if _, exists := values[value]; exists {
+					return nil, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, col.name)
+				}
+				values[value] = int64(j)
+			}
+		} else {
+			seenDense := make([]bool, col.entryCount)
+			denseValues := make([]string, col.entryCount)
+			var seenSparse map[int64]string
+			for j := 0; j < col.entryCount; j++ {
+				code, err := blockDec.i64()
+				if err != nil {
+					return nil, err
+				}
+				value, err := blockDec.str()
+				if err != nil {
+					return nil, err
+				}
+				if _, exists := values[value]; exists {
+					return nil, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, col.name)
+				}
+				if code >= 0 && int64(col.entryCount) > code {
+					codeIdx := int(code)
+					if seenDense[codeIdx] {
+						return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, col.name, denseValues[codeIdx], value)
+					}
+					seenDense[codeIdx] = true
+					denseValues[codeIdx] = value
+				} else {
+					if seenSparse == nil {
+						seenSparse = make(map[int64]string)
+					}
+					if prev, exists := seenSparse[code]; exists {
+						return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, col.name, prev, value)
+					}
+					seenSparse[code] = value
+				}
+				values[value] = code
+			}
+		}
+		if err := blockDec.finish(); err != nil {
+			return nil, err
+		}
+		out[col.name] = values
+	}
+	return out, nil
+}
+
+func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32, modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
+	table, err := parseIndexedDictionaryTable(dictionaryBytes, dec, count)
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	seenNames := make(map[string]struct{}, len(table))
+	for _, col := range table {
+		seenNames[col.name] = struct{}{}
+		if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
+		}
+	}
+	for name := range lowCardinality {
+		if _, ok := seenNames[name]; !ok {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary for low-cardinality column %s", name)
+		}
+	}
+	out := DecodedDictionaries{
+		Forward:      make(map[string]map[string]int64),
+		Reverse:      make(map[string]map[int64]string),
+		ValuesByCode: make(map[string][]string),
+	}
+	var scratch []byte
+	for _, col := range table {
+		mode := dictionaryDecodeModeFor(modes, col.name)
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+			continue
+		}
+		blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
+		scratch = nextScratch
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		cardinality, isLowCard := lowCardinality[col.name]
+		if col.flags&dictionaryIndexedFlagDense != 0 {
+			if err := decodeIndexedDenseColumnBlockForMode(col.name, blockBytes, col.entryCount, mode, &out); err != nil {
+				return DecodedDictionaries{}, err
+			}
+		} else {
+			if err := decodeIndexedRawColumnBlockForMode(col.name, blockBytes, col.entryCount, isLowCard, cardinality, mode, &out); err != nil {
+				return DecodedDictionaries{}, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
+	dec := columnPartImageDecoder{data: blockBytes}
+	totalStrBytes := 0
+	for j := 0; j < entries; j++ {
+		rawStr, err := dec.strBytes()
+		if err != nil {
+			return err
+		}
+		totalStrBytes += len(rawStr)
+	}
+	if err := dec.finish(); err != nil {
+		return err
+	}
+	var arena []byte
+	if totalStrBytes > 0 {
+		arena = make([]byte, totalStrBytes)
+	}
+	var values map[string]int64
+	if mode.Forward {
+		values = make(map[string]int64, entries)
+	}
+	var reverse map[int64]string
+	if mode.Reverse {
+		reverse = make(map[int64]string, entries)
+	}
+	var valuesByCode []string
+	if mode.ValuesByCode {
+		valuesByCode = make([]string, entries)
+	}
+	pos := 0
+	scan := columnPartImageDecoder{data: blockBytes}
+	for j := 0; j < entries; j++ {
+		rawStr, _ := scan.strBytes()
+		var value string
+		if len(rawStr) > 0 {
+			copy(arena[pos:pos+len(rawStr)], rawStr)
+			value = unsafe.String(&arena[pos], len(rawStr))
+			pos += len(rawStr)
+		}
+		if mode.Forward {
+			if _, exists := values[value]; exists {
+				return fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
+			}
+			values[value] = int64(j)
+		}
+		if reverse != nil {
+			reverse[int64(j)] = value
+		}
+		if valuesByCode != nil {
+			valuesByCode[j] = value
+		}
+	}
+	if mode.Forward {
+		out.Forward[name] = values
+	}
+	if mode.Reverse {
+		out.Reverse[name] = reverse
+	}
+	if mode.ValuesByCode {
+		out.ValuesByCode[name] = valuesByCode
+	}
+	return nil
+}
+
+func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries int, isLowCard bool, cardinality uint32, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
+	dec := columnPartImageDecoder{data: blockBytes}
+	if !mode.Forward && !mode.Reverse && mode.ValuesByCode {
+		targetCard := entries
+		if isLowCard {
+			targetCard = int(cardinality)
+		}
+		totalStrBytes := 0
+		inOrder := true
+		for j := 0; j < entries; j++ {
+			code, err := dec.i64()
+			if err != nil {
+				return err
+			}
+			if code < 0 || uint64(code) >= uint64(targetCard) {
+				return fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, code, targetCard)
+			}
+			if code != int64(j) {
+				inOrder = false
+			}
+			rawStr, err := dec.strBytes()
+			if err != nil {
+				return err
+			}
+			totalStrBytes += len(rawStr)
+		}
+		if err := dec.finish(); err != nil {
+			return err
+		}
+		valuesByCode := make([]string, targetCard)
+		var arena []byte
+		if totalStrBytes > 0 {
+			arena = make([]byte, totalStrBytes)
+		}
+		var seen []bool
+		if !inOrder {
+			seen = make([]bool, targetCard)
+		}
+		pos := 0
+		scan := columnPartImageDecoder{data: blockBytes}
+		for j := 0; j < entries; j++ {
+			code, _ := scan.i64()
+			rawStr, _ := scan.strBytes()
+			codeIdx := int(code)
+			if !inOrder {
+				if seen[codeIdx] {
+					return fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, name)
+				}
+				seen[codeIdx] = true
+			}
+			if len(rawStr) == 0 {
+				valuesByCode[codeIdx] = ""
+			} else {
+				copy(arena[pos:pos+len(rawStr)], rawStr)
+				valuesByCode[codeIdx] = unsafe.String(&arena[pos], len(rawStr))
+				pos += len(rawStr)
+			}
+		}
+		out.ValuesByCode[name] = valuesByCode
+		return nil
+	}
+	totalStrBytes := 0
+	for j := 0; j < entries; j++ {
+		if _, err := dec.i64(); err != nil {
+			return err
+		}
+		rawStr, err := dec.strBytes()
+		if err != nil {
+			return err
+		}
+		totalStrBytes += len(rawStr)
+	}
+	if err := dec.finish(); err != nil {
+		return err
+	}
+	var arena []byte
+	if totalStrBytes > 0 {
+		arena = make([]byte, totalStrBytes)
+	}
+	var values map[string]int64
+	if mode.Forward {
+		values = make(map[string]int64, entries)
+	}
+	var reverse map[int64]string
+	if mode.Reverse {
+		reverse = make(map[int64]string, entries)
+	}
+	var valuesByCode []string
+	if mode.ValuesByCode {
+		valuesByCode = make([]string, entries)
+	}
+	seenDense := make([]bool, entries)
+	var denseValues []string
+	if !mode.Reverse && valuesByCode == nil {
+		denseValues = make([]string, entries)
+	}
+	var seenSparse map[int64]string
+	pos := 0
+	scan := columnPartImageDecoder{data: blockBytes}
+	for j := 0; j < entries; j++ {
+		code, _ := scan.i64()
+		rawStr, _ := scan.strBytes()
+		var value string
+		if len(rawStr) > 0 {
+			copy(arena[pos:pos+len(rawStr)], rawStr)
+			value = unsafe.String(&arena[pos], len(rawStr))
+			pos += len(rawStr)
+		}
+		if isLowCard && (code < 0 || uint64(code) >= uint64(cardinality)) {
+			return fmt.Errorf("typedcolumn: dictionary %s value %q code %d outside cardinality %d", name, value, code, cardinality)
+		}
+		if mode.Forward {
+			if _, exists := values[value]; exists {
+				return fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
+			}
+			values[value] = code
+		}
+		if code >= 0 && int64(entries) > code {
+			codeIdx := int(code)
+			if seenDense[codeIdx] {
+				prev := ""
+				if valuesByCode != nil {
+					prev = valuesByCode[codeIdx]
+				} else if denseValues != nil {
+					prev = denseValues[codeIdx]
+				} else if reverse != nil {
+					prev = reverse[code]
+				}
+				return fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, prev, value)
+			}
+			seenDense[codeIdx] = true
+			if valuesByCode != nil {
+				valuesByCode[codeIdx] = value
+			} else if denseValues != nil {
+				denseValues[codeIdx] = value
+			}
+		} else {
+			if mode.ValuesByCode {
+				return fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, code, entries)
+			}
+			if seenSparse == nil {
+				seenSparse = make(map[int64]string)
+			}
+			if prev, exists := seenSparse[code]; exists {
+				return fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, prev, value)
+			}
+			seenSparse[code] = value
+		}
+		if reverse != nil {
+			reverse[code] = value
+		}
+	}
+	if isLowCard {
+		for code := 0; code < int(cardinality); code++ {
+			if !seenDense[code] {
+				return fmt.Errorf("typedcolumn: missing dictionary code %d in %s", code, name)
+			}
+		}
+	}
+	if mode.Forward {
+		out.Forward[name] = values
+	}
+	if mode.Reverse {
+		out.Reverse[name] = reverse
+	}
+	if mode.ValuesByCode {
+		out.ValuesByCode[name] = valuesByCode
+	}
+	return nil
+}
+
+func lookupIndexedDictionarySectionValuesAtCodes(dictionaryBytes []byte, dec *columnPartImageDecoder, count uint32, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
+	table, err := parseIndexedDictionaryTable(dictionaryBytes, dec, count)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(codes))
+	var scratch []byte
+	for _, col := range table {
+		targetCode, needed := codes[col.name]
+		if !needed {
+			continue
+		}
+		if cardinality, isLowCard := lowCardinality[col.name]; isLowCard && uint64(col.entryCount) != uint64(cardinality) {
+			return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", col.name, col.entryCount, cardinality)
+		}
+		if col.flags&dictionaryIndexedFlagDense != 0 {
+			if targetCode < 0 || uint64(targetCode) >= uint64(col.entryCount) {
+				return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", col.name, targetCode, col.entryCount)
+			}
+		}
+		blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
+		scratch = nextScratch
+		if err != nil {
+			return nil, err
+		}
+		blockDec := columnPartImageDecoder{data: blockBytes}
+		if col.flags&dictionaryIndexedFlagDense != 0 {
+			targetIdx := int(targetCode)
+			for j := 0; j < targetIdx; j++ {
+				if _, err := blockDec.strBytes(); err != nil {
+					return nil, err
+				}
+			}
+			rawStr, err := blockDec.strBytes()
+			if err != nil {
+				return nil, err
+			}
+			out[col.name] = string(rawStr)
+			for j := targetIdx + 1; j < col.entryCount; j++ {
+				if _, err := blockDec.strBytes(); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			found := false
+			for j := 0; j < col.entryCount; j++ {
+				code, err := blockDec.i64()
+				if err != nil {
+					return nil, err
+				}
+				rawStr, err := blockDec.strBytes()
+				if err != nil {
+					return nil, err
+				}
+				if code == targetCode {
+					if found {
+						return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, col.name)
+					}
+					out[col.name] = string(rawStr)
+					found = true
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("typedcolumn: missing dictionary value for column %s code %d", col.name, targetCode)
+			}
+		}
+		if err := blockDec.finish(); err != nil {
+			return nil, err
+		}
+		if len(out) == len(codes) {
+			return out, nil
+		}
+	}
+	if len(out) != len(codes) {
+		for name := range codes {
+			if _, ok := out[name]; !ok {
+				return nil, fmt.Errorf("typedcolumn: missing dictionary for column %s", name)
+			}
+		}
 	}
 	return out, nil
 }
