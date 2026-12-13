@@ -14,6 +14,11 @@ import (
 )
 
 func TestHashSortedQuiescentArenaRelease_CheckpointTrimsHeap(t *testing.T) {
+	runtime.GC()
+	runtime.GC()
+	var beforeMS runtime.MemStats
+	runtime.ReadMemStats(&beforeMS)
+
 	dir := t.TempDir()
 	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
 	if err != nil {
@@ -103,14 +108,18 @@ func TestHashSortedQuiescentArenaRelease_CheckpointTrimsHeap(t *testing.T) {
 
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	t.Logf("post-checkpoint HeapAlloc=%.2fMiB HeapInuse=%.2fMiB", float64(ms.HeapAlloc)/(1<<20), float64(ms.HeapInuse)/(1<<20))
+	deltaBytes := int64(ms.HeapAlloc) - int64(beforeMS.HeapAlloc)
+	t.Logf("post-checkpoint HeapAlloc=%.2fMiB (before=%.2fMiB delta=%.2fMiB) HeapInuse=%.2fMiB",
+		float64(ms.HeapAlloc)/(1<<20), float64(beforeMS.HeapAlloc)/(1<<20), float64(deltaBytes)/(1<<20), float64(ms.HeapInuse)/(1<<20))
 
 	// With 16 shards and 32MiB FlushThreshold, untrimmed HashSorted shards
-	// retain tens of MiB even when empty. Assert tight bound after trim.
-	const maxRetainedHeapAlloc = 32 << 20 // 32 MiB generous upper bound for test process
-	if ms.HeapAlloc > maxRetainedHeapAlloc {
-		t.Fatalf("post-checkpoint HeapAlloc=%.2fMiB exceeds %dMiB; HashSorted mutable shards/pools were not trimmed",
-			float64(ms.HeapAlloc)/(1<<20), maxRetainedHeapAlloc>>20)
+	// retain tens of MiB even when empty. Assert tight bound on the heap delta
+	// relative to pre-test baseline so prior tests in the same package binary
+	// cannot cause false positives.
+	const maxRetainedHeapDelta = 32 << 20 // 32 MiB generous upper bound for test DB delta
+	if deltaBytes > maxRetainedHeapDelta {
+		t.Fatalf("post-checkpoint HeapAlloc delta=%.2fMiB (after=%.2fMiB before=%.2fMiB) exceeds %dMiB; HashSorted mutable shards/pools were not trimmed",
+			float64(deltaBytes)/(1<<20), float64(ms.HeapAlloc)/(1<<20), float64(beforeMS.HeapAlloc)/(1<<20), maxRetainedHeapDelta>>20)
 	}
 
 	// Verify previously written keys remain readable and post-trim writes succeed.
