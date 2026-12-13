@@ -66,8 +66,10 @@ type ProjectedColumnSlice struct {
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical
-// typedcolumn part. Buffers are owned by the worker and reused across batches;
-// callers must copy any bytes/strings retained past the callback return.
+// typedcolumn part. Buffers may be owned by the worker and reused across
+// batches or backed by read-only shared block-cache slices; callers must never
+// mutate any slice in batch and must copy any bytes/strings retained past the
+// callback return.
 type ProjectedColumnBatch struct {
 	Rows       int
 	Columns    []ProjectedColumnSlice
@@ -341,6 +343,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		DictionaryModes: dictModes,
 	}
 
+	blockCache := activeColumnBlockCache()
+	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
+
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(workerID int) {
@@ -357,6 +362,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var physScratch []byte
 			var docIDArena []byte
 			var docIDs [][]byte
+			var batchScratch typedColumnProjectedBatchScratch
 			scanDst := make(map[string][]int64, len(resolvedNames))
 			var scanColNames []string
 			batch := ProjectedColumnBatch{
@@ -382,7 +388,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				rawScratch = raw
 
-				parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, raw, opts.IncludeDocIDs && hasSortKey)
+				partKey, partCacheable := columnBlockPartKeyForRef(view.ColumnAssetRootDir, task.typedRef.Ref)
+				cacheable := allowBlockCache && partCacheable
+
+				parsed, err := typedColumnAdapterParseProjectedPartMetadataCached(adapterOpts, view.ColumnAssetRootDir, task.typedRef.Ref, raw, opts.IncludeDocIDs && hasSortKey, cacheable)
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return
@@ -399,7 +408,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 
 				if len(dictModes) > 0 {
-					if err := typedColumnAdapterDecodeProjectedPartDictionaries(&parsed, adapterOpts); err != nil {
+					if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, blockCache, partKey, cacheable); err != nil {
 						setErr(fmt.Errorf("collections: columnar scan dictionaries generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 						return
 					}
@@ -467,7 +476,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				// Decode typed columns before reading the physical TCS1 image for
 				// document IDs so ReadAt/Windows/remote-asset paths that reuse
 				// rc's internal scratch buffer cannot overwrite part's backing bytes.
-				decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, resolvedNames, resolvedFields, scanDst, &scanColNames, keepBlock, &batch)
+				decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithCache(part, resolvedNames, resolvedFields, scanDst, &scanColNames, keepBlock, &batch, blockCache, partKey, cacheable, &batchScratch)
 				if err != nil {
 					setErr(err)
 					return
