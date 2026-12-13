@@ -1264,9 +1264,6 @@ func (p *compiledFieldPredicate) matchBSONArrayElemStrRangeFast(arr []byte) (boo
 	if !ok {
 		return false, errors.New("collections: malformed BSON array")
 	}
-	if p.elemStrRangeEmpty {
-		return false, nil
-	}
 	for len(rem) > 0 {
 		if len(rem) < 2 {
 			return false, errors.New("collections: malformed BSON array")
@@ -1292,13 +1289,20 @@ func (p *compiledFieldPredicate) matchBSONArrayElemStrRangeFast(arr []byte) (boo
 			return false, errors.New("collections: malformed BSON array")
 		}
 		if t == bsoncore.TypeString {
-			s := string(valRem[4 : vlen-1])
-			okLo := !p.elemStrRangeHasLo || (p.elemStrRangeLoInc && s >= p.elemStrRangeLo) || (!p.elemStrRangeLoInc && s > p.elemStrRangeLo)
-			if okLo {
-				okHi := !p.elemStrRangeHasHi || (p.elemStrRangeHiInc && s <= p.elemStrRangeHi) || (!p.elemStrRangeHiInc && s < p.elemStrRangeHi)
-				if okHi {
-					return true, nil
+			if !p.elemStrRangeEmpty {
+				s := string(valRem[4 : vlen-1])
+				okLo := !p.elemStrRangeHasLo || (p.elemStrRangeLoInc && s >= p.elemStrRangeLo) || (!p.elemStrRangeLoInc && s > p.elemStrRangeLo)
+				if okLo {
+					okHi := !p.elemStrRangeHasHi || (p.elemStrRangeHiInc && s <= p.elemStrRangeHi) || (!p.elemStrRangeHiInc && s < p.elemStrRangeHi)
+					if okHi {
+						return true, nil
+					}
 				}
+			}
+		} else if t == bsoncore.TypeArray {
+			ok, err := p.elemMatch.matchBSONElement(bsoncore.Value{Type: t, Data: valRem[:vlen]})
+			if err != nil || ok {
+				return ok, err
 			}
 		}
 		rem = valRem[vlen:]

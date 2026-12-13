@@ -111,6 +111,13 @@ func TestCompiledDocumentFilter_BSONFastPathsAndOrdering(t *testing.T) {
 	if ok, err := emptyEM.matchBSON(mkDoc(31, bson.A{"m"})); err != nil || ok {
 		t.Fatalf("expected miss for contradictory range: ok=%t err=%v", ok, err)
 	}
+	// Nested arrays must still fall back to generic element evaluation.
+	if ok, err := emCF.matchBSON(mkDoc(31, bson.A{bson.A{"b3"}})); err != nil || !ok {
+		t.Fatalf("expected nested array [[b3]] to match $elemMatch range: ok=%t err=%v", ok, err)
+	}
+	if ok, err := emptyEM.matchBSON(mkDoc(31, bson.A{bson.A{"zz", "00"}})); err != nil || !ok {
+		t.Fatalf("expected nested array [[zz,00]] to match split bounds via generic fallback: ok=%t err=%v", ok, err)
+	}
 }
 
 func BenchmarkCompiledDocumentFilter_BSONTier2(b *testing.B) {
