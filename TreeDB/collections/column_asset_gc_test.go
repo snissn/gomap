@@ -2850,6 +2850,7 @@ func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
 		t.Fatalf("concurrent writer: %v", writerErr)
 	}
 	totalDeleted := stats.SegmentsDeleted
+	needFollowUp := false
 	if gcErr != nil {
 		// A concurrent insert can append column-asset bytes after GC captures its
 		// manifest references, causing reachability to fail closed with
@@ -2861,6 +2862,19 @@ func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
 			!errors.Is(gcErr, backenddb.ErrRecoverableRootSetStale) {
 			t.Fatalf("ColumnAssetGC with concurrent writer burst: unexpected error %v (stats=%+v)", gcErr, stats)
 		}
+		needFollowUp = true
+	} else if totalDeleted < len(candidates) {
+		// Under ProtectCandidateRefsForOlderSnapshots, an active transient
+		// reader snapshot held by the concurrent writer burst can legitimately
+		// pin the candidate refs and complete cleanly without deleting them.
+		// Require an observed snapshot pin (never silent retention) and verify
+		// post-burst convergence below.
+		if stats.Plan.Sources.PinnedRefs == 0 {
+			t.Fatalf("concurrent GC retained candidates without error or snapshot pin: deleted=%d want=%d (initial stats=%+v)", totalDeleted, len(candidates), stats)
+		}
+		needFollowUp = true
+	}
+	if needFollowUp {
 		var remaining []ColumnAssetRef
 		for _, ref := range candidates {
 			p, pathErr := columnAssetSegmentPath(d.ColumnAssetRootDir(), ref)
@@ -2880,6 +2894,9 @@ func TestColumnAssetGCMaxStalePlanRetriesConcurrentWriterRace(t *testing.T) {
 			})
 			if followErr != nil {
 				t.Fatalf("follow-up ColumnAssetGC after writer burst: %v (stats=%+v)", followErr, followStats)
+			}
+			if followStats.Plan.Sources.PinnedRefs != 0 {
+				t.Fatalf("follow-up ColumnAssetGC after writer burst still saw PinnedRefs=%d (stats=%+v)", followStats.Plan.Sources.PinnedRefs, followStats)
 			}
 			totalDeleted += followStats.SegmentsDeleted
 		}
