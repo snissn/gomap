@@ -111,7 +111,7 @@ func TestFlushApplyReadContentionDetectorAndConcurrentMixedReopen(t *testing.T) 
 	}
 
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && d.snapshotAcquireEpoch.Load() < 128 {
+	for time.Now().Before(deadline) && d.snapshotAcquireEpochTotal() < 128 {
 		time.Sleep(time.Millisecond)
 	}
 	stop.Store(true)

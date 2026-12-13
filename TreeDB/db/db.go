@@ -56,9 +56,10 @@ const (
 )
 
 type snapshotAcquireShardCounter struct {
-	atomic.Int32              // phase 0 in-flight counter (embedded for compatibility)
-	alt          atomic.Int32 // phase 1 in-flight counter
-	_            [120]byte    // pad to 128-byte cache line (covers 64B x86_64 and 128B arm64)
+	atomic.Int32               // phase 0 in-flight counter (embedded for compatibility)
+	alt          atomic.Int32  // phase 1 in-flight counter
+	epoch        atomic.Uint64 // per-shard snapshot acquire epoch (same cache line as phase counters)
+	_            [112]byte     // pad to 128-byte cache line (covers 64B x86_64 and 128B arm64)
 }
 
 func (c *snapshotAcquireShardCounter) addPhase(phase uint32, delta int32) {
@@ -1877,13 +1878,13 @@ type Options struct {
 // state lives in *snapshotBody, which is pooled for ordinary snapshots and
 // detached only after all readers/iterators drain and cleanup succeeds.
 type Snapshot struct {
-	readState   atomic.Uint64
-	readStripes atomic.Pointer[snapshotReadStripes]
-	iteratorMu  sync.Mutex
-	generation  atomic.Uint64
 	*snapshotBody
+	readStripes       atomic.Pointer[snapshotReadStripes]
 	cleanupCompletion SnapshotCleanupCompletion
 	cleanupErr        error
+	readState         atomic.Uint64
+	generation        atomic.Uint64
+	iteratorMu        sync.Mutex
 
 	closed    atomic.Bool
 	finalized atomic.Bool
@@ -2238,12 +2239,8 @@ func (db *DB) captureSnapshotForReadWithValueLogPublicationLockHeld(snap *Snapsh
 		sameTree := snap.treePager == idx.pager &&
 			snap.treeRoot == state.RootPageID
 		if !sameTree {
-			if oneShot {
-				bindings := snap.reader.appendReadBindings()
-				snap.tree.ResetAppendReadBindings(idx.pager, &bindings, state.RootPageID)
-			} else {
-				snap.tree.Reset(idx.pager, &snap.reader, state.RootPageID)
-			}
+			bindings := snap.reader.appendReadBindings()
+			snap.tree.ResetAppendReadBindings(idx.pager, &bindings, state.RootPageID)
 			snap.treePager = idx.pager
 			snap.treeRoot = state.RootPageID
 		}
@@ -2470,7 +2467,8 @@ func (db *DB) captureSnapshotViewBoundedLocked(snap *Snapshot, admit func(Snapsh
 		sameTree := snap.treePager == idx.pager &&
 			snap.treeRoot == state.RootPageID
 		if !sameTree {
-			snap.tree.Reset(idx.pager, &snap.reader, state.RootPageID)
+			bindings := snap.reader.appendReadBindings()
+			snap.tree.ResetAppendReadBindings(idx.pager, &bindings, state.RootPageID)
 			snap.treePager = idx.pager
 			snap.treeRoot = state.RootPageID
 		}
@@ -2602,18 +2600,19 @@ func (s *Snapshot) closeRead(oneShot bool) error {
 	if !oneShot {
 		s.iteratorMu.Lock()
 	}
-	if !s.closed.CompareAndSwap(false, true) {
+	if s.closed.Load() {
 		if !oneShot {
 			s.iteratorMu.Unlock()
 		}
 		return nil
 	}
-	s.markReadStripesClosed()
+	s.closed.Store(true)
+	readStripesZero := s.markReadStripesClosedAndCheckZero()
 	if !oneShot {
 		s.invalidateBoundIteratorsLocked()
-		return s.finalizeCloseReadLocked(false)
+		return s.finalizeCloseReadLocked(false, readStripesZero)
 	}
-	return s.finalizeCloseReadLocked(true)
+	return s.finalizeCloseReadLocked(true, readStripesZero)
 }
 
 func (s *Snapshot) finalizeCloseIfUnreferenced() error {
@@ -2624,17 +2623,18 @@ func (s *Snapshot) finalizeCloseRead(oneShot bool) error {
 	if !oneShot {
 		s.iteratorMu.Lock()
 	}
-	return s.finalizeCloseReadLocked(oneShot)
+	return s.finalizeCloseReadLocked(oneShot, s.allReadStripesClosedAndZero())
 }
 
-func (s *Snapshot) finalizeCloseReadLocked(oneShot bool) error {
+func (s *Snapshot) finalizeCloseReadLocked(oneShot bool, readStripesZero bool) error {
 	if s.snapshotBody == nil {
-		if !s.finalized.CompareAndSwap(false, true) {
+		if s.finalized.Load() {
 			if !oneShot {
 				s.iteratorMu.Unlock()
 			}
 			return nil
 		}
+		s.finalized.Store(true)
 		s.cleanupFinished = true
 		completion := s.cleanupCompletion
 		s.cleanupCompletion = nil
@@ -2646,12 +2646,13 @@ func (s *Snapshot) finalizeCloseReadLocked(oneShot bool) error {
 		}
 		return nil
 	}
-	if len(s.iterators) != 0 || !s.allReadStripesClosedAndZero() || !s.finalized.CompareAndSwap(false, true) {
+	if len(s.iterators) != 0 || !readStripesZero || s.finalized.Load() {
 		if !oneShot {
 			s.iteratorMu.Unlock()
 		}
 		return nil
 	}
+	s.finalized.Store(true)
 	originalIndex, originalDB := s.idx, s.db
 	originalManager, managerBorrowed := s.vlogManager, s.vlogWrapperBorrowed
 	indexBorrowed := s.indexWrapperBorrowed
@@ -2748,8 +2749,10 @@ func (s *Snapshot) finalizeCloseReadLocked(oneShot bool) error {
 	// The original pager callback can perform the actual last physical action.
 	// Keep this SAME enrollment live through that outcome and alias scrub.
 	metadata := s.primaryMetadata
-	s.primaryMetadata = nil
-	s.primaryRelease = primaryarena.ReleaseQueue{}
+	if metadata != nil {
+		s.primaryMetadata = nil
+		s.primaryRelease = primaryarena.ReleaseQueue{}
+	}
 	// Success includes actual exported-handle scrub, not just claiming the
 	// finalizer. Failed cleanup retains the exact wrapper with its debt owner.
 	if err == nil && s.db != nil {
@@ -4487,7 +4490,7 @@ func (db *DB) beginSnapshotAcquire(acqShard int) uint32 {
 		phase := db.snapshotAcquirePhase.Load() & 1
 		db.snapshotAcquireRO[acqShard].addPhase(phase, 1)
 		if db.snapshotAcquirePhase.Load()&1 == phase {
-			db.snapshotAcquireEpoch.Add(1)
+			db.snapshotAcquireRO[acqShard].epoch.Add(1)
 			return phase
 		}
 		db.snapshotAcquireRO[acqShard].addPhase(phase, -1)
@@ -4497,8 +4500,16 @@ func (db *DB) beginSnapshotAcquire(acqShard int) uint32 {
 func (db *DB) endSnapshotAcquire(acqShard int, phase uint32) {
 	// Publish completion before dropping the in-flight count so a
 	// minimum-reader scan cannot miss a just-registered snapshot.
-	db.snapshotAcquireEpoch.Add(1)
+	db.snapshotAcquireRO[acqShard].epoch.Add(1)
 	db.snapshotAcquireRO[acqShard].addPhase(phase, -1)
+}
+
+func (db *DB) snapshotAcquireEpochTotal() uint64 {
+	total := db.snapshotAcquireEpoch.Load()
+	for i := range db.snapshotAcquireRO {
+		total += db.snapshotAcquireRO[i].epoch.Load()
+	}
+	return total
 }
 
 func (db *DB) snapshotAcquirePhaseInFlight(phase uint32) int32 {
@@ -4538,7 +4549,7 @@ func (db *DB) tryAdvanceSnapshotAcquirePhase(visibleRetentionFloor uint64) {
 	}
 	db.snapshotAcquirePhaseMu.Lock()
 	defer db.snapshotAcquirePhaseMu.Unlock()
-	epochBefore := db.snapshotAcquireEpoch.Load()
+	epochBefore := db.snapshotAcquireEpochTotal()
 	if db.snapshotAcquireZeroEpochValid && epochBefore == db.snapshotAcquireLastZeroEpoch {
 		// No snapshot capture has incremented snapshotAcquireEpoch since both
 		// phases were last confirmed empty; avoid scanning all 64 padded shards.
@@ -4553,7 +4564,7 @@ func (db *DB) tryAdvanceSnapshotAcquirePhase(visibleRetentionFloor uint64) {
 	}
 	db.snapshotAcquirePhaseFloor[old].Store(visibleRetentionFloor)
 	db.snapshotAcquirePhase.Store(old)
-	if db.snapshotAcquirePhaseInFlight(active) == 0 && db.snapshotAcquireEpoch.Load() == epochBefore {
+	if db.snapshotAcquirePhaseInFlight(active) == 0 && db.snapshotAcquireEpochTotal() == epochBefore {
 		db.snapshotAcquirePhaseFloor[active].Store(visibleRetentionFloor)
 		db.snapshotAcquireLastZeroEpoch = epochBefore
 		db.snapshotAcquireZeroEpochValid = true

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"unsafe"
+	"weak"
 
 	"github.com/snissn/gomap/TreeDB/batch"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -39,11 +41,11 @@ import (
 // lives in *cachingSnapshotBody, which is pooled for ordinary snapshots and
 // detached only after all readers/iterators drain and cleanup succeeds.
 type Snapshot struct {
+	*cachingSnapshotBody
+	cowCache   *cowCache
 	readState  atomic.Uint64
 	generation atomic.Uint64
 	iteratorMu sync.Mutex
-	*cachingSnapshotBody
-	cowCache   *cowCache
 	closed     atomic.Bool
 	finalized  atomic.Bool
 	bodyPooled bool
@@ -61,6 +63,7 @@ type cachingSnapshotBody struct {
 	publishedRoots  *publishedRootSet
 	cowCut          *cowReadCut
 	rootPointShards []rootDomainSnapshot // snapshot point roots; mutable runs are intentionally excluded
+	coldDirty       bool
 
 	// Cold fields (only populated for COW snapshots, root-domain views, or bound iterators).
 	rootVersion      uint64
@@ -163,6 +166,11 @@ func scrubSnapshotBody(b *cachingSnapshotBody) {
 	b.backend = nil
 	b.backendRootID = 0
 	b.backendFallback = backendSnapshotLookup{}
+	if !b.coldDirty && b.view == nil && b.publishedRoots == nil && b.cowCut == nil &&
+		b.rootPointShards == nil && b.iterators == nil && b.cowIterators == nil {
+		return
+	}
+	b.coldDirty = false
 	if b.view != nil {
 		b.view = nil
 	}
@@ -292,6 +300,39 @@ func (db *DB) backendReadValueLogCleanForSnapshotFastPath() bool {
 	return dirtySeq == 0 || dirtySeq == db.backendReadVlogFlushedSeq.Load()
 }
 
+const fastPathCleanViewCacheSize = 64
+
+var fastPathCleanViewCache [fastPathCleanViewCacheSize]atomic.Pointer[weak.Pointer[memtableView]]
+
+func memtableViewStaticAllowsBackendFastPath(cur *memtableView) bool {
+	if cur == nil || len(cur.queue) != 0 || cur.publishedRoots != nil {
+		return false
+	}
+	if cur.rootSystem.mutable != nil || cur.rootIterator.mutable != nil {
+		return false
+	}
+	idx := (uintptr(unsafe.Pointer(cur)) >> 6) & (fastPathCleanViewCacheSize - 1)
+	if cached := fastPathCleanViewCache[idx].Load(); cached != nil && cached.Value() == cur {
+		return true
+	}
+	pointSnapshots := cur.rootSnapshotShards
+	if len(pointSnapshots) == 0 {
+		pointSnapshots = cur.rootPointShards
+	}
+	for i := range pointSnapshots {
+		if snapshotRootDomainStaticBlocksBackendFastPath(pointSnapshots[i]) {
+			return false
+		}
+	}
+	if snapshotRootDomainStaticBlocksBackendFastPath(cur.rootSystem) ||
+		snapshotRootDomainStaticBlocksBackendFastPath(cur.rootIterator) {
+		return false
+	}
+	wp := weak.Make(cur)
+	fastPathCleanViewCache[idx].Store(&wp)
+	return true
+}
+
 // AcquireBackendSnapshotFastPath returns a backend snapshot when the cached
 // layer has no mutable, queued, root-domain, or pending value-log state that the
 // cached Snapshot wrapper must preserve. The returned snapshot has the normal
@@ -306,15 +347,18 @@ func (db *DB) AcquireBackendSnapshotFastPath() *backenddb.Snapshot {
 	if !db.backendReadValueLogCleanForSnapshotFastPath() {
 		return nil
 	}
-	if cur := db.memtables.Load(); cur == nil || len(cur.queue) != 0 || cur.publishedRoots != nil {
+	cur := db.memtables.Load()
+	if cur == nil || len(cur.queue) != 0 || cur.publishedRoots != nil {
 		return nil
 	}
-	view := db.retainMemtableViewUntracked()
-	if !db.memtableViewAllowsBackendSnapshotFastPath(view) {
+	if !(cur.mutablesInitiallyEmpty && db.mutableBytes.Load() == 0 && db.mutableDirtySeq.Load() == cur.mutablesEmptyAtSeq && memtableViewStaticAllowsBackendFastPath(cur)) {
+		view := db.retainMemtableViewUntracked()
+		if !db.memtableViewAllowsBackendSnapshotFastPath(view) {
+			db.releaseUntrackedMemtableView(view)
+			return nil
+		}
 		db.releaseUntrackedMemtableView(view)
-		return nil
 	}
-	db.releaseUntrackedMemtableView(view)
 
 	provider, ok := db.backend.(backendSnapshotProvider)
 	if !ok {
@@ -465,6 +509,7 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 	snap.rootSystem = viewRootSystem
 	snap.rootIterator = viewRootIterator
 	snap.publishedRoots = viewPublishedRoots
+	snap.coldDirty = true
 	if snap.publishedRoots == nil {
 		db.rootPublishStats.backendFallbacks.Add(1)
 	}
@@ -509,11 +554,12 @@ func (s *Snapshot) Close() error {
 		return nil
 	}
 	s.iteratorMu.Lock()
-	if !s.closed.CompareAndSwap(false, true) {
+	if s.closed.Load() {
 		s.iteratorMu.Unlock()
 		return nil
 	}
-	s.readState.Or(snapshotReadClosedBit)
+	s.closed.Store(true)
+	oldReadState := s.readState.Or(snapshotReadClosedBit)
 	if s.cachingSnapshotBody == nil {
 		s.finalized.Store(true)
 		s.iteratorMu.Unlock()
@@ -523,7 +569,10 @@ func (s *Snapshot) Close() error {
 		s.invalidateBoundIteratorsLocked()
 	}
 	shouldFinalize := len(s.iterators) == 0 && s.cowIteratorCount == 0 &&
-		s.readState.Load() == snapshotReadClosedBit && s.finalized.CompareAndSwap(false, true)
+		oldReadState&^snapshotReadClosedBit == 0 && !s.finalized.Load()
+	if shouldFinalize {
+		s.finalized.Store(true)
+	}
 	s.iteratorMu.Unlock()
 	if !shouldFinalize {
 		return nil
@@ -1024,6 +1073,29 @@ func (s *Snapshot) GetAppend(key, dst []byte) ([]byte, error) {
 	if s.cowCut != nil {
 		out, _, err := s.cowGetVersionedAppendOpen(key, dst)
 		return out, err
+	}
+	// Backend-only fast path: when the snapshot has no pinned memtable view,
+	// point shards, published root set, or lazy COW domains, bypass key hashing
+	// and root-domain interface dispatch and query the backend snapshot directly.
+	if s.view == nil && len(s.rootPointShards) == 0 && s.publishedRoots == nil && !s.cowDomainsLazy.Load() {
+		if s.backend == nil || s.db == nil {
+			return dst, tree.ErrKeyNotFound
+		}
+		if err := s.db.flushValueLogForBackendRead(); err != nil {
+			return dst, err
+		}
+		oldLen := len(dst)
+		out, err := s.backend.GetAppend(key, dst)
+		if err != nil {
+			return dst, err
+		}
+		if hotPathStatsEnabled {
+			snapshotReadBackendHitsTotal.Add(1)
+			if n := len(out) - oldLen; n > 0 {
+				snapshotReadBackendBytesTotal.Add(uint64(n))
+			}
+		}
+		return out, nil
 	}
 	// Critical fast path for parallel point reads:
 	// consult only mutable/immutable memtables first, then query published/backend
