@@ -15,6 +15,145 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
+// Bounded pointer-free slab pools for per-part columnar aggregation workspaces.
+// Every pooled slice contains zero Go pointers, avoiding GC mark/scan overhead
+// while keeping per-part heap churn near zero across thousands of parts.
+const maxPooledColumnarSlabBytes = 8 << 20 // 8 MiB cap per pooled slab
+
+var (
+	columnarUint32SlabPool     sync.Pool // *[]uint32
+	columnarInt64SlabPool      sync.Pool // *[]int64
+	columnarUint8SlabPool      sync.Pool // *[]uint8
+	columnarFastIntAggSlabPool sync.Pool // *[]fastIntAggAccum
+	columnarInt64TagTablePool  sync.Pool // *int64TagGroupTable
+)
+
+func acquireUint32Slab(n int) []uint32 {
+	if n <= 0 {
+		return nil
+	}
+	if p := columnarUint32SlabPool.Get(); p != nil {
+		s := *p.(*[]uint32)
+		if cap(s) >= n {
+			s = s[:n]
+			clear(s)
+			return s
+		}
+		// Keep the smaller slab in the pool if it's still useful.
+		if cap(s) > 0 && cap(s)*4 <= maxPooledColumnarSlabBytes {
+			columnarUint32SlabPool.Put(p)
+		}
+	}
+	return make([]uint32, n)
+}
+
+func releaseUint32Slab(s []uint32) {
+	if cap(s) == 0 || cap(s)*4 > maxPooledColumnarSlabBytes {
+		return
+	}
+	s = s[:0]
+	columnarUint32SlabPool.Put(&s)
+}
+
+func acquireInt64Slab(n int) []int64 {
+	if n <= 0 {
+		return nil
+	}
+	if p := columnarInt64SlabPool.Get(); p != nil {
+		s := *p.(*[]int64)
+		if cap(s) >= n {
+			s = s[:n]
+			clear(s)
+			return s
+		}
+		if cap(s) > 0 && cap(s)*8 <= maxPooledColumnarSlabBytes {
+			columnarInt64SlabPool.Put(p)
+		}
+	}
+	return make([]int64, n)
+}
+
+func releaseInt64Slab(s []int64) {
+	if cap(s) == 0 || cap(s)*8 > maxPooledColumnarSlabBytes {
+		return
+	}
+	s = s[:0]
+	columnarInt64SlabPool.Put(&s)
+}
+
+func acquireUint8Slab(n int) []uint8 {
+	if n <= 0 {
+		return nil
+	}
+	if p := columnarUint8SlabPool.Get(); p != nil {
+		s := *p.(*[]uint8)
+		if cap(s) >= n {
+			s = s[:n]
+			clear(s)
+			return s
+		}
+		if cap(s) > 0 && cap(s) <= maxPooledColumnarSlabBytes {
+			columnarUint8SlabPool.Put(p)
+		}
+	}
+	return make([]uint8, n)
+}
+
+func releaseUint8Slab(s []uint8) {
+	if cap(s) == 0 || cap(s) > maxPooledColumnarSlabBytes {
+		return
+	}
+	s = s[:0]
+	columnarUint8SlabPool.Put(&s)
+}
+
+func acquireFastIntAggSlab(n int) []fastIntAggAccum {
+	if n <= 0 {
+		return nil
+	}
+	if p := columnarFastIntAggSlabPool.Get(); p != nil {
+		s := *p.(*[]fastIntAggAccum)
+		if cap(s) >= n {
+			s = s[:n]
+			clear(s)
+			return s
+		}
+		if cap(s) > 0 && cap(s)*32 <= maxPooledColumnarSlabBytes {
+			columnarFastIntAggSlabPool.Put(p)
+		}
+	}
+	return make([]fastIntAggAccum, n)
+}
+
+func releaseFastIntAggSlab(s []fastIntAggAccum) {
+	if cap(s) == 0 || cap(s)*32 > maxPooledColumnarSlabBytes {
+		return
+	}
+	s = s[:0]
+	columnarFastIntAggSlabPool.Put(&s)
+}
+
+func acquireInt64TagGroupTable(initCap int, numAggs int) *int64TagGroupTable {
+	if p := columnarInt64TagTablePool.Get(); p != nil {
+		t := p.(*int64TagGroupTable)
+		clear(t.tags)
+		t.keys = t.keys[:0]
+		t.aggs = t.aggs[:0]
+		t.numAggs = numAggs
+		return t
+	}
+	return newInt64TagGroupTable(initCap, numAggs)
+}
+
+func releaseInt64TagGroupTable(t *int64TagGroupTable) {
+	if t == nil || t.approxBytes() > maxPooledColumnarSlabBytes {
+		return
+	}
+	t.keys = t.keys[:0]
+	t.aggs = t.aggs[:0]
+	columnarInt64TagTablePool.Put(t)
+}
+
 // fmix64 is MurmurHash3's 64-bit finalizer, used for tag-filtered open
 // addressing and skew-resistant pair-hash partitioning.
 func fmix64(k uint64) uint64 {
@@ -299,7 +438,8 @@ func accumulateDictKeyPart(
 		a0 := aggs[0]
 		uDict := uint32(dictLen)
 		if a0.op == AggCountStar {
-			counts := make([]int64, dictLen)
+			counts := acquireInt64Slab(dictLen)
+			defer releaseInt64Slab(counts)
 			if filtered {
 				for _, r := range matched {
 					if c := uint32(codes[r]); c < uDict {
@@ -329,7 +469,8 @@ func accumulateDictKeyPart(
 		col := &batch.Columns[a0.colSlot]
 		if col.Valid == nil && col.Missing == nil {
 			vals := col.Int64s
-			partAggs := make([]fastIntAggAccum, dictLen)
+			partAggs := acquireFastIntAggSlab(dictLen)
+			defer releaseFastIntAggSlab(partAggs)
 			switch a0.op {
 			case AggCount:
 				if filtered {
@@ -457,8 +598,10 @@ func accumulateDictKeyPart(
 		}
 	}
 
-	active := make([]uint8, dictLen)
-	partAggs := make([]fastIntAggAccum, dictLen*numAggs)
+	active := acquireUint8Slab(dictLen)
+	defer releaseUint8Slab(active)
+	partAggs := acquireFastIntAggSlab(dictLen * numAggs)
+	defer releaseFastIntAggSlab(partAggs)
 	var hasNullKey bool
 	var nullAggs []fastIntAggAccum
 
@@ -538,6 +681,7 @@ type int64TagGroupTable struct {
 	keys    []int64
 	aggs    []fastIntAggAccum
 	numAggs int
+	limit   int
 }
 
 func newInt64TagGroupTable(initCap int, numAggs int) *int64TagGroupTable {
@@ -553,11 +697,12 @@ func newInt64TagGroupTable(initCap int, numAggs int) *int64TagGroupTable {
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
 		numAggs: numAggs,
+		limit:   (c * 7) / 10,
 	}
 }
 
 func (t *int64TagGroupTable) approxBytes() int64 {
-	return int64(len(t.tags))*5 + int64(len(t.keys))*8 + int64(len(t.aggs))*32
+	return int64(len(t.tags))*5 + int64(cap(t.keys))*8 + int64(cap(t.aggs))*32
 }
 
 func (t *int64TagGroupTable) grow() {
@@ -577,31 +722,46 @@ func (t *int64TagGroupTable) grow() {
 	}
 	t.tags = newTags
 	t.slotIdx = newSlot
+	t.limit = (newCap * 7) / 10
 }
 
 func (t *int64TagGroupTable) findOrInsert(k int64) int {
-	if (len(t.keys)+1)*10 >= len(t.tags)*7 {
+	if len(t.keys) >= t.limit {
 		t.grow()
 	}
 	h := fmix64(uint64(k))
 	tag := uint8(h>>56) | 1
-	mask := uint64(len(t.tags) - 1)
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keys := t.keys
+	mask := uint64(len(tags) - 1)
 	pos := h & mask
 	for {
-		tg := t.tags[pos]
+		tg := tags[pos]
 		if tg == 0 {
-			idx := len(t.keys)
-			t.tags[pos] = tag
-			t.slotIdx[pos] = int32(idx)
-			t.keys = append(t.keys, k)
-			for i := 0; i < t.numAggs; i++ {
-				t.aggs = append(t.aggs, fastIntAggAccum{})
+			idx := len(keys)
+			tags[pos] = tag
+			slotIdx[pos] = int32(idx)
+			t.keys = append(keys, k)
+			need := len(t.aggs) + t.numAggs
+			if cap(t.aggs) >= need {
+				oldLen := len(t.aggs)
+				t.aggs = t.aggs[:need]
+				clear(t.aggs[oldLen:need])
+			} else {
+				newCap := cap(t.aggs) * 2
+				if newCap < need {
+					newCap = need
+				}
+				grown := make([]fastIntAggAccum, need, newCap)
+				copy(grown, t.aggs)
+				t.aggs = grown
 			}
 			return idx
 		}
 		if tg == tag {
-			idx := int(t.slotIdx[pos])
-			if t.keys[idx] == k {
+			idx := int(slotIdx[pos])
+			if keys[idx] == k {
 				return idx
 			}
 		}
@@ -638,7 +798,8 @@ func accumulateInt64KeyPart(
 	}
 
 	numAggs := len(aggs)
-	local := newInt64TagGroupTable(256, numAggs)
+	local := acquireInt64TagGroupTable(256, numAggs)
+	defer releaseInt64TagGroupTable(local)
 	if tbl.maxMemBytes > 0 {
 		if err := tbl.checkMemory(local.approxBytes()); err != nil {
 			return false, nil
@@ -729,12 +890,26 @@ type pairHashKV struct {
 	v int64
 }
 
+// pairHashPartIdx selects the partition index using bits 48..51 of h so it is
+// completely independent of both the bucket index (low bits) and the 8-bit tag
+// (bits 56..63), preventing 16x probe clustering inside each partition's table.
+func pairHashPartIdx(h uint64) uint64 {
+	return (h >> 48) & (pairHashPartitions - 1)
+}
+
+// keyMergeShardIdx selects the key merge shard using bits 48..51 of h so it is
+// completely independent of both bucket index (low bits) and tag (bits 56..63).
+func keyMergeShardIdx(h uint64) int {
+	return int((h >> 48) & (keyMergeShards - 1))
+}
+
 // pairHashSet is an exact open-addressed set of (k, v) int64 pairs using a
 // 1-byte fingerprint tag array for L1/L2 cache efficiency.
 type pairHashSet struct {
 	tags    []uint8
 	slotIdx []int32
 	pairs   []pairHashKV
+	limit   int
 }
 
 func newPairHashSet(initCap int) *pairHashSet {
@@ -748,6 +923,7 @@ func newPairHashSet(initCap int) *pairHashSet {
 	return &pairHashSet{
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
+		limit:   (c * 7) / 10,
 	}
 }
 
@@ -768,26 +944,30 @@ func (s *pairHashSet) grow() {
 	}
 	s.tags = newTags
 	s.slotIdx = newSlot
+	s.limit = (newCap * 7) / 10
 }
 
 func (s *pairHashSet) insertWithHash(k, v int64, h uint64) bool {
-	if (len(s.pairs)+1)*10 >= len(s.tags)*7 {
+	if len(s.pairs) >= s.limit {
 		s.grow()
 	}
 	tag := uint8(h>>56) | 1
-	mask := uint64(len(s.tags) - 1)
+	tags := s.tags
+	slotIdx := s.slotIdx
+	pairs := s.pairs
+	mask := uint64(len(tags) - 1)
 	pos := h & mask
 	for {
-		tg := s.tags[pos]
+		tg := tags[pos]
 		if tg == 0 {
-			idx := len(s.pairs)
-			s.tags[pos] = tag
-			s.slotIdx[pos] = int32(idx)
-			s.pairs = append(s.pairs, pairHashKV{k: k, v: v})
+			idx := len(pairs)
+			tags[pos] = tag
+			slotIdx[pos] = int32(idx)
+			s.pairs = append(pairs, pairHashKV{k: k, v: v})
 			return true
 		}
 		if tg == tag {
-			p := s.pairs[s.slotIdx[pos]]
+			p := pairs[slotIdx[pos]]
 			if p.k == k && p.v == v {
 				return false
 			}
@@ -872,6 +1052,7 @@ type int32CountTable struct {
 	slotIdx []int32
 	keys    []int32
 	counts  []int64
+	limit   int
 }
 
 func newInt32CountTable(initCap int) *int32CountTable {
@@ -885,6 +1066,7 @@ func newInt32CountTable(initCap int) *int32CountTable {
 	return &int32CountTable{
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
+		limit:   (c * 7) / 10,
 	}
 }
 
@@ -909,29 +1091,114 @@ func (t *int32CountTable) grow() {
 	}
 	t.tags = newTags
 	t.slotIdx = newSlot
+	t.limit = (newCap * 7) / 10
 }
 
 func (t *int32CountTable) inc(k int32) {
-	if (len(t.keys)+1)*10 >= len(t.tags)*7 {
+	if len(t.keys) >= t.limit {
 		t.grow()
 	}
 	h := fmix64(uint64(uint32(k)))
 	tag := uint8(h>>56) | 1
-	mask := uint64(len(t.tags) - 1)
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keys := t.keys
+	mask := uint64(len(tags) - 1)
 	pos := h & mask
 	for {
-		tg := t.tags[pos]
+		tg := tags[pos]
 		if tg == 0 {
-			idx := len(t.keys)
-			t.tags[pos] = tag
-			t.slotIdx[pos] = int32(idx)
-			t.keys = append(t.keys, k)
+			idx := len(keys)
+			tags[pos] = tag
+			slotIdx[pos] = int32(idx)
+			t.keys = append(keys, k)
 			t.counts = append(t.counts, 1)
 			return
 		}
 		if tg == tag {
-			idx := t.slotIdx[pos]
-			if t.keys[idx] == k {
+			idx := slotIdx[pos]
+			if keys[idx] == k {
+				t.counts[idx]++
+				return
+			}
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+// int64CountTable is a flat, pointer-free open-addressed int64 -> int64
+// counter replacing Go map[int64]int64 in pair-hash distinct partition merges.
+type int64CountTable struct {
+	tags    []uint8
+	slotIdx []int32
+	keys    []int64
+	counts  []int64
+	limit   int
+}
+
+func newInt64CountTable(initCap int) *int64CountTable {
+	if initCap < 64 {
+		initCap = 64
+	}
+	c := 64
+	for c < initCap {
+		c <<= 1
+	}
+	return &int64CountTable{
+		tags:    make([]uint8, c),
+		slotIdx: make([]int32, c),
+		limit:   (c * 7) / 10,
+	}
+}
+
+func (t *int64CountTable) approxBytes() int64 {
+	return int64(len(t.tags))*5 + int64(cap(t.keys))*8 + int64(cap(t.counts))*8
+}
+
+func (t *int64CountTable) grow() {
+	newCap := len(t.tags) * 2
+	newTags := make([]uint8, newCap)
+	newSlot := make([]int32, newCap)
+	mask := uint64(newCap - 1)
+	for i, k := range t.keys {
+		h := fmix64(uint64(k))
+		tag := uint8(h>>56) | 1
+		pos := h & mask
+		for newTags[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		newTags[pos] = tag
+		newSlot[pos] = int32(i)
+	}
+	t.tags = newTags
+	t.slotIdx = newSlot
+	t.limit = (newCap * 7) / 10
+}
+
+func (t *int64CountTable) inc(k int64) {
+	if len(t.keys) >= t.limit {
+		t.grow()
+	}
+	h := fmix64(uint64(k))
+	tag := uint8(h>>56) | 1
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keys := t.keys
+	mask := uint64(len(tags) - 1)
+	pos := h & mask
+	for {
+		tg := tags[pos]
+		if tg == 0 {
+			idx := len(keys)
+			tags[pos] = tag
+			slotIdx[pos] = int32(idx)
+			t.keys = append(keys, k)
+			t.counts = append(t.counts, 1)
+			return
+		}
+		if tg == tag {
+			idx := slotIdx[pos]
+			if keys[idx] == k {
 				t.counts[idx]++
 				return
 			}
@@ -1459,6 +1726,7 @@ type bytesKeyTypedGroupTable struct {
 	aggs        []typedAggAccum
 	aggStrArena []byte
 	numAggs     int
+	limit       int
 }
 
 func newBytesKeyTypedGroupTable(initCap int, numAggs int) *bytesKeyTypedGroupTable {
@@ -1473,6 +1741,7 @@ func newBytesKeyTypedGroupTable(initCap int, numAggs int) *bytesKeyTypedGroupTab
 		tags:    make([]uint8, c),
 		slotIdx: make([]int32, c),
 		numAggs: numAggs,
+		limit:   (c * 7) / 10,
 	}
 }
 
@@ -1501,6 +1770,27 @@ func (t *bytesKeyTypedGroupTable) grow() {
 	}
 	t.tags = newTags
 	t.slotIdx = newSlot
+	t.limit = (newCap * 7) / 10
+}
+
+func (t *bytesKeyTypedGroupTable) appendZeroAggs() {
+	if t.numAggs == 0 {
+		return
+	}
+	need := len(t.aggs) + t.numAggs
+	if cap(t.aggs) >= need {
+		oldLen := len(t.aggs)
+		t.aggs = t.aggs[:need]
+		clear(t.aggs[oldLen:need])
+		return
+	}
+	newCap := cap(t.aggs) * 2
+	if newCap < need {
+		newCap = need
+	}
+	grown := make([]typedAggAccum, need, newCap)
+	copy(grown, t.aggs)
+	t.aggs = grown
 }
 
 func (t *bytesKeyTypedGroupTable) keyBytes(idx int) ([]byte, bool) {
@@ -1513,36 +1803,41 @@ func (t *bytesKeyTypedGroupTable) keyBytes(idx int) ([]byte, bool) {
 }
 
 func (t *bytesKeyTypedGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bool, bool) {
-	if (len(t.keyHashes)+1)*10 >= len(t.tags)*7 {
+	if len(t.keyHashes) >= t.limit {
 		t.grow()
 	}
 	tag := uint8(h>>56) | 1
-	mask := uint64(len(t.tags) - 1)
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keyHashes := t.keyHashes
+	keyLen := t.keyLen
+	keyOff := t.keyOff
+	keyArena := t.keyArena
+	blen := uint32(len(b))
+	mask := uint64(len(tags) - 1)
 	pos := h & mask
 	for {
-		tg := t.tags[pos]
+		tg := tags[pos]
 		if tg == 0 {
-			if uint64(len(b)) >= uint64(bytesKeyNullSentinel) || uint64(len(t.keyArena))+uint64(len(b)) > math.MaxUint32 {
+			if uint64(len(b)) >= uint64(bytesKeyNullSentinel) || uint64(len(keyArena))+uint64(len(b)) > math.MaxUint32 {
 				return -1, false, false
 			}
-			idx := len(t.keyHashes)
-			t.tags[pos] = tag
-			t.slotIdx[pos] = int32(idx)
-			t.keyHashes = append(t.keyHashes, h)
-			off := uint32(len(t.keyArena))
-			t.keyArena = append(t.keyArena, b...)
-			t.keyOff = append(t.keyOff, off)
-			t.keyLen = append(t.keyLen, uint32(len(b)))
-			for i := 0; i < t.numAggs; i++ {
-				t.aggs = append(t.aggs, typedAggAccum{})
-			}
+			idx := len(keyHashes)
+			tags[pos] = tag
+			slotIdx[pos] = int32(idx)
+			t.keyHashes = append(keyHashes, h)
+			off := uint32(len(keyArena))
+			t.keyArena = append(keyArena, b...)
+			t.keyOff = append(keyOff, off)
+			t.keyLen = append(keyLen, blen)
+			t.appendZeroAggs()
 			return idx, true, true
 		}
 		if tg == tag {
-			idx := int(t.slotIdx[pos])
-			if t.keyHashes[idx] == h && t.keyLen[idx] == uint32(len(b)) {
-				off := t.keyOff[idx]
-				if bytes.Equal(t.keyArena[off:off+uint32(len(b))], b) {
+			idx := int(slotIdx[pos])
+			if keyHashes[idx] == h && keyLen[idx] == blen {
+				off := keyOff[idx]
+				if bytes.Equal(keyArena[off:off+blen], b) {
 					return idx, false, true
 				}
 			}
@@ -1552,30 +1847,31 @@ func (t *bytesKeyTypedGroupTable) findOrInsertBytes(b []byte, h uint64) (int, bo
 }
 
 func (t *bytesKeyTypedGroupTable) findOrInsertNull() (int, bool) {
-	if (len(t.keyHashes)+1)*10 >= len(t.tags)*7 {
+	if len(t.keyHashes) >= t.limit {
 		t.grow()
 	}
 	h := bytesKeyNullHash
 	tag := uint8(h>>56) | 1
-	mask := uint64(len(t.tags) - 1)
+	tags := t.tags
+	slotIdx := t.slotIdx
+	keyLen := t.keyLen
+	mask := uint64(len(tags) - 1)
 	pos := h & mask
 	for {
-		tg := t.tags[pos]
+		tg := tags[pos]
 		if tg == 0 {
 			idx := len(t.keyHashes)
-			t.tags[pos] = tag
-			t.slotIdx[pos] = int32(idx)
+			tags[pos] = tag
+			slotIdx[pos] = int32(idx)
 			t.keyHashes = append(t.keyHashes, h)
 			t.keyOff = append(t.keyOff, 0)
-			t.keyLen = append(t.keyLen, bytesKeyNullSentinel)
-			for i := 0; i < t.numAggs; i++ {
-				t.aggs = append(t.aggs, typedAggAccum{})
-			}
+			t.keyLen = append(keyLen, bytesKeyNullSentinel)
+			t.appendZeroAggs()
 			return idx, true
 		}
 		if tg == tag {
-			idx := int(t.slotIdx[pos])
-			if t.keyLen[idx] == bytesKeyNullSentinel {
+			idx := int(slotIdx[pos])
+			if keyLen[idx] == bytesKeyNullSentinel {
 				return idx, false
 			}
 		}
@@ -2290,7 +2586,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						k := ks[r]
 						v := vs[r]
 						h := pairHash(k, v)
-						if ws.parts[h&(pairHashPartitions-1)].insertWithHash(k, v, h) {
+						if ws.parts[pairHashPartIdx(h)].insertWithHash(k, v, h) {
 							newPairs++
 						}
 						if i&1023 == 1023 {
@@ -2314,7 +2610,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						k := ks[r]
 						v := vs[r]
 						h := pairHash(k, v)
-						if ws.parts[h&(pairHashPartitions-1)].insertWithHash(k, v, h) {
+						if ws.parts[pairHashPartIdx(h)].insertWithHash(k, v, h) {
 							newPairs++
 						}
 						if r&1023 == 1023 {
@@ -2422,7 +2718,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				if !vNull {
 					v := vs[r]
 					h := pairHash(k, v)
-					if ws.parts[h&(pairHashPartitions-1)].insertWithHash(k, v, h) {
+					if ws.parts[pairHashPartIdx(h)].insertWithHash(k, v, h) {
 						newPairs++
 					}
 				}
@@ -2701,8 +2997,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	// Merge & Finalize: Mode A (single int64 key: Q8, Q9)
 	// =========================================================================
 	if int64SingleMode {
-		// Parallel skew-proof partition merge over (k, v) pairs.
-		partCounts := make([]map[int64]int64, pairHashPartitions)
+		// Parallel skew-proof partition merge over (k, v) pairs using flat
+		// pointer-free int64CountTable (zero Go map[int64]int64 / GC scan overhead).
+		partCounts := make([]*int64CountTable, pairHashPartitions)
 		var (
 			wg       sync.WaitGroup
 			mergeErr atomic.Pointer[error]
@@ -2721,14 +3018,22 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					if mergeErr.Load() != nil {
 						return
 					}
-					var mergedSet *pairHashSet
+					// Pick the largest worker set as merge target to minimize re-inserts & grows.
+					bestIdx := -1
+					bestLen := 0
+					for wi, ws := range workerStates {
+						if ws != nil && ws.parts[pi] != nil && len(ws.parts[pi].pairs) > bestLen {
+							bestLen = len(ws.parts[pi].pairs)
+							bestIdx = wi
+						}
+					}
+					if bestIdx < 0 {
+						continue
+					}
+					mergedSet := workerStates[bestIdx].parts[pi]
+					workerStates[bestIdx].parts[pi] = nil
 					for _, ws := range workerStates {
 						if ws == nil || ws.parts[pi] == nil || len(ws.parts[pi].pairs) == 0 {
-							continue
-						}
-						if mergedSet == nil {
-							mergedSet = ws.parts[pi]
-							ws.parts[pi] = nil
 							continue
 						}
 						srcPairs := ws.parts[pi].pairs
@@ -2759,12 +3064,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					if mergedSet == nil || len(mergedSet.pairs) == 0 {
 						continue
 					}
-					kc := make(map[int64]int64, 64)
+					kc := newInt64CountTable(min(len(mergedSet.pairs), 256))
 					for _, kv := range mergedSet.pairs {
-						kc[kv.k]++
+						kc.inc(kv.k)
 					}
 					usedMem.Add(-int64(len(mergedSet.pairs)) * pairEntryBytes)
-					if err := addMem(int64(len(kc)) * 16); err != nil {
+					if err := addMem(kc.approxBytes()); err != nil {
 						mergeErr.CompareAndSwap(nil, &err)
 						return
 					}
@@ -2835,7 +3140,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		ensureDistinctLen(len(globalTable.keys))
 
 		for pi, kc := range partCounts {
-			for k, c := range kc {
+			if kc == nil {
+				continue
+			}
+			for i, k := range kc.keys {
 				gi, inserted := globalTable.findOrInsert(k)
 				if inserted {
 					ensureDistinctLen(len(globalTable.keys))
@@ -2848,12 +3156,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						}
 					}
 				}
-				distinctCounts[gi] += c
+				distinctCounts[gi] += kc.counts[i]
 			}
-			if kc != nil {
-				usedMem.Add(-int64(len(kc)) * 16)
-				partCounts[pi] = nil
-			}
+			usedMem.Add(-kc.approxBytes())
+			partCounts[pi] = nil
 		}
 		for _, ws := range workerStates {
 			if ws == nil || ws.seenNullValKeys == nil {
@@ -3080,7 +3386,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						src := workerStates[wi].keys
 						rm := remap[wi]
 						for li, h := range src.keyHashes {
-							if int(h&(keyMergeShards-1)) != s {
+							if keyMergeShardIdx(h) != s {
 								continue
 							}
 							var gi int
@@ -3160,7 +3466,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			ws := workerStates[wi]
 			rm := remap[wi]
 			for li, h := range ws.keys.keyHashes {
-				rm[li] += int32(shardOffsets[h&(keyMergeShards-1)])
+				rm[li] += int32(shardOffsets[keyMergeShardIdx(h)])
 			}
 			srcAggStrCap := int64(cap(ws.keys.aggStrArena))
 			ws.keys = nil
