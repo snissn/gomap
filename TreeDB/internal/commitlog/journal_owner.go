@@ -1889,7 +1889,23 @@ func (j *CommandJournal) AppendCommandObservedWithOptionsAndFlush(
 	beforeAppend func() error,
 	afterAppend func(uint64, []*CommandJournalStableRotation) error,
 ) (uint64, bool, error) {
-	return j.appendCommandWithFlush(env, durabilitycut.Enabled(), flushSync, beforeAppend, afterAppend, opts)
+	lsn, deferred, _, err := j.appendCommandWithFlush(env, durabilitycut.Enabled(), flushSync, flushSync, beforeAppend, afterAppend, opts)
+	return lsn, deferred, err
+}
+
+// AppendCommandObservedAndFlushWithOptions appends a command frame and, when
+// flush is true, flushes (and optionally fsyncs) under the same journal mutex
+// acquisition. For relaxed V2 frames on a writable MAP_SHARED fixed container,
+// this encodes directly into shared memory without copying through fixed.pending.
+func (j *CommandJournal) AppendCommandObservedAndFlushWithOptions(
+	env CommandEnvelope,
+	opts CommandAppendOptions,
+	flush bool,
+	flushSync bool,
+	beforeAppend func() error,
+	afterAppend func(uint64, []*CommandJournalStableRotation) error,
+) (uint64, bool, bool, error) {
+	return j.appendCommandWithFlush(env, durabilitycut.Enabled(), flush, flushSync, beforeAppend, afterAppend, opts)
 }
 
 // ActivePath returns the current active segment path safely under j.mu.
@@ -1910,19 +1926,21 @@ func (j *CommandJournal) appendCommand(
 	afterAppend func(uint64, []*CommandJournalStableRotation) error,
 	opts CommandAppendOptions,
 ) (uint64, bool, error) {
-	return j.appendCommandWithFlush(env, observe, false, beforeAppend, afterAppend, opts)
+	lsn, deferred, _, err := j.appendCommandWithFlush(env, observe, false, false, beforeAppend, afterAppend, opts)
+	return lsn, deferred, err
 }
 
 func (j *CommandJournal) appendCommandWithFlush(
 	env CommandEnvelope,
 	observe bool,
+	flush bool,
 	flushSync bool,
 	beforeAppend func() error,
 	afterAppend func(uint64, []*CommandJournalStableRotation) error,
 	opts CommandAppendOptions,
-) (uint64, bool, error) {
+) (uint64, bool, bool, error) {
 	if j == nil {
-		return 0, false, errors.New("commitlog: command journal is closed")
+		return 0, false, false, errors.New("commitlog: command journal is closed")
 	}
 	immutableHooks := opts.ImmutableHooks
 	trustedPayload := opts.TrustedPayload
@@ -1936,7 +1954,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 		if probe.Kind == CommandKindRawKVBatch && probe.Payload == nil {
 			payload, err := EncodeRawKVBatchPayload(nil)
 			if err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 			probe.Payload = payload
 			env.Payload = payload
@@ -1954,13 +1972,13 @@ func (j *CommandJournal) appendCommandWithFlush(
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.writer == nil || j.owner == nil {
-		return 0, false, errors.New("commitlog: command journal is closed")
+		return 0, false, false, errors.New("commitlog: command journal is closed")
 	}
 	if err := j.emitDirectCommandWALAppendBeforeLocked(observe); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if env.LSN != 0 {
-		return 0, false, errors.New("commitlog: command journal owns lsn assignment")
+		return 0, false, false, errors.New("commitlog: command journal owns lsn assignment")
 	}
 	// Validate shape/capacity before any rotation or reservation. A V2 plan
 	// can be reused only while its borrowed input has crossed no callback
@@ -1972,7 +1990,7 @@ func (j *CommandJournal) appendCommandWithFlush(
 		// Nil means an explicit empty batch, not a malformed empty payload.
 		payload, err := EncodeRawKVBatchPayload(nil)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		probe.Payload = payload
 		env.Payload = payload
@@ -2004,20 +2022,20 @@ func (j *CommandJournal) appendCommandWithFlush(
 		plan = prePlan
 		size = preSize
 		if err := j.writer.commandFrameSizeError(size); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 	} else if err := prepareFrame(); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if beforeAppend != nil {
 		if err := beforeAppend(); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		if !immutableHooks {
 			// Both codecs borrow nested extension headers. Refresh their shape and
 			// size after the hook, before selecting a successor or reserving an LSN.
 			if err := prepareFrame(); err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 		}
 	}
@@ -2032,34 +2050,38 @@ func (j *CommandJournal) appendCommandWithFlush(
 	deferRotationNamespace := (!j.sharedOwner || deferSharedRelaxed) && v2 && (probe.DurabilityClass == CommandDurabilityRelaxed || (opts.DeferRotationNamespace && !observe))
 	previousSegment := j.segmentSeq
 	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, rotationRelaxed, observe); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if j.segmentSeq != previousSegment {
 		if !immutableHooks {
 			// Rotation can invoke mutable observers/onSegmentRotated. Refresh both
 			// codecs and verify the installed actual capacity before assignment.
 			if err := prepareFrame(); err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 		}
 		if int64(size) > int64(1<<63-1)-segmentHeaderSize || !j.writer.fixedFitsAppend(int64(segmentHeaderSize)+int64(size)) {
 			// Keep already-created rotation tokens in their existing pending
 			// custody. Do not loop through callbacks or resize a pinned successor.
-			return 0, false, ErrRecordTooLarge
+			return 0, false, false, ErrRecordTooLarge
 		}
 	}
 	lsn, err := j.reserveLSNLocked()
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	env.LSN = lsn
+	flushedDirectly := false
 	if v2 {
 		// Only assignment changed since the final preparation. Validate the
 		// ACTUAL identity, then consume this private plan with no callbacks in
 		// between. It grants no reusable or caller-asserted validation bypass.
 		plan.env.LSN = lsn
 		err = validateCommandEnvelopeV2Identity(plan.env)
-		if err == nil {
+		if err == nil && flush && !flushSync && !observe && relaxed && !opts.DeferFixedFlush {
+			flushedDirectly, err = j.writer.tryAppendFixedCommandV2DirectMmap(plan)
+		}
+		if err == nil && !flushedDirectly {
 			err = j.writer.appendCommandV2Prepared(plan)
 		}
 	} else {
@@ -2072,22 +2094,22 @@ func (j *CommandJournal) appendCommandWithFlush(
 			// partial bytes. Trigger the file-sync error hook immediately (poisoning
 			// the pool under lock) and return the reserved LSN.
 			_ = j.fileSync.recordFailure(err)
-			return lsn, false, err
+			return lsn, false, false, err
 		}
 		if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
-			return 0, false, errors.Join(err, rollbackErr)
+			return 0, false, false, errors.Join(err, rollbackErr)
 		}
-		return 0, false, err
+		return 0, false, false, err
 	}
 	j.recordAppendedLSNLocked(lsn)
 	fixedFlushDeferred := opts.DeferFixedFlush && !observe && j.writer.fixed != nil
 	if afterAppend != nil {
 		rotations, err := j.takePendingStableRotationsWithFlushModeLocked(fixedFlushDeferred)
 		if err != nil {
-			return lsn, false, err
+			return lsn, false, flushedDirectly, err
 		}
 		if err := afterAppend(lsn, rotations); err != nil {
-			return lsn, false, err
+			return lsn, false, flushedDirectly, err
 		}
 	}
 	if j.segmentSeq != previousSegment && len(j.pendingStableRotations) == 0 &&
@@ -2095,19 +2117,26 @@ func (j *CommandJournal) appendCommandWithFlush(
 		total := int64(segmentHeaderSize) + int64(size)
 		if total >= fixedWALBulkStreamMinIncoming && (j.segmentTargetBytes <= 0 || j.writer.ActiveBytes()+total < j.segmentTargetBytes) {
 			if err := j.maybeStartFixedWALAheadLocked(total, rotationRelaxed); err != nil {
-				return lsn, false, j.writer.poisonCommandBuffer(err)
+				return lsn, false, flushedDirectly, j.writer.poisonCommandBuffer(err)
 			}
 		}
 	}
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
-		return lsn, false, err
+		return lsn, false, flushedDirectly, err
 	}
-	if flushSync {
-		if err := j.flushDirectCommandWALLocked(true, observe); err != nil {
-			return lsn, false, err
-		}
+	if !flush || (fixedFlushDeferred && !flushSync) {
+		return lsn, fixedFlushDeferred, false, nil
 	}
-	return lsn, fixedFlushDeferred, nil
+	if flushedDirectly {
+		return lsn, false, true, nil
+	}
+	if !flushSync && !observe && j.writer.fixed == nil && j.writer.pendingBatchRecs == 0 && len(j.writer.commandBuf) == 0 && (j.writer.bw == nil || j.writer.bw.Buffered() == 0) {
+		return lsn, false, true, nil
+	}
+	if err := j.flushDirectCommandWALLocked(flushSync, observe); err != nil {
+		return lsn, false, true, err
+	}
+	return lsn, false, true, nil
 }
 
 // AppendRawKVPointCommandV2ObservedAndFlush encodes and appends a single

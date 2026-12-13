@@ -1750,6 +1750,108 @@ func (w *Writer) appendFixedCommandV2Prepared(plan commandFrameV2Encoding) error
 	return nil
 }
 
+// tryAppendFixedCommandV2DirectMmap encodes a relaxed V2 command frame directly
+// into the writable MAP_SHARED fixed-WAL extent (bypassing w.fixed.pending and
+// the subsequent flush copy) and atomically publishes relaxedFrontier. Returns
+// handled=false when preconditions are not met so the caller falls back to the
+// standard pending-buffer + flush path.
+func (w *Writer) tryAppendFixedCommandV2DirectMmap(plan commandFrameV2Encoding) (handled bool, err error) {
+	if plan.env.DurabilityClass != CommandDurabilityRelaxed || plan.env.LSN == 0 || w == nil || w.cipher != nil || w.fixed == nil || w.commandBufferError() != nil {
+		return false, nil
+	}
+	state := w.fixed
+	if len(state.pending) != 0 || w.pendingBatchRecs != 0 || len(w.commandBuf) != 0 || (w.bw != nil && w.bw.Buffered() != 0) {
+		return false, nil
+	}
+	if state.lastLSN != 0 && plan.env.LSN <= state.lastLSN {
+		return false, nil
+	}
+	if err := w.commandFrameSizeError(plan.total); err != nil {
+		return true, err
+	}
+	if plan.total > int(^uint(0)>>1)-segmentHeaderSize {
+		return true, ErrRecordTooLarge
+	}
+	total := int64(segmentHeaderSize) + int64(plan.total)
+	end, err := fixedWALExtentEnd(state.physical, total)
+	if err != nil || end > state.capacity || int64(len(state.mmap)) < end {
+		return false, nil
+	}
+	if state.relaxedFrontier != state.physical {
+		storeFixedWALRelaxedFrontier(state.mmap, state.physical)
+		state.relaxedFrontier = state.physical
+	}
+	image := state.mmap[state.physical:end]
+	// Establish the non-zero extent witness prefix BEFORE writing any frame
+	// bytes into shared memory so a crash during encoding never leaves
+	// non-zero payload bytes after an all-zero witness probe.
+	header := image[:fixedWALWitnessSize]
+	copy(header, fixedWALExtentMagic[:])
+	copy(header[8:24], state.identity[:])
+	binary.LittleEndian.PutUint64(header[24:32], uint64(state.physical))
+	binary.LittleEndian.PutUint64(header[32:40], uint64(state.logical))
+	binary.LittleEndian.PutUint64(header[40:48], uint64(total))
+	binary.LittleEndian.PutUint64(header[48:56], uint64(end))
+	binary.LittleEndian.PutUint64(header[56:64], plan.env.LSN)
+	binary.LittleEndian.PutUint64(header[64:72], plan.env.LSN)
+	if !state.tailZeroed {
+		clear(header[72:96])
+	}
+
+	seg := image[fixedWALWitnessSize : fixedWALWitnessSize+int(total)]
+	frame := plan.encodeTo(seg[segmentHeaderSize:segmentHeaderSize])
+	binary.LittleEndian.PutUint32(seg[:4], uint32(len(frame)))
+	var frameCRC uint32
+	if plan.hasPayloadCRC {
+		frameCRC = crc32IEEECombine(crc.Checksum(frame[:commandFrameHeaderSize]), plan.payloadCRC, len(plan.env.Payload))
+		if sections := frame[commandFrameHeaderSize+len(plan.env.Payload):]; len(sections) > 0 {
+			frameCRC = crc32IEEECombine(frameCRC, crc.Checksum(sections), len(sections))
+		}
+	} else {
+		frameCRC = crc.Checksum(frame)
+	}
+	binary.LittleEndian.PutUint32(seg[4:8], frameCRC)
+	var extentCRC uint32
+	if len(seg) >= 2048 {
+		extentCRC = crc32IEEECombine(crc.Checksum(seg[:segmentHeaderSize]), frameCRC, len(frame))
+	} else {
+		extentCRC = crc.Checksum(seg)
+	}
+
+	binary.LittleEndian.PutUint32(header[72:76], extentCRC)
+	headerCRC := crc.Checksum(header[:92])
+	binary.LittleEndian.PutUint32(header[92:96], headerCRC)
+
+	padStart := fixedWALWitnessSize + int(total)
+	footerStart := len(image) - fixedWALWitnessSize
+	if !state.tailZeroed && padStart < footerStart {
+		clear(image[padStart:footerStart])
+	}
+	footer := image[footerStart:]
+	if state.tailZeroed {
+		copy(footer[:8], fixedWALEndMagic[:])
+		copy(footer[8:76], header[8:76])
+	} else {
+		copy(footer, header)
+		copy(footer, fixedWALEndMagic[:])
+	}
+	binary.LittleEndian.PutUint32(footer[92:96], headerCRC^fixedWALExtentToEndMagicCRCDiff)
+
+	storeFixedWALRelaxedFrontier(state.mmap, end)
+	state.relaxedFrontier = end
+	state.mmapDirty = true
+	if int64(plan.total) > state.maxIncoming {
+		state.maxIncoming = int64(plan.total)
+	}
+	state.logical += total
+	state.physical = end
+	state.lastLSN = plan.env.LSN
+	w.size += total
+	w.cleanEmptySynced = false
+	w.observeWriteSyscalls(0, uint64(len(image)), 0, nil)
+	return true, nil
+}
+
 // appendRawKVPointCommandV2Direct encodes a single-op RawKVBatchV1 Set/Delete
 // V2 command frame directly into w.scratch (stream WAL) or w.fixed.pending
 // (fixed-capacity WAL) with zero intermediate payload allocations.

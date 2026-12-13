@@ -3358,14 +3358,14 @@ func (db *DB) appendRawKVBatchPayloadCommandWALPreparedCaptureWithTrust(prepare 
 	if measured {
 		requestTiming.BackendIntentPlanningSerialization += time.Since(backendStart)
 	}
-	intent := &commandWALBatchIntent{
+	intent := commandWALBatchIntent{
 		kind: commitlog.CommandKindRawKVBatch, scope: commitlog.CommandScopeRawKV,
 		payloadFormat: commitlog.PayloadFormatRawKVBatchV1, payload: payload, trustedPayload: trusted, trustedNoExternalRIDs: trustedNoExternalRIDs,
 		statsPath: commandWALAppendStatsPayload, statsPathSet: true,
 		capturedDurable: mode == RawKVCommandWALAppendCapturedDurable,
 		durableLaneHint: mode.durableLaneHint(),
 	}
-	lsn, err := db.appendCommandWALIntentWithTiming(intent, mode.sync(), func() *CommandWALRequestTiming {
+	lsn, err := db.appendCommandWALIntentWithTiming(&intent, mode.sync(), func() *CommandWALRequestTiming {
 		if measured {
 			return &requestTiming
 		}
@@ -3702,6 +3702,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	var lsn uint64
 	var fixedFlushDeferred bool
 	poolHandledFlush := false
+	fusedFlushAttempted := false
 	if db.commandJournalPool != nil {
 		lsn, fixedFlushDeferred, err = db.commandJournalPool.AppendCommandOnLane(
 			db.commandJournalPool.NextLaneIndexForAppend(len(intent.payload), sync || intent.capturedDurable || intent.deferredDurableParticipant || intent.durableLaneHint),
@@ -3723,6 +3724,24 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 				HasPayloadCRC:            intent.hasPayloadCRC,
 			}, sync, beforeAppend, afterAppend)
 		poolHandledFlush = true
+	} else if requestTiming == nil && !sync && !intent.capturedDurable && !deferCapturedFixed {
+		lsn, fixedFlushDeferred, fusedFlushAttempted, err = db.commandJournal.AppendCommandObservedAndFlushWithOptions(commitlog.CommandEnvelope{
+			Version:         commitlog.CommandFrameVersionV2,
+			DurabilityClass: class,
+			Kind:            intent.kind,
+			Scope:           intent.scope,
+			BaseAppliedLSN:  baseAppliedLSN,
+			PayloadFormat:   intent.payloadFormat,
+			Payload:         intent.payload,
+		}, commitlog.CommandAppendOptions{
+			ImmutableHooks:         true,
+			TrustedPayload:         intent.trustedPayload,
+			TrustedNoExternalRIDs:  intent.trustedNoExternalRIDs,
+			DeferFixedFlush:        false,
+			DeferRotationNamespace: false,
+			PayloadCRC:             intent.payloadCRC,
+			HasPayloadCRC:          intent.hasPayloadCRC,
+		}, true, false, beforeAppend, afterAppend)
 	} else {
 		lsn, fixedFlushDeferred, err = db.commandJournal.AppendCommandObservedWithOptions(commitlog.CommandEnvelope{
 			Version:         commitlog.CommandFrameVersionV2,
@@ -3759,6 +3778,10 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		intent.coveredRange[0] = CommandWALLSNRange{First: lsn, Last: lsn}
 	}
 	if err != nil {
+		if fusedFlushAttempted {
+			db.observeCommandWALFlush(appendPath, false, 0)
+			db.commandWALFlushPoisoned.Store(true)
+		}
 		if requestTiming != nil {
 			requestTiming.PostAppendPendingLSNBookkeeping += time.Since(postAppendStart)
 		}
@@ -3778,7 +3801,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		requestTiming.PostAppendPendingLSNBookkeeping += time.Since(postAppendStart)
 	}
 	flushStart := time.Time{}
-	skipPostAppendFlush := intent.capturedDurable || fixedFlushDeferred || poolHandledFlush
+	skipPostAppendFlush := intent.capturedDurable || fixedFlushDeferred || poolHandledFlush || fusedFlushAttempted
 	if requestTiming != nil {
 		requestTiming.FlushObserved = !skipPostAppendFlush
 		requestTiming.Sync = actualSync
@@ -3805,6 +3828,14 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 			}
 		} else {
 			flushErr = db.flushCommandWALForPath(sync, true, appendPath)
+		}
+	} else if fusedFlushAttempted {
+		if db.testFailCommandWALFlush.Load() {
+			flushErr = errTestCommandWALFlushFailpoint
+		}
+		db.observeCommandWALFlush(appendPath, false, 0)
+		if flushErr != nil {
+			db.commandWALFlushPoisoned.Store(true)
 		}
 	} else if poolHandledFlush && !intent.capturedDurable && db.testFailCommandWALFlush.Load() {
 		flushErr = errTestCommandWALFlushFailpoint
