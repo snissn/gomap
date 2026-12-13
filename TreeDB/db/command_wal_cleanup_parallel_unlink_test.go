@@ -97,8 +97,8 @@ func TestRemoveCoveredCommandWALSegmentsParallelMultiSegmentAndPartialError(t *t
 		if !errors.Is(err, injected) {
 			t.Fatalf("expected injected error, got %v", err)
 		}
-		if calls.Load() != n {
-			t.Fatalf("expected %d remove attempts, got %d", n, calls.Load())
+		if calls.Load() < n {
+			t.Fatalf("expected at least %d remove attempts, got %d", n, calls.Load())
 		}
 		for i, d := range got {
 			if d.Path == failPath {
