@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -387,7 +388,12 @@ func TestCommandWALClosedSegmentPreScanReusesAndFallsBackOnChange(t *testing.T) 
 		t.Fatal(err)
 	}
 	preScan := database.StartCommandWALClosedSegmentPreScan()
-	if preScan == nil {
+	if runtime.GOOS == "windows" {
+		if preScan != nil {
+			preScan.Close()
+			t.Fatal("expected nil closed-segment pre-scan on windows")
+		}
+	} else if preScan == nil {
 		t.Fatal("expected non-nil closed-segment pre-scan")
 	}
 	if err := database.RefreshCommandWALCheckpointFallback(); err != nil {

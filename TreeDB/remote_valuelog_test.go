@@ -100,7 +100,7 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 			return os.MkdirAll(filepath.Join(dstDir, rel), 0o755)
 		}
 		base := filepath.Base(relSlash)
-		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") {
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".tmp") {
 			return nil
 		}
 		raw, err := os.ReadFile(path)
@@ -308,7 +308,7 @@ func buildRemoteIndexOnlyFixture(t *testing.T, numKeys int) (dstDir string, capt
 			return os.MkdirAll(filepath.Join(dstDir, rel), 0o755)
 		}
 		base := filepath.Base(relSlash)
-		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") {
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".tmp") {
 			return nil
 		}
 		raw, err := os.ReadFile(path)
@@ -807,7 +807,7 @@ func TestHybridRemoteReadWrite_PendingWALReplayAndStandaloneLeafLogRespectRemote
 				return err
 			}
 			base := filepath.Base(rel)
-			if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") {
+			if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".tmp") {
 				return nil
 			}
 			target := filepath.Join(crashDir, rel)

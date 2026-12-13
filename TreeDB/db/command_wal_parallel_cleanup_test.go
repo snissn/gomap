@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -128,6 +129,9 @@ func TestCommandWALParallelCleanupScan_DeterministicOrderAndCleanup(t *testing.T
 // validates and reuses closed segments across lanes during checkpoint cleanup,
 // and falls back fail-closed if a closed segment is modified after pre-scan.
 func TestCommandWALClosedSegmentPreScan_MultiLanePoolReusesAndFallsBack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("closed-segment pre-scan is disabled on windows to prevent concurrent unlink sharing violations")
+	}
 	dir := t.TempDir()
 	database, err := Open(Options{
 		Dir:                    dir,
@@ -241,6 +245,9 @@ func TestCommandWALClosedSegmentPreScan_MultiLanePoolReusesAndFallsBack(t *testi
 // reuses pre-scanned entries in finishCommandWALCleanupPreScan, and fails
 // closed if the stream segment is modified after pre-scan.
 func TestCommandWALClosedSegmentPreScan_SingleLaneMixedFixedAndStream(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("closed-segment pre-scan is disabled on windows to prevent concurrent unlink sharing violations")
+	}
 	dir := t.TempDir()
 	database, err := Open(Options{
 		Dir:                    dir,

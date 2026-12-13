@@ -269,7 +269,11 @@ func (db *DB) scanPreScannedClosedWALEntry(entry *preScannedClosedWALEntry, maxS
 // applicable. Callers must pass the result to
 // CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan or call Close().
 func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreScan {
-	if db == nil || !db.commandWAL || db.readOnly || durabilitycut.Enabled() || db.testCommandWALCleanupHooks != nil {
+	// Windows forbids unlinking a WAL segment while any open handle exists
+	// (ERROR_SHARING_VIOLATION). Pre-scan opens closed WAL segments outside
+	// maintenanceMu/commandWALCleanupMu, which can collide with a concurrent
+	// checkpoint or maintenance cleanup trying to unlink the same segment.
+	if db == nil || !db.commandWAL || db.readOnly || runtime.GOOS == "windows" || durabilitycut.Enabled() || db.testCommandWALCleanupHooks != nil {
 		return nil
 	}
 	db.teardownMu.RLock()
@@ -531,6 +535,12 @@ func (db *DB) scanCommandWALCleanupProof(proof durableWALCleanupProofV1, scanSea
 }
 
 func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProofV1, scanSealedPrefix bool, preScan *CommandWALClosedSegmentPreScan) ([]commandWALSegmentCleanupDecision, error) {
+	if preScan != nil {
+		// Always close any unconsumed pre-scan descriptors before returning to
+		// the unlink phase or falling back to a fresh scan. Consumed entries
+		// already transferred ownership into decision.file (entry.file = nil).
+		defer preScan.Close()
+	}
 	if preScan != nil && !durabilitycut.Enabled() && db.testCommandWALCleanupHooks == nil {
 		<-preScan.done
 		if preScan.usable && len(preScan.entries) > 0 && proof.cleanupThrough >= preScan.seenLSNFloor && ((proof.journalPool != nil) == preScan.pool) {
@@ -538,6 +548,7 @@ func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProof
 				return decisions, err
 			}
 		}
+		preScan.Close()
 	}
 	var beforeSegment func(string)
 	openPrefix := os.Open
