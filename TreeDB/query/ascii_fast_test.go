@@ -405,6 +405,10 @@ func TestTruncateAndFitFixedCharUTF8Bytes(t *testing.T) {
 	if err != nil || string(got) != "abcd" {
 		t.Fatalf("fitFixedCharUTF8Bytes trunc ASCII = %q, %v", string(got), err)
 	}
+	got, err = fitFixedCharUTF8Bytes([]byte("abcd日本語"), 4, nil)
+	if err != nil || string(got) != "abcd" {
+		t.Fatalf("fitFixedCharUTF8Bytes trunc ASCII prefix + UTF-8 tail = %q, %v", string(got), err)
+	}
 	got, err = fitFixedCharUTF8Bytes([]byte("αβ"), 4, nil)
 	if err != nil || string(got) != "αβ  " {
 		t.Fatalf("fitFixedCharUTF8Bytes pad UTF-8 = %q, %v", string(got), err)

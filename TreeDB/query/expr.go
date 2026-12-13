@@ -5033,7 +5033,8 @@ func fitFixedCharUTF8Bytes(b []byte, width int, arena *ByteArena) ([]byte, error
 		return nil, fmt.Errorf("length for type char cannot exceed %d", maxCharTypmod)
 	}
 	var count int
-	if isASCIIBytes(b) {
+	prefixLen := min(width, len(b))
+	if isASCIIBytes(b[:prefixLen]) {
 		if len(b) >= width {
 			return b[:width], nil
 		}
