@@ -329,6 +329,14 @@ func TestCompactStorageFullStandaloneCOWLeafPackPromotionAndReopen(t *testing.T)
 		}
 	})
 
+	// Seed a disjoint cold collection first so its outer leaf pages remain live
+	// inside sealed generation 1 while hot churn in "users" seals generation 1
+	// with high dead-byte ratio, deterministically producing a partially-live
+	// leaf-generation pack candidate regardless of GOMAXPROCS or leaf batching.
+	coldCol := createStandaloneCOWBSONCollection(t, manager, "cold_users")
+	const coldDocCount = 64
+	coldScores := populateStandaloneCOWBSONChurn(t, database, coldCol, coldDocCount, 0)
+
 	col := createStandaloneCOWBSONCollection(t, manager, "users")
 	const (
 		docCount = 256
@@ -358,6 +366,7 @@ func TestCompactStorageFullStandaloneCOWLeafPackPromotionAndReopen(t *testing.T)
 	if stats.LeafGenerationGC.FilesDeleted == 0 || leafAfter >= leafBefore {
 		t.Fatalf("expected packed leaf_vlog reclamation: files_deleted=%d before=%d after=%d", stats.LeafGenerationGC.FilesDeleted, leafBefore, leafAfter)
 	}
+	verifyStandaloneCOWBSONState(t, coldCol, coldDocCount, 0, coldScores, "")
 	verifyStandaloneCOWBSONState(t, col, docCount, rounds, scores, "")
 
 	if err := manager.Close(); err != nil {
@@ -373,6 +382,11 @@ func TestCompactStorageFullStandaloneCOWLeafPackPromotionAndReopen(t *testing.T)
 		_ = reopenedMgr.Close()
 		_ = reopenedDB.Close()
 	}()
+	reopenedColdCol, err := reopenedMgr.OpenCollection("cold_users")
+	if err != nil {
+		t.Fatalf("reopened OpenCollection(cold_users): %v", err)
+	}
+	verifyStandaloneCOWBSONState(t, reopenedColdCol, coldDocCount, 0, coldScores, "")
 	reopenedCol, err := reopenedMgr.OpenCollection("users")
 	if err != nil {
 		t.Fatalf("reopened OpenCollection(users): %v", err)

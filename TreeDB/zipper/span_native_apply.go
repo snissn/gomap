@@ -162,6 +162,192 @@ func (b *spanNativeRangeLeafBatcher) flush(z *Zipper, outputs *spanNativeLeafOut
 	return nil
 }
 
+const (
+	// Keep serial leaf batches bounded (128 KiB backing) and flush just below
+	// cachingLeafPageLog.appendLeafPages inner worker fan-out (>=16 pages) so
+	// concurrent multi-domain serial root builds coalesce into full 8-record
+	// value-log frames without oversubscribing CPU cores.
+	serialLeafBatchCap            = 32
+	serialLeafBatchFlushThreshold = 15
+	serialDeferredLeafFileID      = spanNativeDeferredFileID
+)
+
+type serialStagedInternalEntry struct {
+	key         []byte
+	ref         page.ChildRef
+	sourceIndex uint16
+	existing    bool
+}
+
+type serialLeafBatcher struct {
+	backing     [serialLeafBatchCap][page.PageSize]byte
+	pages       [serialLeafBatchCap][]byte
+	refsScratch [serialLeafBatchCap]page.ChildRef
+	staged      []serialStagedInternalEntry
+	count       int
+}
+
+var serialLeafBatcherPool = sync.Pool{
+	New: func() any {
+		return &serialLeafBatcher{
+			staged: make([]serialStagedInternalEntry, 0, serialLeafBatchCap),
+		}
+	},
+}
+
+func acquireSerialLeafBatcher() *serialLeafBatcher {
+	b := serialLeafBatcherPool.Get().(*serialLeafBatcher)
+	b.count = 0
+	b.staged = b.staged[:0]
+	return b
+}
+
+func releaseSerialLeafBatcher(b *serialLeafBatcher) {
+	if b == nil {
+		return
+	}
+	b.count = 0
+	clear(b.staged)
+	b.staged = b.staged[:0]
+	clear(b.pages[:])
+	if cap(b.staged) > 1024 {
+		b.staged = make([]serialStagedInternalEntry, 0, serialLeafBatchCap)
+	}
+	serialLeafBatcherPool.Put(b)
+}
+
+func isSerialDeferredLeafRef(ref page.ChildRef) bool {
+	return ref.Kind == page.ChildRefLeafLog && ref.Log.FileID == serialDeferredLeafFileID
+}
+
+func (z *Zipper) leafPageLogSupportsBatch() bool {
+	if z == nil || z.leafPageLog == nil {
+		return false
+	}
+	if _, ok := z.leafPageLog.(LeafPageBatchLog); ok {
+		return true
+	}
+	return leafPageLogConsumesPreparedPayloads(z.leafPageLog, true)
+}
+
+func (z *Zipper) persistSerialLeafPageBatchDataToLog(log LeafPageLog, leafPages [][]byte, refs []page.ChildRef, metrics *adaptive.Metrics) ([]page.ChildRef, error) {
+	if len(leafPages) > 1 && leafPageLogConsumesPreparedPayloads(log, true) {
+		payloadLease := acquireSpanNativeLeafLogPayloadSlice(len(leafPages))
+		payloads := payloadLease.items
+		payloadArena := acquireSpanNativeLeafLogPayloadArena(estimateSpanNativeLeafLogPayloadArenaCap(leafPages))
+		for i, leafPage := range leafPages {
+			var err error
+			payloadArena.buf, payloads[i], _, err = valuelog.MaybeAppendCompactLeafLogPayloadTo(payloadArena.buf, leafPage)
+			if err != nil {
+				releaseSpanNativeLeafLogPayloadSlice(payloadLease)
+				releaseSpanNativeLeafLogPayloadArena(payloadArena)
+				return nil, err
+			}
+		}
+		out, err := z.persistPreparedLeafPageBatchDataToLog(log, leafPages, payloads, refs, metrics)
+		releaseSpanNativeLeafLogPayloadSlice(payloadLease)
+		releaseSpanNativeLeafLogPayloadArena(payloadArena)
+		return out, err
+	}
+	return z.persistLeafPageBatchDataToLog(log, leafPages, refs, metrics)
+}
+
+func (b *serialLeafBatcher) persistLeafPageData(z *Zipper, leafPage []byte, metrics *adaptive.Metrics) (page.ChildRef, error) {
+	if len(leafPage) != page.PageSize || b.count >= serialLeafBatchCap {
+		return z.persistLeafPageData(leafPage, metrics)
+	}
+	slot := b.count
+	copy(b.backing[slot][:], leafPage)
+	b.pages[slot] = b.backing[slot][:]
+	b.count++
+	return page.LeafLogChildRef(page.LeafLogPtr{
+		FileID:   serialDeferredLeafFileID,
+		SubIndex: uint16(slot),
+	}), nil
+}
+
+func (b *serialLeafBatcher) persistLeafPageBatchDataTo(z *Zipper, leafPages [][]byte, refs []page.ChildRef, metrics *adaptive.Metrics) ([]page.ChildRef, error) {
+	if b.count+len(leafPages) > serialLeafBatchCap {
+		return z.persistSerialLeafPageBatchDataToLog(z.leafPageLog, leafPages, refs, metrics)
+	}
+	for _, lp := range leafPages {
+		if len(lp) != page.PageSize {
+			return z.persistSerialLeafPageBatchDataToLog(z.leafPageLog, leafPages, refs, metrics)
+		}
+	}
+	refs = refs[:0]
+	for _, lp := range leafPages {
+		slot := b.count
+		copy(b.backing[slot][:], lp)
+		b.pages[slot] = b.backing[slot][:]
+		b.count++
+		refs = append(refs, page.LeafLogChildRef(page.LeafLogPtr{
+			FileID:   serialDeferredLeafFileID,
+			SubIndex: uint16(slot),
+		}))
+	}
+	return refs, nil
+}
+
+func (b *serialLeafBatcher) flush(z *Zipper, metrics *adaptive.Metrics, rawLeaves *rawLeafEvidence) ([]page.ChildRef, error) {
+	if b == nil || b.count == 0 {
+		return nil, nil
+	}
+	refs, err := z.persistSerialLeafPageBatchDataToLog(z.leafPageLog, b.pages[:b.count], b.refsScratch[:0], metrics)
+	b.count = 0
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range refs {
+		recordZipperLeafLogPageRecordHintWrite(metrics, ref)
+		if rawLeaves != nil && ref.Kind == page.ChildRefLeafLog {
+			if err := checkedRawCount(&rawLeaves.next, ref.Log.ValueLogFileID(), 1); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return refs, nil
+}
+
+func (b *serialLeafBatcher) resetStaged() {
+	if b == nil {
+		return
+	}
+	clear(b.staged)
+	b.staged = b.staged[:0]
+}
+
+func recordRawLeafReplacement(raw *rawLeafEvidence, old, next page.ChildRef, splits []Split) error {
+	hasDeferred := isSerialDeferredLeafRef(next)
+	if !hasDeferred {
+		for _, s := range splits {
+			if isSerialDeferredLeafRef(s.Ref) {
+				hasDeferred = true
+				break
+			}
+		}
+	}
+	if !hasDeferred {
+		return raw.replacement(old, next, splits)
+	}
+	if err := raw.remove(old); err != nil {
+		return err
+	}
+	if next.Kind == page.ChildRefLeafLog && !isSerialDeferredLeafRef(next) {
+		if err := checkedRawCount(&raw.next, next.Log.ValueLogFileID(), 1); err != nil {
+			return err
+		}
+	}
+	for _, s := range splits {
+		if s.Ref.Kind == page.ChildRefLeafLog && !isSerialDeferredLeafRef(s.Ref) {
+			if err := checkedRawCount(&raw.next, s.Ref.Log.ValueLogFileID(), 1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 const spanNativeLeafLogPayloadArenaMaxCap = 16 << 20
 
 var spanNativeLeafLogPayloadArenaBucketCaps = [...]int{
