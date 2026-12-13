@@ -1253,6 +1253,36 @@ func TestColumnarLateTopN_ComputedSecondaryOrderKeyPreservesErrors(t *testing.T)
 	if _, err := cp.Execute(ctx); err == nil {
 		t.Fatalf("expected evaluation error from computed secondary ORDER BY key, got nil")
 	}
+
+	// Fallible filter (WHERE MOD(1, d) = 0 ORDER BY ts, d LIMIT 1) must also
+	// disable whole-part Top-K pruning so division by zero in a higher part is
+	// never suppressed.
+	filterErrPlan := query.QueryPlan{
+		Filter: query.Eq(
+			query.Call("MOD", query.Lit(query.Int64Value(1)), query.Field("d")),
+			query.Lit(query.Int64Value(0)),
+		),
+		PostProject: []query.NamedExpr{
+			{Name: "ts", Expr: query.Field("ts")},
+			{Name: "payload", Expr: query.Field("payload")},
+		},
+		OrderBy: []query.OrderBySpec{
+			{Field: "ts", Desc: false},
+			{Field: "d", Desc: false},
+		},
+		Limit: 1,
+	}
+	cpFilter, err := query.Compile(col, mgr, filterErrPlan, query.QueryOptions{
+		NullSemantics: query.NullSemanticsSQL,
+		Workers:       2,
+		OmitRowID:     true,
+	})
+	if err != nil {
+		t.Fatalf("compile fallible filter: %v", err)
+	}
+	if _, err := cpFilter.Execute(ctx); err == nil {
+		t.Fatalf("expected evaluation error from fallible WHERE filter, got nil")
+	}
 }
 
 func BenchmarkColumnarLateTopN_DynamicZonePrune(b *testing.B) {

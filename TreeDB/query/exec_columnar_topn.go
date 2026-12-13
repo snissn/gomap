@@ -228,12 +228,12 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 	}
 
 	// Enable shared int64 Top-K part-level zone pruning and min/max-first part
-	// ordering whenever every ORDER BY key is a direct field reference and the
-	// primary key is an integer field. Requiring all secondary keys to be direct
-	// field references guarantees that skipping parts/rows beyond the cutoff
-	// can never suppress evaluation errors (e.g. division by zero) from computed
-	// secondary sort expressions.
-	allDirectOrderBy := len(phase1OrderBy) >= 1
+	// ordering whenever every ORDER BY key is a direct field reference, the
+	// primary key is an integer field, and the Phase-1 filter is guaranteed
+	// infallible. This guarantees that skipping parts/rows beyond the cutoff
+	// can never suppress evaluation errors (e.g. division by zero) from either
+	// computed secondary sort expressions or fallible filter expressions.
+	allDirectOrderBy := len(phase1OrderBy) >= 1 && isInfallibleTopNExpr(phase1Filter)
 	for _, ob := range phase1OrderBy {
 		if slot := directFieldSlot(ob.expr); slot < 0 || slot >= len(phase1Cols) {
 			allDirectOrderBy = false
@@ -273,6 +273,34 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 		len(phase1Cols), len(phase2Cols), topKCap,
 	))
 	return true
+}
+
+func isInfallibleTopNExpr(e *CompiledExpr) bool {
+	if e == nil {
+		return true
+	}
+	switch e.kind {
+	case ExprFieldRef, ExprLiteral, ExprParamRef:
+		return true
+	case ExprUnary:
+		switch e.unOp {
+		case OpNot, OpIsNull, OpIsNotNull, OpExists:
+			return isInfallibleTopNExpr(e.child)
+		default:
+			return false
+		}
+	case ExprBinary:
+		switch e.binOp {
+		case OpAnd, OpOr, OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte, OpIsDistinctFrom, OpIsNotDistinctFrom:
+			return isInfallibleTopNExpr(e.left) && isInfallibleTopNExpr(e.right)
+		default:
+			return false
+		}
+	case ExprInList, ExprLike:
+		return isInfallibleTopNExpr(e.child)
+	default:
+		return false
+	}
 }
 
 func collectCompiledExprSlots(e *CompiledExpr, out map[int]bool) {
