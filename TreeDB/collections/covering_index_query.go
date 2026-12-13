@@ -15,6 +15,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/gomap/TreeDB/tree"
 )
 
 // CoveringIndexQueryKind selects the index-only aggregation executed by
@@ -192,6 +193,18 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 
 type coveringIndexVisitFn func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error
 type coveringIndexSkipVisitFn func(indexName string, start, end []byte, visit func(key []byte) (nextSeek []byte, cont bool, err error)) error
+type coveringIndexCountFn func(indexName string, start, end []byte, limit, maxScan int64) (count int64, ok bool, err error)
+
+type coveringCountScratch struct {
+	key  [page.PageSize]byte
+	leaf [page.PageSize]byte
+}
+
+var coveringCountScratchPool = sync.Pool{
+	New: func() any {
+		return new(coveringCountScratch)
+	},
+}
 
 func (c *Collection) runNativeCoveringIndexQuery(ctx context.Context, req CoveringIndexQueryRequest) (res CoveringIndexQueryResult, resultErr error) {
 	r, err := c.nativeJSON.Capture(c.name)
@@ -209,10 +222,12 @@ func (c *Collection) runNativeCoveringIndexQuery(ctx context.Context, req Coveri
 	if r.collection == nil {
 		return res, backenddb.ErrNativeSemanticUnsupported
 	}
-	return runCoveringIndexQueryAtSnapshotWithSkip(ctx, req, r.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
+	return runCoveringIndexQueryAtSnapshotWithFastPaths(ctx, req, r.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
 		return visitNativeReadSecondaryIndexRangeLocked(ctx, r, indexName, start, end, desc, visit)
 	}, func(indexName string, start, end []byte, visit func(key []byte) ([]byte, bool, error)) error {
 		return visitNativeReadSecondaryIndexRangeSkipLocked(ctx, r, indexName, start, end, visit)
+	}, func(indexName string, start, end []byte, limit, maxScan int64) (int64, bool, error) {
+		return countNativeReadSecondaryIndexRangeLocked(ctx, r, indexName, start, end, limit, maxScan)
 	})
 }
 
@@ -248,10 +263,14 @@ func (c *Collection) runLegacyCoveringIndexQuery(ctx context.Context, req Coveri
 }
 
 func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQueryRequest, meta CollectionMeta, visitRange coveringIndexVisitFn) (CoveringIndexQueryResult, error) {
-	return runCoveringIndexQueryAtSnapshotWithSkip(ctx, req, meta, visitRange, nil)
+	return runCoveringIndexQueryAtSnapshotWithFastPaths(ctx, req, meta, visitRange, nil, nil)
 }
 
 func runCoveringIndexQueryAtSnapshotWithSkip(ctx context.Context, req CoveringIndexQueryRequest, meta CollectionMeta, visitRange coveringIndexVisitFn, visitSkip coveringIndexSkipVisitFn) (CoveringIndexQueryResult, error) {
+	return runCoveringIndexQueryAtSnapshotWithFastPaths(ctx, req, meta, visitRange, visitSkip, nil)
+}
+
+func runCoveringIndexQueryAtSnapshotWithFastPaths(ctx context.Context, req CoveringIndexQueryRequest, meta CollectionMeta, visitRange coveringIndexVisitFn, visitSkip coveringIndexSkipVisitFn, countRange coveringIndexCountFn) (CoveringIndexQueryResult, error) {
 	idx, ok := findIndex(meta.Indexes, req.IndexName)
 	if !ok {
 		return CoveringIndexQueryResult{}, fmt.Errorf("collections: index %q not found", req.IndexName)
@@ -335,6 +354,14 @@ func runCoveringIndexQueryAtSnapshotWithSkip(ctx context.Context, req CoveringIn
 	var res CoveringIndexQueryResult
 	switch req.Kind {
 	case CoveringIndexQueryCount:
+		if countRange != nil {
+			count, ok, countErr := countRange(idx.Name, start, end, int64(req.Limit), req.MaxScanEntries)
+			if ok {
+				res.Count = count
+				res.Diagnostics.IndexEntriesScanned = count
+				return res, countErr
+			}
+		}
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
 				return false, ErrCoveringIndexScanLimitExceeded
@@ -832,6 +859,51 @@ func visitNativeReadSecondaryIndexRangeSkipLocked(
 			forward = true
 		}
 	}
+}
+
+func countNativeReadSecondaryIndexRangeLocked(
+	ctx context.Context,
+	r *NativeJSONRead,
+	indexName string,
+	start, end []byte,
+	limit, maxScan int64,
+) (int64, bool, error) {
+	if r.closing || r.failure != nil {
+		return 0, true, backenddb.ErrClosed
+	}
+	domain, ok := r.collection.domains.Get("index/" + indexName)
+	if !ok {
+		return 0, true, nil
+	}
+	if domain == nil || domain.typed != nil {
+		return 0, false, nil
+	}
+	if _, hasMem := domain.seekMemoryGE(start, end); hasMem {
+		return 0, false, nil
+	}
+	read, err := newNativeDomainRead(domain, r.capture.Snapshot())
+	if err != nil {
+		return 0, true, err
+	}
+	if !read.hasBase {
+		return 0, true, nil
+	}
+	sc := coveringCountScratchPool.Get().(*coveringCountScratch)
+	defer coveringCountScratchPool.Put(sc)
+	var lease *memtable.COWExternalLease
+	if alloc := r.capture.NativeAllocator(); alloc != nil {
+		charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(coveringCountScratch{})))
+		lease, err = alloc.AdmitNativeBytes(charge)
+		if err != nil {
+			return 0, true, err
+		}
+		defer lease.Close()
+	}
+	count, supported, err := read.countRangePhysical(ctx, start, end, limit, maxScan, sc.key[:], sc.leaf[:], r.cursorReadLeaf())
+	if errors.Is(err, tree.ErrRangeCountScanLimitExceeded) {
+		return count, true, ErrCoveringIndexScanLimitExceeded
+	}
+	return count, supported, err
 }
 
 func visitNativeReadSecondaryIndexRangeLocked(
