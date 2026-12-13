@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -11,10 +12,12 @@ func forceHashSortedStaleIndex(t *testing.T, m *HashSorted, key string) {
 	t.Helper()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.items[key]; !ok {
-		t.Fatalf("missing key %q in items map", key)
+	k := []byte(key)
+	_, pos, stale, ok := m.indexTable.getWithHash(m.entries, m.arena.chunks, m.extKeys, k, xxhash.Sum64(k))
+	if stale || !ok || pos < 0 {
+		t.Fatalf("missing key %q in indexTable", key)
 	}
-	m.items[key] = uint32(len(m.entries) + 32)
+	m.indexTable.slots[pos].entryPlus1 = uint32(len(m.entries) + 32 + 1)
 }
 
 func TestHashSortedSetRecoversFromStaleIndex(t *testing.T) {
@@ -96,10 +99,11 @@ func TestHashSortedGetEntryDropsStaleIndex(t *testing.T) {
 	}
 
 	m.mu.RLock()
-	_, stillPresent := m.items["k1"]
+	k1 := []byte("k1")
+	_, _, stale, stillPresent := m.indexTable.getWithHash(m.entries, m.arena.chunks, m.extKeys, k1, xxhash.Sum64(k1))
 	m.mu.RUnlock()
-	if stillPresent {
-		t.Fatalf("expected stale index to be dropped after GetEntry")
+	if stillPresent || stale {
+		t.Fatalf("expected stale index to be dropped after GetEntry (present=%v stale=%v)", stillPresent, stale)
 	}
 }
 
@@ -112,18 +116,22 @@ func TestHashSortedEnsureIndexFrozen_RebuildsWrongKeySetEvenWhenCountsMatch(t *t
 	m.mu.Lock()
 	m.frozen = true
 	m.sortedValid = false
-	m.pendingKeys = nil
+	m.pendingEntries = nil
 	m.pendingBytes = 0
-	m.sortedKeys = nil
+	m.sortedEntries = nil
 	m.nextSeq = 1
-	m.index.runs = [][]string{{"a", "c", "d"}}
+	// Duplicate/out-of-order entry indices with matching count (3):
+	m.index.runs = [][]uint32{{0, 0, 2}}
 	m.index.doneTo = 1
 	m.mu.Unlock()
 
 	m.ensureIndexFrozen()
 
 	m.mu.RLock()
-	got := append([]string(nil), m.sortedKeys...)
+	got := make([]string, len(m.sortedEntries))
+	for i, idx := range m.sortedEntries {
+		got[i] = string(m.entryKeyLocked(idx))
+	}
 	m.mu.RUnlock()
 
 	want := []string{"a", "b", "d"}

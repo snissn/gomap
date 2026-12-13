@@ -287,6 +287,7 @@ var globalLeafRefCachePages = struct {
 type mergeScratch struct {
 	mu                        sync.Mutex
 	splitKeyArena             []byte
+	internalKeyScratch        []byte
 	splitArena                []Split
 	outerLeafBuildPages       []*outerLeafBuildPage
 	leafPageScratch           [][]byte
@@ -334,6 +335,34 @@ func (s *mergeScratch) cloneSplitKey(src []byte) []byte {
 	return out
 }
 
+func (s *mergeScratch) cloneInternalKey(src []byte) []byte {
+	if len(src) == 0 {
+		return []byte{}
+	}
+	if s == nil {
+		return append([]byte(nil), src...)
+	}
+	s.mu.Lock()
+	start := len(s.internalKeyScratch)
+	s.internalKeyScratch = append(s.internalKeyScratch, src...)
+	out := s.internalKeyScratch[start : start+len(src) : start+len(src)]
+	s.mu.Unlock()
+	return out
+}
+
+func (s *mergeScratch) resetInternalKeyScratch() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if cap(s.internalKeyScratch) > mergeSplitKeyArenaKeepCap {
+		s.internalKeyScratch = nil
+	} else {
+		s.internalKeyScratch = s.internalKeyScratch[:0]
+	}
+	s.mu.Unlock()
+}
+
 func (s *mergeScratch) shortestSplitKey(left, right []byte) []byte {
 	if s == nil {
 		var dst []byte
@@ -355,6 +384,11 @@ func (s *mergeScratch) reset() {
 		s.splitKeyArena = make([]byte, 0, mergeSplitKeyArenaInitCap)
 	} else {
 		s.splitKeyArena = s.splitKeyArena[:0]
+	}
+	if cap(s.internalKeyScratch) > mergeSplitKeyArenaKeepCap {
+		s.internalKeyScratch = nil
+	} else {
+		s.internalKeyScratch = s.internalKeyScratch[:0]
 	}
 	if cap(s.splitArena) > mergeSplitArenaKeepCap {
 		s.splitArena = make([]Split, 0, mergeSplitArenaInitCap)

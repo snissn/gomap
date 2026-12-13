@@ -3,6 +3,7 @@ package memtable
 import (
 	"encoding/binary"
 	"math/rand"
+	"reflect"
 	"testing"
 )
 
@@ -138,5 +139,105 @@ func TestHashSorted_ResetWithConcurrentIndexerRace(t *testing.T) {
 		if m.Len() != 0 {
 			t.Fatalf("round %d: expected empty after reset, got len=%d", round, m.Len())
 		}
+	}
+}
+
+func BenchmarkHashSortedRandomPut16Shards(b *testing.B) {
+	indexer := NewHashSortedIndexer()
+	defer indexer.Close()
+
+	const (
+		numShards    = 16
+		shardCap     = 4 << 20 // 4 MiB per shard (64 MiB total)
+		keysPerRound = 8192    // 512 keys/shard per round
+	)
+
+	val := make([]byte, 256)
+	for i := range val {
+		val[i] = byte('a' + (i % 26))
+	}
+	keys := make([][16]byte, keysPerRound)
+	rng := rand.New(rand.NewSource(42))
+	for i := range keys {
+		binary.BigEndian.PutUint64(keys[i][0:8], rng.Uint64())
+		binary.BigEndian.PutUint64(keys[i][8:16], uint64(i))
+	}
+
+	b.Run("fresh_rotate_16_shards", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for iter := 0; iter < b.N; iter++ {
+			var shards [numShards]*HashSorted
+			for s := 0; s < numShards; s++ {
+				shards[s] = NewHashSortedWithCapacityAndIndexer(shardCap, indexer)
+			}
+			for i := 0; i < keysPerRound; i++ {
+				s := int(keys[i][0]) & (numShards - 1)
+				shards[s].Set(keys[i][:], val)
+			}
+			for s := 0; s < numShards; s++ {
+				shards[s].Freeze()
+				it := shards[s].NewIterator(nil, nil)
+				for it.Valid() {
+					_ = it.UnsafeKey()
+					_ = it.UnsafeValue()
+					it.Next()
+				}
+				_ = it.Close()
+				shards[s].ResetWithCapacityLimit(0)
+			}
+		}
+	})
+
+	b.Run("pooled_rotate_16_shards", func(b *testing.B) {
+		var shards [numShards]*HashSorted
+		for s := 0; s < numShards; s++ {
+			shards[s] = NewHashSortedWithCapacityAndIndexer(shardCap, indexer)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for iter := 0; iter < b.N; iter++ {
+			for i := 0; i < keysPerRound; i++ {
+				s := int(keys[i][0]) & (numShards - 1)
+				shards[s].Set(keys[i][:], val)
+			}
+			for s := 0; s < numShards; s++ {
+				shards[s].Freeze()
+				it := shards[s].NewIterator(nil, nil)
+				for it.Valid() {
+					_ = it.UnsafeKey()
+					_ = it.UnsafeValue()
+					it.Next()
+				}
+				_ = it.Close()
+				shards[s].ResetWithCapacityLimit(shardCap)
+			}
+		}
+	})
+}
+
+func TestHashSorted_PointerFreeNoScanTypes(t *testing.T) {
+	var hasPtr func(reflect.Type) bool
+	hasPtr = func(rt reflect.Type) bool {
+		switch rt.Kind() {
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map, reflect.Chan, reflect.Func, reflect.Interface, reflect.String:
+			return true
+		case reflect.Array:
+			return hasPtr(rt.Elem())
+		case reflect.Struct:
+			for i := 0; i < rt.NumField(); i++ {
+				if hasPtr(rt.Field(i).Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if hasPtr(reflect.TypeOf(hashSortedEntry{})) {
+		t.Fatalf("hashSortedEntry must be 100%% pointer-free (noscan)")
+	}
+	if hasPtr(reflect.TypeOf(hashSortedHashSlot{})) {
+		t.Fatalf("hashSortedHashSlot must be 100%% pointer-free (noscan)")
 	}
 }

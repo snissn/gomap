@@ -158,10 +158,10 @@ func TestHashSortedFrozenIterator_ReusesSortedKeysBuffer(t *testing.T) {
 	it := m.NewIterator(nil, nil)
 	it.Seek(nil)
 
-	if len(m.sortedKeys) == 0 {
-		t.Fatalf("expected non-empty key buffer after freeze")
+	if len(m.sortedEntries) == 0 {
+		t.Fatalf("expected non-empty sortedEntries buffer after freeze")
 	}
-	before := &m.sortedKeys[0]
+	before := &m.sortedEntries[0]
 	if err := it.Close(); err != nil {
 		t.Fatalf("iterator close: %v", err)
 	}
@@ -175,9 +175,9 @@ func TestHashSortedFrozenIterator_ReusesSortedKeysBuffer(t *testing.T) {
 	it2 := m.NewIterator(nil, nil)
 	it2.Seek(nil)
 
-	after := &m.sortedKeys[0]
+	after := &m.sortedEntries[0]
 	if before != after {
-		t.Fatalf("expected sortedKeys buffer reuse; before=%p after=%p", before, after)
+		t.Fatalf("expected sortedEntries buffer reuse; before=%p after=%p", before, after)
 	}
 	if err := it2.Close(); err != nil {
 		t.Fatalf("iterator close: %v", err)
