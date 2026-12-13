@@ -1187,6 +1187,74 @@ func TestColumnarLateTopN_NullableMissingFieldPreservedUnderNullsFirst(t *testin
 	}
 }
 
+func TestColumnarLateTopN_ComputedSecondaryOrderKeyPreservesErrors(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := i3ColTopNOpenDB(t)
+	defer cleanup()
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"omit_primary_key_index": true,
+			"columns": [
+				{"name": "ts", "path": "ts", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "d", "path": "d", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "payload", "path": "payload", "value_type": "string", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "err_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection err_col: %v", err)
+	}
+	col, err := mgr.OpenCollection("err_col")
+	if err != nil {
+		t.Fatalf("OpenCollection err_col: %v", err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a-0")},
+		[][]byte{[]byte(`{"ts":1,"d":1,"payload":"ok"}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch part 0: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("b-0"), []byte("b-1")},
+		[][]byte{[]byte(`{"ts":1,"d":1,"payload":"ok2"}`), []byte(`{"ts":2,"d":0,"payload":"divzero"}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch part 1: %v", err)
+	}
+
+	plan := query.QueryPlan{
+		PostProject: []query.NamedExpr{
+			{Name: "ts", Expr: query.Field("ts")},
+			{Name: "payload", Expr: query.Field("payload")},
+		},
+		OrderBy: []query.OrderBySpec{
+			{Field: "ts", Desc: false},
+			{Expr: query.Func("MOD", query.Lit(int64(1)), query.Field("d")), Desc: false},
+		},
+		Limit: 1,
+	}
+	cp, err := query.Compile(col, mgr, plan, query.QueryOptions{
+		NullSemantics: query.NullSemanticsSQL,
+		Workers:       2,
+		OmitRowID:     true,
+	})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if _, err := cp.Execute(ctx); err == nil {
+		t.Fatalf("expected evaluation error from computed secondary ORDER BY key, got nil")
+	}
+}
+
 func BenchmarkColumnarLateTopN_DynamicZonePrune(b *testing.B) {
 	ctx := context.Background()
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: b.TempDir()})

@@ -414,7 +414,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			topKBoundColName = opts.TopKBound.Column
 		}
 	}
-	canPrePruneTopK := zoneOrderColName != "" && opts.TopKBound != nil && topKBoundColName == zoneOrderColName
+	canPrePruneTopK := zoneOrderColName != "" &&
+		opts.TopKBound != nil &&
+		topKBoundColName == zoneOrderColName &&
+		readIntegrity != ColumnAssetReadIntegrityVerify
 	if zoneOrderColName != "" && len(tasks) > 1 {
 		headerCacheable := readIntegrity != ColumnAssetReadIntegritySkipChecksums && view.ColumnAssetRootDir != ""
 		if err := populateAndOrderProjectedPartTasksByZone(

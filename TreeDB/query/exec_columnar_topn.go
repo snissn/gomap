@@ -228,11 +228,19 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 	}
 
 	// Enable shared int64 Top-K part-level zone pruning and min/max-first part
-	// ordering whenever the primary ORDER BY key is a direct integer field.
-	// Secondary ORDER BY keys and DocID tie-breakers are preserved because
-	// pruning is strictly beyond the K-th bound (min > cutoff / max < cutoff,
-	// never >= / <=), and NULLS FIRST/LAST semantics are enforced per part.
-	if len(phase1OrderBy) >= 1 {
+	// ordering whenever every ORDER BY key is a direct field reference and the
+	// primary key is an integer field. Requiring all secondary keys to be direct
+	// field references guarantees that skipping parts/rows beyond the cutoff
+	// can never suppress evaluation errors (e.g. division by zero) from computed
+	// secondary sort expressions.
+	allDirectOrderBy := len(phase1OrderBy) >= 1
+	for _, ob := range phase1OrderBy {
+		if slot := directFieldSlot(ob.expr); slot < 0 || slot >= len(phase1Cols) {
+			allDirectOrderBy = false
+			break
+		}
+	}
+	if allDirectOrderBy {
 		if p1Slot := directFieldSlot(phase1OrderBy[0].expr); p1Slot >= 0 && p1Slot < len(phase1Cols) {
 			isIntZoneCol := false
 			if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled {

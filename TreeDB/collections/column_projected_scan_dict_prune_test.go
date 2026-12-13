@@ -724,7 +724,7 @@ func TestScanProjectedColumnsParallel_OrderByZoneMinMaxOrderingAndNulls(t *testi
 	//    FIRST and must NEVER be pruned even when TopKBound is active.
 	topKFirst := &ColumnTopKBound{Column: "nts", Desc: false}
 	topKFirst.Update(100) // only part 0 ([0..490]) + the 2 NULL-containing parts can match
-	var nullPartsSeen int
+	var nullArrival []bool
 	stats, err = col.ScanProjectedColumnsParallel(
 		context.Background(),
 		[]string{"nts"},
@@ -745,17 +745,27 @@ func TestScanProjectedColumnsParallel_OrderByZoneMinMaxOrderingAndNulls(t *testi
 					}
 				}
 			}
-			if hasNull {
-				nullPartsSeen++
-			}
+			nullArrival = append(nullArrival, hasNull)
 			return nil
 		},
 	)
 	if err != nil {
 		t.Fatalf("ScanProjectedColumnsParallel(NULLS FIRST): %v", err)
 	}
+	nullPartsSeen := 0
+	seenNonNull := false
+	for idx, hasNull := range nullArrival {
+		if hasNull {
+			if seenNonNull {
+				t.Fatalf("NULLS FIRST dispatched a NULL-containing part after a non-NULL part at callback %d: %v", idx, nullArrival)
+			}
+			nullPartsSeen++
+		} else {
+			seenNonNull = true
+		}
+	}
 	if nullPartsSeen != 2 {
-		t.Fatalf("NULLS FIRST saw %d null-containing parts, want 2", nullPartsSeen)
+		t.Fatalf("NULLS FIRST saw %d null-containing parts, want 2 (arrival=%v)", nullPartsSeen, nullArrival)
 	}
 	if stats.PartsScanned != 3 || stats.PartsPruned != 11 {
 		t.Fatalf("NULLS FIRST stats=%+v want PartsScanned=3 PartsPruned=11", stats)
@@ -878,33 +888,42 @@ func BenchmarkScanProjectedColumnsParallel_TopKZonePrune(b *testing.B) {
 	const k = 10
 	col := openZoneOrderTestCollection(b, "bench_topk_zone_prune", numParts, rowsPerPart, true, false)
 
-	for _, desc := range []bool{false, true} {
-		name := "ASC"
-		if desc {
-			name = "DESC"
-		}
-		b.Run(name, func(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		desc      bool
+		zonePrune bool
+	}{
+		{name: "ASC_ZonePruned", desc: false, zonePrune: true},
+		{name: "ASC_Unpruned", desc: false, zonePrune: false},
+		{name: "DESC_ZonePruned", desc: true, zonePrune: true},
+		{name: "DESC_Unpruned", desc: true, zonePrune: false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				topK := &ColumnTopKBound{Column: "ts", Desc: desc}
+				var topK *ColumnTopKBound
+				scanOpts := ColumnarBatchScanOptions{
+					Workers:                       4,
+					SkipStringDictMaterialization: true,
+					SkipDictBytesMaterialization:  true,
+				}
+				if tc.zonePrune {
+					topK = &ColumnTopKBound{Column: "ts", Desc: tc.desc}
+					scanOpts.TopKBound = topK
+					scanOpts.OrderByZoneColumn = "ts"
+					scanOpts.OrderByZoneDesc = tc.desc
+				}
 				var mu sync.Mutex
 				top := make([]int64, 0, k*2)
 				stats, err := col.ScanProjectedColumnsParallel(
 					context.Background(),
 					[]string{"ts", "url"},
-					ColumnarBatchScanOptions{
-						Workers:                       4,
-						TopKBound:                     topK,
-						OrderByZoneColumn:             "ts",
-						OrderByZoneDesc:               desc,
-						SkipStringDictMaterialization: true,
-						SkipDictBytesMaterialization:  true,
-					},
+					scanOpts,
 					func(_ int, batch *ProjectedColumnBatch) error {
 						mu.Lock()
 						top = append(top, batch.Columns[0].Int64s...)
-						if desc {
+						if tc.desc {
 							sort.Slice(top, func(a, c int) bool { return top[a] > top[c] })
 						} else {
 							sort.Slice(top, func(a, c int) bool { return top[a] < top[c] })
@@ -912,7 +931,7 @@ func BenchmarkScanProjectedColumnsParallel_TopKZonePrune(b *testing.B) {
 						if len(top) > k {
 							top = top[:k]
 						}
-						if len(top) == k {
+						if topK != nil && len(top) == k {
 							topK.Update(top[k-1])
 						}
 						mu.Unlock()
@@ -922,8 +941,11 @@ func BenchmarkScanProjectedColumnsParallel_TopKZonePrune(b *testing.B) {
 				if err != nil {
 					b.Fatalf("scan: %v", err)
 				}
-				if stats.PartsPruned < 30 {
+				if tc.zonePrune && stats.PartsPruned < 30 {
 					b.Fatalf("expected >=30 parts pruned, got %+v", stats)
+				}
+				if len(top) != k {
+					b.Fatalf("got %d winners, want %d", len(top), k)
 				}
 			}
 		})
