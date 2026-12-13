@@ -3928,6 +3928,7 @@ func TestPruneClosedEmptyCommandWALSegmentsRetainsNonEmptySegments(t *testing.T)
 }
 
 func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
 	dir := t.TempDir()
 	openOpts := Options{
 		Dir:                        dir,
@@ -3948,7 +3949,19 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
 	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 2<<20)
+	leafLogClosed := false
+	defer func() {
+		if !leafLogClosed {
+			_ = leafLog.Close()
+		}
+	}()
 	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
 	leafLog.blockCompression = true
 	leafLog.blockCodec = valuelog.BlockCodecZSTD
@@ -4075,9 +4088,11 @@ func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *t
 	}
 
 	_ = leafLog.Close()
+	leafLogClosed = true
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	dbClosed = true
 
 	// Reopen and verify all live keys.
 	reopened, err := Open(openOpts)

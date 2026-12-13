@@ -65,6 +65,16 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 	}
 	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0 {
 		opts.Force = true
+		sel, err := selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
+		if err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
+		if len(sel.GenerationIDs) < 2 {
+			return LeafGenerationPackSelection{}, leafGenerationPackSelectionThresholdErr{
+				err: fmt.Errorf("leaf generation pack selection: standalone consolidation requires at least 2 generations within limits"),
+			}
+		}
+		return sel, nil
 	}
 	if opts.MaxGenerations <= 0 {
 		return selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)

@@ -1397,6 +1397,7 @@ func TestLeafGenerationPack_RejectsWritableGeneration(t *testing.T) {
 }
 
 func TestLeafGenerationPackTreeWideParallelPipelineIntegrityAndReopen(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
 	dir := t.TempDir()
 	openOpts := Options{
 		Dir:                        dir,
@@ -1417,7 +1418,19 @@ func TestLeafGenerationPackTreeWideParallelPipelineIntegrityAndReopen(t *testing
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
 	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLogClosed := false
+	defer func() {
+		if !leafLogClosed {
+			_ = leafLog.Close()
+		}
+	}()
 	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
 	leafLog.blockCompression = true
 	leafLog.blockCodec = valuelog.BlockCodecZSTD
@@ -1505,9 +1518,11 @@ func TestLeafGenerationPackTreeWideParallelPipelineIntegrityAndReopen(t *testing
 	}
 
 	_ = leafLog.Close()
+	leafLogClosed = true
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	dbClosed = true
 
 	reopened, err := Open(openOpts)
 	if err != nil {
@@ -1527,5 +1542,63 @@ func TestLeafGenerationPackTreeWideParallelPipelineIntegrityAndReopen(t *testing
 		if len(got) != 256 || got[0] != byte(i>>8) || got[1] != byte(i) || got[2] != wantVer {
 			t.Fatalf("Get(%q) mismatch: len=%d got[0:3]=%x wantVer=%d", k, len(got), got[:min(3, len(got))], wantVer)
 		}
+	}
+}
+
+func TestSelectLeafGenerationPackCandidates_BoundedStandaloneConsolidation(t *testing.T) {
+	cands := make([]LeafGenerationPlanGeneration, 4)
+	for i := range cands {
+		cands[i] = LeafGenerationPlanGeneration{
+			GenerationID: uint64(i + 1),
+			State:        leafGenerationStateSealed,
+			BytesTotal:   2 << 20,
+			BytesLive:    2 << 20,
+			BytesDead:    0,
+			BytesToCopy:  2 << 20,
+			LivePages:    512,
+			Eligible:     true,
+		}
+	}
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		Generations:             cands,
+		Candidates:              cands,
+		CandidateGenerationIDs:  []uint64{1, 2, 3, 4},
+		CandidateBytesTotal:     8 << 20,
+		CandidateBytesLive:      8 << 20,
+		CandidateBytesToCopy:    8 << 20,
+		ConsolidationCandidates: 4,
+	}
+
+	// MaxGenerations=8 must select all 4 consolidation candidates, not just 1.
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(max=8): %v", err)
+	}
+	if len(sel.GenerationIDs) != 4 {
+		t.Fatalf("selected %d generations (%v), want 4", len(sel.GenerationIDs), sel.GenerationIDs)
+	}
+
+	// MaxGenerations=3 must honor the cap and select 3 generations.
+	sel3, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             3,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(max=3): %v", err)
+	}
+	if len(sel3.GenerationIDs) != 3 {
+		t.Fatalf("selected %d generations (%v), want 3", len(sel3.GenerationIDs), sel3.GenerationIDs)
+	}
+
+	// MaxGenerations=1 cannot consolidate (would rewrite 1 -> 1); must reject.
+	if sel1, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             1,
+		allowZeroDeadConsolidation: true,
+	}); err == nil {
+		t.Fatalf("expected error for max=1 standalone consolidation, got %v", sel1.GenerationIDs)
 	}
 }
