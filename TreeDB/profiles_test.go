@@ -491,6 +491,16 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 	if opts.CommandWALSegmentTargetBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("CommandWALSegmentTargetBytes=%d want %d", opts.CommandWALSegmentTargetBytes, commandWALProfileSegmentBytes)
 	}
+
+	optIn := Options{
+		ValueLog: ValueLogOptions{
+			AllowOuterLeafZSTD: true,
+		},
+	}
+	ApplyProfile(&optIn, ProfileCommandWALDurable)
+	if !optIn.ValueLog.AllowOuterLeafZSTD {
+		t.Fatal("expected ApplyProfile(ProfileCommandWALDurable) to preserve explicit ValueLog.AllowOuterLeafZSTD=true")
+	}
 }
 
 func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing.T) {
@@ -526,6 +536,16 @@ func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing
 	}
 	if opts.CommandWALSegmentTargetBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("CommandWALSegmentTargetBytes=%d want %d", opts.CommandWALSegmentTargetBytes, commandWALProfileSegmentBytes)
+	}
+
+	optIn := Options{
+		ValueLog: ValueLogOptions{
+			AllowOuterLeafZSTD: true,
+		},
+	}
+	ApplyProfile(&optIn, ProfileCommandWALDurable)
+	if !optIn.ValueLog.AllowOuterLeafZSTD {
+		t.Fatal("expected ApplyProfile(ProfileCommandWALDurable) to preserve explicit ValueLog.AllowOuterLeafZSTD=true")
 	}
 }
 
