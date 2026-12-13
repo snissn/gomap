@@ -3,11 +3,13 @@ package query
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/bits"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -125,11 +127,73 @@ func dictColumnBytesAt(col *collections.ProjectedColumnSlice, code int) []byte {
 	return []byte(col.Dict[code])
 }
 
+// isAllASCIIBytes32 reports whether every byte in b is < utf8.RuneSelf (0x80)
+// using a 32-byte-unrolled SWAR OR-reduction scan.
+func isAllASCIIBytes32(b []byte) bool {
+	n := len(b)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		w := binary.LittleEndian.Uint64(b[i:i+8]) |
+			binary.LittleEndian.Uint64(b[i+8:i+16]) |
+			binary.LittleEndian.Uint64(b[i+16:i+24]) |
+			binary.LittleEndian.Uint64(b[i+24:i+32])
+		if w&swarHighBitMask != 0 {
+			return false
+		}
+	}
+	for ; i+8 <= n; i += 8 {
+		if binary.LittleEndian.Uint64(b[i:i+8])&swarHighBitMask != 0 {
+			return false
+		}
+	}
+	for ; i < n; i++ {
+		if b[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// dictRuneCountBytes returns the exact same rune count as utf8.RuneCount(b),
+// using a 32-byte-unrolled SWAR ASCII fast path before falling back to
+// utf8.RuneCount on the first non-ASCII block.
+func dictRuneCountBytes(b []byte) int {
+	n := len(b)
+	i := 0
+	for ; i+32 <= n; i += 32 {
+		w := binary.LittleEndian.Uint64(b[i:i+8]) |
+			binary.LittleEndian.Uint64(b[i+8:i+16]) |
+			binary.LittleEndian.Uint64(b[i+16:i+24]) |
+			binary.LittleEndian.Uint64(b[i+24:i+32])
+		if w&swarHighBitMask != 0 {
+			return i + utf8.RuneCount(b[i:])
+		}
+	}
+	for ; i+8 <= n; i += 8 {
+		if binary.LittleEndian.Uint64(b[i:i+8])&swarHighBitMask != 0 {
+			return i + utf8.RuneCount(b[i:])
+		}
+	}
+	for ; i < n; i++ {
+		if b[i] >= utf8.RuneSelf {
+			return i + utf8.RuneCount(b[i:])
+		}
+	}
+	return n
+}
+
+func dictRuneCountString(s string) int {
+	if len(s) == 0 {
+		return 0
+	}
+	return dictRuneCountBytes(unsafe.Slice(unsafe.StringData(s), len(s)))
+}
+
 func dictColumnRuneLenAt(col *collections.ProjectedColumnSlice, code int) int64 {
 	if col.DictBytes != nil {
-		return int64(fastRuneCountBytes(col.DictBytes[code]))
+		return int64(dictRuneCountBytes(col.DictBytes[code]))
 	}
-	return int64(fastRuneCountString(col.Dict[code]))
+	return int64(dictRuneCountString(col.Dict[code]))
 }
 
 // dictColumnRuneLenMemoAt returns the rune length of col's dictionary entry at
@@ -141,7 +205,12 @@ func dictColumnRuneLenMemoAt(col *collections.ProjectedColumnSlice, code int, ca
 		if v := cache[code]; v != 0 {
 			return int64(v - 1)
 		}
-		l := dictColumnRuneLenAt(col, code)
+		var l int64
+		if col.DictBytes != nil {
+			l = int64(dictRuneCountBytes(col.DictBytes[code]))
+		} else {
+			l = int64(dictRuneCountString(col.Dict[code]))
+		}
 		if uint64(l) < math.MaxUint32 {
 			cache[code] = uint32(l + 1)
 		}
@@ -1151,7 +1220,7 @@ func (t *sameDictLocalGroupTable) findOrInsertBytes(b []byte, h uint64, tbl *are
 			idx := int(slotIdx[pos])
 			if keyHashes[idx] == h && keyLen[idx] == blen {
 				off := keyOff[idx]
-				if bytes.Equal(keyArena[off:off+blen], b) {
+				if fastBytesEqualSameLen(keyArena[off:off+blen], b) {
 					return idx, true, nil
 				}
 			}
@@ -1318,12 +1387,9 @@ func accumulateSameDictColPart(
 	numAggs := len(plan.aggs)
 	isRegexp := plan.keyKind == dictEvalKeyRegexpReplace
 	isFastURLHost := isRegexp && plan.keyExpr.fastURLHostExtract
-
-	var lenCache []uint32
-	if plan.hasLenAgg {
-		lenCache = acquireUint32Slab(dictLen)
-		defer releaseUint32Slab(lenCache)
-	}
+	dictBytes := keyCol.DictBytes
+	allASCII := plan.hasLenAgg && dictBytes != nil && keyCol.DictArena != nil &&
+		(!filtered || len(matched)*2 >= dictLen) && isAllASCIIBytes32(keyCol.DictArena)
 
 	if isRegexp {
 		hasStrExt := false
@@ -1350,7 +1416,12 @@ func accumulateSameDictColPart(
 					return true, err
 				}
 			}
-			rawBytes := dictColumnBytesAt(keyCol, ci)
+			var rawBytes []byte
+			if dictBytes != nil {
+				rawBytes = dictBytes[ci]
+			} else {
+				rawBytes = []byte(keyCol.Dict[ci])
+			}
 
 			var keyBytes []byte
 			if isFastURLHost {
@@ -1370,20 +1441,29 @@ func accumulateSameDictColPart(
 
 			var runeLen int64
 			if plan.hasLenAgg {
-				runeLen = dictColumnRuneLenMemoAt(keyCol, ci, lenCache)
+				if allASCII {
+					runeLen = int64(len(rawBytes))
+				} else {
+					runeLen = int64(dictRuneCountBytes(rawBytes))
+				}
 			}
 
-			gi, fits, err := local.findOrInsertBytes(keyBytes, xxh3.Hash(keyBytes), tbl)
+			kh := xxh3.Hash(keyBytes)
+			gi, fits, err := local.findOrInsertBytes(keyBytes, kh, tbl)
 			if err != nil {
-				scratch.RowArena.Reset()
+				if !isFastURLHost {
+					scratch.RowArena.Reset()
+				}
 				return true, err
 			}
 			if !fits {
 				// Fallback for an entry that would overflow uint32 local arena: write directly to tbl.
 				scratch.GroupKeys[0] = StringBytesValue(keyBytes)
-				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				entryIdx, err := tbl.findOrCreateGroupWithHash(kh^0x9e3779b97f4a7c15, scratch.GroupKeys)
 				if err != nil {
-					scratch.RowArena.Reset()
+					if !isFastURLHost {
+						scratch.RowArena.Reset()
+					}
 					return true, err
 				}
 				aggBase := entryIdx * numAggs
@@ -1398,7 +1478,9 @@ func accumulateSameDictColPart(
 							st.count += cnt
 						case AggMin, AggMax:
 							if err := tbl.updateAggState(st, StringBytesValue(rawBytes)); err != nil {
-								scratch.RowArena.Reset()
+								if !isFastURLHost {
+									scratch.RowArena.Reset()
+								}
 								return true, err
 							}
 						}
@@ -1410,18 +1492,24 @@ func accumulateSameDictColPart(
 							hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
 							acc := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
 							if err := acc.applyToArenaState(tbl, st, a.op); err != nil {
-								scratch.RowArena.Reset()
+								if !isFastURLHost {
+									scratch.RowArena.Reset()
+								}
 								return true, err
 							}
 						case AggMin, AggMax:
 							if err := tbl.updateAggState(st, Int64Value(runeLen)); err != nil {
-								scratch.RowArena.Reset()
+								if !isFastURLHost {
+									scratch.RowArena.Reset()
+								}
 								return true, err
 							}
 						}
 					}
 				}
-				scratch.RowArena.Reset()
+				if !isFastURLHost {
+					scratch.RowArena.Reset()
+				}
 				continue
 			}
 
@@ -1437,13 +1525,33 @@ func accumulateSameDictColPart(
 						acc.count += cnt
 					case AggMin:
 						best := local.minMaxCodes[lBase+ai]
-						if best < 0 || bytes.Compare(rawBytes, dictColumnBytesAt(keyCol, int(best))) < 0 {
+						if best < 0 {
 							local.minMaxCodes[lBase+ai] = int32(ci)
+						} else {
+							var bestBytes []byte
+							if dictBytes != nil {
+								bestBytes = dictBytes[best]
+							} else {
+								bestBytes = []byte(keyCol.Dict[best])
+							}
+							if bytes.Compare(rawBytes, bestBytes) < 0 {
+								local.minMaxCodes[lBase+ai] = int32(ci)
+							}
 						}
 					case AggMax:
 						best := local.minMaxCodes[lBase+ai]
-						if best < 0 || bytes.Compare(rawBytes, dictColumnBytesAt(keyCol, int(best))) > 0 {
+						if best < 0 {
 							local.minMaxCodes[lBase+ai] = int32(ci)
+						} else {
+							var bestBytes []byte
+							if dictBytes != nil {
+								bestBytes = dictBytes[best]
+							} else {
+								bestBytes = []byte(keyCol.Dict[best])
+							}
+							if bytes.Compare(rawBytes, bestBytes) > 0 {
+								local.minMaxCodes[lBase+ai] = int32(ci)
+							}
 						}
 					}
 				case dictEvalAggLength:
@@ -1467,7 +1575,9 @@ func accumulateSameDictColPart(
 					}
 				}
 			}
-			scratch.RowArena.Reset()
+			if !isFastURLHost {
+				scratch.RowArena.Reset()
+			}
 		}
 
 		// Flush unique per-part output groups into worker's arenaGroupTable.
@@ -1486,7 +1596,7 @@ func accumulateSameDictColPart(
 		if tbl.sharedMem == nil {
 			unsharedLocalBytes = localBytes
 		}
-		for gi := range local.keyHashes {
+		for gi, kh := range local.keyHashes {
 			if gi&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return true, err
@@ -1499,7 +1609,7 @@ func accumulateSameDictColPart(
 				}
 			}
 			scratch.GroupKeys[0] = StringBytesValue(kb)
-			entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+			entryIdx, err := tbl.findOrCreateGroupWithHash(kh^0x9e3779b97f4a7c15, scratch.GroupKeys)
 			if err != nil {
 				return true, err
 			}
@@ -1516,7 +1626,12 @@ func accumulateSameDictColPart(
 						st.count += local.aggs[lBase+ai].count
 					case AggMin, AggMax:
 						if best := local.minMaxCodes[lBase+ai]; best >= 0 {
-							raw := dictColumnBytesAt(keyCol, int(best))
+							var raw []byte
+							if dictBytes != nil {
+								raw = dictBytes[best]
+							} else {
+								raw = []byte(keyCol.Dict[best])
+							}
 							if tbl.maxMemBytes > 0 {
 								if err := tbl.checkMemory(unsharedLocalBytes + int64(len(raw))); err != nil {
 									return true, err
@@ -1559,7 +1674,12 @@ func accumulateSameDictColPart(
 					return true, err
 				}
 			}
-			rawBytes := dictColumnBytesAt(keyCol, ci)
+			var rawBytes []byte
+			if dictBytes != nil {
+				rawBytes = dictBytes[ci]
+			} else {
+				rawBytes = []byte(keyCol.Dict[ci])
+			}
 
 			scratch.GroupKeys[0] = StringBytesValue(rawBytes)
 			entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
@@ -1569,7 +1689,11 @@ func accumulateSameDictColPart(
 
 			var runeLen int64
 			if plan.hasLenAgg {
-				runeLen = dictColumnRuneLenMemoAt(keyCol, ci, lenCache)
+				if allASCII {
+					runeLen = int64(len(rawBytes))
+				} else {
+					runeLen = int64(dictRuneCountBytes(rawBytes))
+				}
 			}
 
 			aggBase := entryIdx * numAggs
@@ -1794,12 +1918,159 @@ func accumulateGlobalDictLenPart(
 	matched []int,
 	tbl *arenaGroupTable,
 ) (bool, error) {
+	numAggs := len(plan.aggs)
+
+	// Fast dictionary-level batch path when all aggregates reference at most one
+	// dictionary column via length(col) (plus optional COUNT(*)): count code
+	// frequencies in a tight row loop and evaluate rune lengths ONCE per unique
+	// active dictionary entry instead of once per row.
+	singleSlot := -1
+	canBatchDict := true
+	for _, a := range plan.aggs {
+		switch a.kind {
+		case dictEvalAggCountStar:
+		case dictEvalAggLength:
+			if singleSlot < 0 {
+				singleSlot = a.colSlot
+			} else if singleSlot != a.colSlot {
+				canBatchDict = false
+			}
+		default:
+			canBatchDict = false
+		}
+	}
+	if canBatchDict && singleSlot >= 0 && singleSlot < len(batch.Columns) {
+		col := &batch.Columns[singleSlot]
+		if isDictStringColumn(col, batch.Rows) {
+			dictLen := dictColumnLen(col)
+			if tbl.maxMemBytes <= 0 || int64(dictLen)*8 <= tbl.maxMemBytes/2 {
+				codeCounts := acquireInt64Slab(dictLen)
+				defer releaseInt64Slab(codeCounts)
+				codes := col.DictCodes
+				uDict := uint64(dictLen)
+				nullable := col.Valid != nil || col.Missing != nil
+				var rowsSeen int64
+				if filtered {
+					rowsSeen = int64(len(matched))
+					if !nullable {
+						for _, r := range matched {
+							if c := codes[r]; uint64(c) < uDict {
+								codeCounts[c]++
+							}
+						}
+					} else {
+						for _, r := range matched {
+							if columnarRowIsNullOrMissing(col, r) {
+								continue
+							}
+							if c := codes[r]; uint64(c) < uDict {
+								codeCounts[c]++
+							}
+						}
+					}
+				} else {
+					vis := batch.Visible
+					if !nullable && vis == nil {
+						rowsSeen = int64(batch.Rows)
+						for _, c := range codes {
+							if uint64(c) < uDict {
+								codeCounts[c]++
+							}
+						}
+					} else {
+						for r := 0; r < batch.Rows; r++ {
+							if vis != nil && !vis[r] {
+								continue
+							}
+							rowsSeen++
+							if nullable && columnarRowIsNullOrMissing(col, r) {
+								continue
+							}
+							if c := codes[r]; uint64(c) < uDict {
+								codeCounts[c]++
+							}
+						}
+					}
+				}
+				if rowsSeen == 0 {
+					return true, nil
+				}
+				partAggs := make([]fastIntAggAccum, numAggs)
+				for ai, a := range plan.aggs {
+					if a.kind == dictEvalAggCountStar {
+						partAggs[ai].count = rowsSeen
+					}
+				}
+				dictBytes := col.DictBytes
+				allASCII := dictBytes != nil && col.DictArena != nil &&
+					(!filtered || len(matched)*2 >= dictLen) && isAllASCIIBytes32(col.DictArena)
+				for ci, cnt := range codeCounts {
+					if cnt == 0 {
+						continue
+					}
+					if ci&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return true, err
+						}
+					}
+					var runeLen int64
+					if allASCII {
+						runeLen = int64(len(dictBytes[ci]))
+					} else if dictBytes != nil {
+						runeLen = int64(dictRuneCountBytes(dictBytes[ci]))
+					} else {
+						runeLen = int64(dictRuneCountString(col.Dict[ci]))
+					}
+					for ai, a := range plan.aggs {
+						if a.kind != dictEvalAggLength {
+							continue
+						}
+						acc := &partAggs[ai]
+						switch a.op {
+						case AggCount:
+							acc.count += cnt
+						case AggSum, AggAvg:
+							hi, lo := bits.Mul64(uint64(runeLen), uint64(cnt))
+							delta := fastIntAggAccum{count: cnt, sumLo: lo, sumHi: int64(hi)}
+							acc.mergeInt(&delta, a.op)
+						case AggMin:
+							if acc.count == 0 || runeLen < acc.ext {
+								acc.ext = runeLen
+							}
+							acc.count += cnt
+						case AggMax:
+							if acc.count == 0 || runeLen > acc.ext {
+								acc.ext = runeLen
+							}
+							acc.count += cnt
+						}
+					}
+				}
+				entryIdx, err := tbl.findOrCreateGroupWithHash(0, nil)
+				if err != nil {
+					return true, err
+				}
+				aggBase := entryIdx * numAggs
+				for ai, a := range plan.aggs {
+					if err := partAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+						return true, err
+					}
+				}
+				if tbl.sharedMem != nil && tbl.memoryUsed() > tbl.accountedBytes {
+					if err := tbl.commitMemory(); err != nil {
+						return true, err
+					}
+				}
+				return true, nil
+			}
+		}
+	}
+
 	lenCaches, ok := prepareDictLenCaches(batch, plan, tbl.maxMemBytes)
 	if !ok {
 		return false, nil
 	}
 	defer releaseDictLenCaches(plan.aggs, lenCaches)
-	numAggs := len(plan.aggs)
 	partAggs := make([]fastIntAggAccum, numAggs)
 	var rowsSeen int64
 
@@ -1884,8 +2155,8 @@ func accumulateInt64KeyDictLenPart(
 	var hasNullKey bool
 	var nullAggs []fastIntAggAccum
 
-	// Specialized tight inner loop for ClickBench Q27 shape:
-	// GROUP BY <non-null int64Key> with AVG(length(non-null dictCol)) and COUNT(*).
+	// Specialized tight inner loop for GROUP BY <non-null int64Key> with
+	// AVG(length(non-null dictCol)) and COUNT(*).
 	if !keyNullable && numAggs == 2 &&
 		plan.aggs[0].kind == dictEvalAggLength && plan.aggs[0].op == AggAvg &&
 		plan.aggs[1].kind == dictEvalAggCountStar {
@@ -1894,23 +2165,10 @@ func accumulateInt64KeyDictLenPart(
 			codes := argCol.DictCodes
 			cache := lenCaches[0]
 			uCache := uint64(len(cache))
-			runRow := func(r int) error {
-				prevLen := len(local.keys)
-				gi := local.findOrInsert(keys[r])
-				if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
-					if err := tbl.checkMemory(local.approxBytes()); err != nil {
-						return err
-					}
-				}
-				base := gi * 2
-				c := codes[r]
-				if uint64(c) < uCache {
-					l := dictColumnRuneLenMemoAt(argCol, int(c), cache)
-					local.aggs[base].addInt(l)
-				}
-				local.aggs[base+1].count++
-				return nil
-			}
+			dictBytes := argCol.DictBytes
+			allASCII := dictBytes != nil && argCol.DictArena != nil &&
+				(!filtered || len(matched)*2 >= len(dictBytes)) && isAllASCIIBytes32(argCol.DictArena)
+			maxMem := tbl.maxMemBytes
 			if filtered {
 				for i, r := range matched {
 					if i&4095 == 0 {
@@ -1918,9 +2176,33 @@ func accumulateInt64KeyDictLenPart(
 							return true, err
 						}
 					}
-					if err := runRow(r); err != nil {
-						return true, err
+					prevLen := len(local.keys)
+					gi := local.findOrInsert(keys[r])
+					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+						if err := tbl.checkMemory(local.approxBytes()); err != nil {
+							return true, err
+						}
 					}
+					base := gi * 2
+					if c := codes[r]; uint64(c) < uCache {
+						var l int64
+						if allASCII {
+							l = int64(len(dictBytes[c]))
+						} else if v := cache[c]; v != 0 {
+							l = int64(v - 1)
+						} else {
+							if dictBytes != nil {
+								l = int64(dictRuneCountBytes(dictBytes[c]))
+							} else {
+								l = int64(dictRuneCountString(argCol.Dict[c]))
+							}
+							if uint64(l) < math.MaxUint32 {
+								cache[c] = uint32(l + 1)
+							}
+						}
+						local.aggs[base].addInt(l)
+					}
+					local.aggs[base+1].count++
 				}
 			} else {
 				vis := batch.Visible
@@ -1933,9 +2215,33 @@ func accumulateInt64KeyDictLenPart(
 					if vis != nil && !vis[r] {
 						continue
 					}
-					if err := runRow(r); err != nil {
-						return true, err
+					prevLen := len(local.keys)
+					gi := local.findOrInsert(keys[r])
+					if maxMem > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+						if err := tbl.checkMemory(local.approxBytes()); err != nil {
+							return true, err
+						}
 					}
+					base := gi * 2
+					if c := codes[r]; uint64(c) < uCache {
+						var l int64
+						if allASCII {
+							l = int64(len(dictBytes[c]))
+						} else if v := cache[c]; v != 0 {
+							l = int64(v - 1)
+						} else {
+							if dictBytes != nil {
+								l = int64(dictRuneCountBytes(dictBytes[c]))
+							} else {
+								l = int64(dictRuneCountString(argCol.Dict[c]))
+							}
+							if uint64(l) < math.MaxUint32 {
+								cache[c] = uint32(l + 1)
+							}
+						}
+						local.aggs[base].addInt(l)
+					}
+					local.aggs[base+1].count++
 				}
 			}
 			return flushInt64TagLocalToArena(local, false, nil, plan.aggs, tbl, scratch)
@@ -2289,7 +2595,7 @@ func (s *bytesOpenSet) insertWithHashBudget(
 			idx := int(slotIdx[pos])
 			if hashes[idx] == h && lens[idx] == blen {
 				off := offs[idx]
-				if bytes.Equal(arena[off:off+uint64(blen)], b) {
+				if fastBytesEqualSameLen(arena[off:off+uint64(blen)], b) {
 					// Duplicate: never grow or allocate on existing keys.
 					return false, nil
 				}

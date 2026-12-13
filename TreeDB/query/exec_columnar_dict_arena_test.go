@@ -164,7 +164,7 @@ func TestPairHashSetPartitioned_NoBitAliasing(t *testing.T) {
 
 	gotTotal := 0
 	for i := range parts {
-		gotTotal += len(parts[i].pairs)
+		gotTotal += parts[i].len()
 	}
 	if gotTotal != len(want) {
 		t.Fatalf("partitioned pair count=%d want %d", gotTotal, len(want))
