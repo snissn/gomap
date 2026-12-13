@@ -69,14 +69,27 @@ type leafGenerationManifestStore struct {
 	parentErr          error
 	tempSeq            uint64
 
-	mu                  sync.Mutex
-	poisoned            bool
-	closed              bool
-	lastRevision        uint64
-	currentRevision     uint64
-	legacyFloorRevision uint64
-	lastRevisionSeeded  bool
-	evidence            []*leafGenerationManifestEvidence
+	mu                        sync.Mutex
+	poisoned                  bool
+	closed                    bool
+	lastRevision              uint64
+	currentRevision           uint64
+	legacyFloorRevision       uint64
+	lastRevisionSeeded        bool
+	obsoleteRevisionsPossible bool
+	evidence                  []*leafGenerationManifestEvidence
+}
+
+func (s *leafGenerationManifestStore) revisionGCCandidateInfo() (hasCandidates bool, lastRevision uint64) {
+	if s == nil || s.mode != leafGenerationManifestStable {
+		return false, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.poisoned {
+		return false, s.lastRevision
+	}
+	return s.obsoleteRevisionsPossible, s.lastRevision
 }
 
 func newLeafGenerationManifestStore(leafDir string, registry *rootpublication.IdentityPinRegistry, mode leafGenerationManifestReplacementMode, poison func()) *leafGenerationManifestStore {
@@ -172,9 +185,15 @@ func (s *leafGenerationManifestStore) seedSelectedRevision(selectedRev uint64) {
 	if selectedRev > s.currentRevision {
 		s.currentRevision = selectedRev
 	}
+	if s.lastRevision > 1 {
+		s.obsoleteRevisionsPossible = true
+	}
 	if s.parent != nil && s.parentErr == nil {
 		if maxRev, _, err := s.highestDurableManifestRevisionLocked(); err == nil && maxRev > s.lastRevision {
 			s.lastRevision = maxRev
+			if maxRev > 1 {
+				s.obsoleteRevisionsPossible = true
+			}
 		}
 	}
 	s.lastRevisionSeeded = true
@@ -316,6 +335,9 @@ func (s *leafGenerationManifestStore) seedStableRevisionLocked() error {
 		if maxRev > s.currentRevision {
 			s.currentRevision = maxRev
 		}
+		if maxRev > 1 {
+			s.obsoleteRevisionsPossible = true
+		}
 		s.lastRevisionSeeded = true
 		return nil
 	}
@@ -376,6 +398,9 @@ func (s *leafGenerationManifestStore) Load() (*leafGenerationManifest, bool, err
 		}
 		if maxRev > s.currentRevision {
 			s.currentRevision = maxRev
+		}
+		if maxRev > 1 {
+			s.obsoleteRevisionsPossible = true
 		}
 		s.lastRevisionSeeded = true
 		return manifest, true, nil
@@ -658,6 +683,9 @@ func (s *leafGenerationManifestStore) replaceStable(manifest *leafGenerationMani
 		// enclosing durable-root transaction's pre-meta directory barrier so it
 		// can overlap with index.db materialization and fdatasync(index.db).
 		manifest.ManifestRevision = candidate.ManifestRevision
+		if s.currentRevision > 0 || candidate.ManifestRevision > 1 {
+			s.obsoleteRevisionsPossible = true
+		}
 		s.lastRevision = candidate.ManifestRevision
 		s.currentRevision = candidate.ManifestRevision
 		return nil, nil
@@ -737,6 +765,9 @@ func (s *leafGenerationManifestStore) replaceStable(manifest *leafGenerationMani
 	}
 	newObserved = false
 	manifest.ManifestRevision = candidate.ManifestRevision
+	if s.currentRevision > 0 || candidate.ManifestRevision > 1 {
+		s.obsoleteRevisionsPossible = true
+	}
 	s.lastRevision = candidate.ManifestRevision
 	s.currentRevision = candidate.ManifestRevision
 	if custody != nil {

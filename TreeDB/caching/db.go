@@ -10718,6 +10718,7 @@ type DB struct {
 	vlogGenerationLeafGCLastCleanValid                           atomic.Bool
 	vlogGenerationLeafGCLastCleanCommitSeq                       atomic.Uint64
 	vlogGenerationLeafGCLastCleanStateVersion                    atomic.Uint64
+	vlogGenerationLeafGCLastCleanManifestRevision                atomic.Uint64
 	vlogGenerationLeafGCLastCleanPinnedCount                     atomic.Uint64
 	deferredVectorBuildVlogMaintenanceState                      atomic.Uint32
 	deferredVectorBuildVlogMaintenanceDebt                       atomic.Bool

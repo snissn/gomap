@@ -8,12 +8,13 @@ import (
 )
 
 type backendLeafGenerationGCCandidateReader interface {
-	LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, pinnedCount uint64)
+	LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64)
 }
 
 // shouldRunAutomaticPeriodicLeafGC performs an O(1) manifest precheck for
 // automatic periodic leaf-generation GC so clean/single-generation DBs or
-// unchanged CommitSeq states skip full-tree reachability scans.
+// unchanged CommitSeq states skip full-tree reachability scans while still
+// permitting independent obsolete manifest-revision reclamation.
 func (db *DB) shouldRunAutomaticPeriodicLeafGC() bool {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false
@@ -25,13 +26,14 @@ func (db *DB) shouldRunAutomaticPeriodicLeafGC() bool {
 	if !ok {
 		return true
 	}
-	hasCandidates, commitSeq, stateVersion, pinnedCount := reader.LeafGenerationHasGCCandidates()
+	hasCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount := reader.LeafGenerationHasGCCandidates()
 	if !hasCandidates {
 		return false
 	}
 	if db.vlogGenerationLeafGCLastCleanValid.Load() &&
 		db.vlogGenerationLeafGCLastCleanCommitSeq.Load() == commitSeq &&
 		db.vlogGenerationLeafGCLastCleanStateVersion.Load() == stateVersion &&
+		db.vlogGenerationLeafGCLastCleanManifestRevision.Load() == manifestRevision &&
 		db.vlogGenerationLeafGCLastCleanPinnedCount.Load() == pinnedCount {
 		return false
 	}
@@ -46,7 +48,7 @@ func (db *DB) leafGenerationGCStateVersion() uint64 {
 	if !ok {
 		return 0
 	}
-	_, _, stateVersion, _ := reader.LeafGenerationHasGCCandidates()
+	_, _, stateVersion, _, _ := reader.LeafGenerationHasGCCandidates()
 	return stateVersion
 }
 
@@ -62,7 +64,7 @@ func (db *DB) recordAutomaticPeriodicLeafGCOutcome(preStateVersion uint64, leafP
 	if !ok {
 		return
 	}
-	_, commitSeq, stateVersion, pinnedCount := reader.LeafGenerationHasGCCandidates()
+	_, commitSeq, stateVersion, manifestRevision, pinnedCount := reader.LeafGenerationHasGCCandidates()
 	if stateVersion != preStateVersion {
 		// Manifest state transitioned (e.g. Sealed -> Retiring); allow the
 		// follow-up pass to complete retirement/deletion.
@@ -71,6 +73,7 @@ func (db *DB) recordAutomaticPeriodicLeafGCOutcome(preStateVersion uint64, leafP
 	}
 	db.vlogGenerationLeafGCLastCleanCommitSeq.Store(commitSeq)
 	db.vlogGenerationLeafGCLastCleanStateVersion.Store(stateVersion)
+	db.vlogGenerationLeafGCLastCleanManifestRevision.Store(manifestRevision)
 	db.vlogGenerationLeafGCLastCleanPinnedCount.Store(pinnedCount)
 	db.vlogGenerationLeafGCLastCleanValid.Store(true)
 }

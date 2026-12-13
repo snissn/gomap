@@ -123,12 +123,13 @@ func (db *DB) collectLeafGenerationMetrics(set *valuelog.Set, excludePinIDs []ui
 
 // LeafGenerationHasGCCandidates reports in O(generations) (without scanning the
 // index tree, cloning the manifest, or acquiring maintenanceMu) whether any
-// unpinned sealed, retiring, or deleted leaf-log generation currently exists,
-// along with the current CommitSeq, LeafGenerationStateVersion, and total pin
+// unpinned sealed, retiring, or deleted leaf-log generation OR obsolete
+// immutable manifest revision currently exists, along with the current
+// CommitSeq, LeafGenerationStateVersion, manifest revision, and total pin
 // count so callers can skip redundant periodic full-tree reachability scans.
-func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, pinnedCount uint64) {
+func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64) {
 	if db == nil || !db.indexOuterLeavesInValueLog {
-		return false, 0, 0, 0
+		return false, 0, 0, 0, 0
 	}
 	db.writeMu.RLock()
 	db.mu.RLock()
@@ -137,6 +138,7 @@ func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uin
 		stateVersion = state.LeafGenerationStateVersion
 	}
 	manifest := db.leafGenerationManifest
+	store := db.leafGenerationManifestStore
 	if manifest != nil {
 		for _, gen := range manifest.Generations {
 			if db.leafGenerationHasRemoteSegment(nil, gen) {
@@ -158,7 +160,14 @@ func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uin
 	}
 	db.mu.RUnlock()
 	db.writeMu.RUnlock()
-	return hasCandidates, commitSeq, stateVersion, pinnedCount
+	if store != nil {
+		revCandidates, lastRev := store.revisionGCCandidateInfo()
+		manifestRevision = lastRev
+		if revCandidates {
+			hasCandidates = true
+		}
+	}
+	return hasCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount
 }
 
 func leafGenerationRawFileSizeBestEffort(rootDir string, set *valuelog.Set, rawFileID uint32) int64 {

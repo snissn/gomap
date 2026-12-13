@@ -12998,22 +12998,48 @@ func TestVlogGenerationPeriodicGC_RespectsQuietWindowAndEmptyPrecheck(t *testing
 		db.testSkipVlogCheckpointKick = true
 		skipRetainedPrune(db)
 
-		// Single small write + checkpoint: 0 closed value_vlog segments, 0 sealed leaf generations.
+		// Freshly opened DB: 0 closed value_vlog segments, 0 sealed leaf generations,
+		// and 0 obsolete manifest revisions.
+		forceVlogMaintenanceIdle(db)
+		db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		if got := db.vlogGenerationMaintenancePassWithGC.Load(); got != 0 {
+			t.Fatalf("passes.with_gc=%d want 0 when 0 closed value_vlog, 0 sealed leaf_vlog, and 0 obsolete manifest revisions", got)
+		}
+		valueCalls, leafCalls := tracker.counts()
+		if valueCalls != 0 || leafCalls != 0 {
+			t.Fatalf("expected O(1) candidate precheck to skip GC scans, got value=%d leaf=%d", valueCalls, leafCalls)
+		}
+
+		// After a small write + checkpoint (still 0 closed value_vlog segments and
+		// 0 sealed leaf generations), allow one periodic pass if an obsolete
+		// manifest revision was minted, then verify subsequent quiet periodic ticks
+		// skip GC in O(1).
 		if err := db.Set([]byte("k1"), []byte("v1")); err != nil {
 			t.Fatalf("set: %v", err)
 		}
 		if err := db.Checkpoint(); err != nil {
 			t.Fatalf("checkpoint: %v", err)
 		}
+		db.vlogGenerationLastGCUnixNano.Store(0)
+		db.vlogGenerationLastGCNoopUnixNano.Store(0)
 		forceVlogMaintenanceIdle(db)
-
 		db.maybeRunPeriodicVlogGenerationMaintenance(true)
-		if got := db.vlogGenerationMaintenancePassWithGC.Load(); got != 0 {
-			t.Fatalf("passes.with_gc=%d want 0 when 0 closed value_vlog and 0 sealed leaf_vlog candidates", got)
+		passesAfterDrain := db.vlogGenerationMaintenancePassWithGC.Load()
+		valueCallsAfterDrain, leafCallsAfterDrain := tracker.counts()
+		if valueCallsAfterDrain != 0 {
+			t.Fatalf("expected 0 value_vlog GC calls with 0 closed value_vlog segments, got %d", valueCallsAfterDrain)
 		}
-		valueCalls, leafCalls := tracker.counts()
-		if valueCalls != 0 || leafCalls != 0 {
-			t.Fatalf("expected O(1) candidate precheck to skip GC scans, got value=%d leaf=%d", valueCalls, leafCalls)
+
+		db.vlogGenerationLastGCUnixNano.Store(0)
+		db.vlogGenerationLastGCNoopUnixNano.Store(0)
+		forceVlogMaintenanceIdle(db)
+		db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		if got := db.vlogGenerationMaintenancePassWithGC.Load(); got != passesAfterDrain {
+			t.Fatalf("passes.with_gc increased %d -> %d with 0 candidates remaining", passesAfterDrain, got)
+		}
+		valueCallsAfterRepeat, leafCallsAfterRepeat := tracker.counts()
+		if valueCallsAfterRepeat != 0 || leafCallsAfterRepeat != leafCallsAfterDrain {
+			t.Fatalf("expected O(1) candidate precheck to skip repeat GC scan: value=%d leaf=%d->%d", valueCallsAfterRepeat, leafCallsAfterDrain, leafCallsAfterRepeat)
 		}
 	})
 
@@ -13121,6 +13147,85 @@ func TestVlogGenerationPeriodicGC_RespectsQuietWindowAndEmptyPrecheck(t *testing
 		if !skipped {
 			_, calls := tracker.counts()
 			t.Fatalf("expected clean-scan CommitSeq precheck to skip repeat scan after steady state (total leaf GC calls=%d)", calls)
+		}
+	})
+
+	t.Run("obsolete_manifest_revisions_reclaimed_without_segment_candidates", func(t *testing.T) {
+		prepareDirectSchedulerTest(t)
+		t.Setenv(envDisableVlogGenerationRewrite, "1")
+		t.Setenv(envEnableLeafGenerationPackMaintenance, "0")
+
+		dir := t.TempDir()
+		backend, err := backenddb.Open(backenddb.Options{
+			Dir:                        dir,
+			Durability:                 backenddb.DurabilityWALOffRelaxed,
+			DisableBackgroundPrune:     true,
+			IndexOuterLeavesInValueLog: true,
+		})
+		if err != nil {
+			t.Fatalf("open backend: %v", err)
+		}
+		tracker := &periodicGCTrackingBackend{DB: backend}
+		db, err := Open(dir, tracker, Options{
+			AllowUnsafe:                true,
+			DisableWAL:                 true,
+			RelaxedSync:                true,
+			JournalLanes:               1,
+			IndexOuterLeavesInValueLog: true,
+			ValueLogGenerationPolicy:   uint8(backenddb.ValueLogGenerationHotWarmCold),
+		})
+		if err != nil {
+			_ = backend.Close()
+			t.Fatalf("open cachingdb: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		db.testSkipVlogCheckpointKick = true
+		skipRetainedPrune(db)
+
+		// Single writable generation (0 sealed/retiring/deleted segments).
+		if err := db.Set([]byte("k1"), []byte("v1")); err != nil {
+			t.Fatalf("set: %v", err)
+		}
+		if err := db.Checkpoint(); err != nil {
+			t.Fatalf("checkpoint: %v", err)
+		}
+
+		// Mint obsolete immutable manifest revisions without sealing any segment.
+		minted := 0
+		for range 3 {
+			closure, cerr := backend.PrepareLeafGenerationManifestStableClosure()
+			if cerr != nil {
+				break
+			}
+			closure.Release()
+			minted++
+		}
+		if minted == 0 {
+			t.Skip("immutable manifest revisions unsupported on this platform")
+		}
+
+		forceVlogMaintenanceIdle(db)
+		db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		valueCalls, leafCalls := tracker.counts()
+		if leafCalls != 1 {
+			t.Fatalf("expected 1 periodic leaf GC call to reclaim obsolete manifest revisions, got %d", leafCalls)
+		}
+		if valueCalls != 0 {
+			t.Fatalf("expected 0 value_vlog GC calls with 0 closed value_vlog segments, got %d", valueCalls)
+		}
+		if got := db.vlogGenerationLeafGCDeletedManifestRevisions.Load(); got == 0 {
+			t.Fatalf("expected obsolete manifest revisions to be reclaimed without segment candidates, deleted=%d", got)
+		}
+
+		// Once obsolete revisions are reclaimed and no segment candidates exist,
+		// subsequent quiet periodic ticks must skip leaf GC in O(1).
+		db.vlogGenerationLastGCUnixNano.Store(0)
+		db.vlogGenerationLastGCNoopUnixNano.Store(0)
+		forceVlogMaintenanceIdle(db)
+		db.maybeRunPeriodicVlogGenerationMaintenance(true)
+		_, leafCallsAfter := tracker.counts()
+		if leafCallsAfter != leafCalls {
+			t.Fatalf("expected O(1) precheck to skip after obsolete revisions reclaimed: before=%d after=%d", leafCalls, leafCallsAfter)
 		}
 	})
 }
