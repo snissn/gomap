@@ -2355,7 +2355,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		switch v.Kind {
 		case KindString:
-			return Int64Value(int64(utf8.RuneCount(v.Bytes))), nil
+			return Int64Value(int64(fastRuneCountBytes(v.Bytes))), nil
 		case KindBytes:
 			return Int64Value(int64(len(v.Bytes))), nil
 		case KindArray:
@@ -3466,45 +3466,12 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		}
 		var out string
 		if ce.fn == fnLeft {
-			if n > 0 {
-				off := 0
-				for rem := n; rem > 0 && off < len(s); rem-- {
-					_, sz := utf8.DecodeRuneInString(s[off:])
-					off += sz
-				}
-				out = s[:off]
-			} else {
-				// Negative n: all but the last |n| characters.
-				if n == math.MinInt64 {
-					return StringBytesValue(nil), nil
-				}
-				end := len(s)
-				for rem := -n; rem > 0 && end > 0; rem-- {
-					_, sz := utf8.DecodeLastRuneInString(s[:end])
-					end -= sz
-				}
-				out = s[:end]
-			}
+			out = fastLeftString(s, n)
 		} else {
-			if n > 0 {
-				start := len(s)
-				for rem := n; rem > 0 && start > 0; rem-- {
-					_, sz := utf8.DecodeLastRuneInString(s[:start])
-					start -= sz
-				}
-				out = s[start:]
-			} else {
-				// Negative n: all but the first |n| characters.
-				if n == math.MinInt64 {
-					return StringBytesValue(nil), nil
-				}
-				start := 0
-				for rem := -n; rem > 0 && start < len(s); rem-- {
-					_, sz := utf8.DecodeRuneInString(s[start:])
-					start += sz
-				}
-				out = s[start:]
-			}
+			out = fastRightString(s, n)
+		}
+		if len(out) == 0 {
+			return StringBytesValue(nil), nil
 		}
 		return scalarStringResult(out, arena)
 
@@ -3702,6 +3669,12 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		} else {
 			dst = make([]byte, len(s))
 		}
+		if isASCIIString(s) {
+			for i, j := 0, len(s)-1; i < len(s); i, j = i+1, j-1 {
+				dst[j] = s[i]
+			}
+			return StringBytesValue(dst), nil
+		}
 		outEnd := len(s)
 		for inOff := 0; inOff < len(s); {
 			_, sz := utf8.DecodeRuneInString(s[inOff:])
@@ -3820,7 +3793,7 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		if idx < 0 {
 			return Int64Value(0), nil
 		}
-		return Int64Value(int64(utf8.RuneCountInString(s[:idx]) + 1)), nil
+		return Int64Value(int64(fastRuneCountString(s[:idx]) + 1)), nil
 
 	case fnSplitPart:
 		if len(ce.args) != 3 {
@@ -5029,6 +5002,12 @@ func truncateUTF8Bytes(b []byte, maxRunes int) []byte {
 	if maxRunes <= 0 {
 		return b[:0]
 	}
+	if maxRunes >= len(b) {
+		return b
+	}
+	if isASCIIBytes(b[:maxRunes]) {
+		return b[:maxRunes]
+	}
 	count := 0
 	for i := 0; i < len(b); {
 		if count == maxRunes {
@@ -5053,17 +5032,25 @@ func fitFixedCharUTF8Bytes(b []byte, width int, arena *ByteArena) ([]byte, error
 	if width > maxCharTypmod {
 		return nil, fmt.Errorf("length for type char cannot exceed %d", maxCharTypmod)
 	}
-	count := 0
-	for i := 0; i < len(b); {
-		if count == width {
-			return b[:i], nil
+	var count int
+	prefixLen := min(width, len(b))
+	if isASCIIBytes(b[:prefixLen]) {
+		if len(b) >= width {
+			return b[:width], nil
 		}
-		_, size := utf8.DecodeRune(b[i:])
-		i += size
-		count++
-	}
-	if count == width {
-		return b, nil
+		count = len(b)
+	} else {
+		for i := 0; i < len(b); {
+			if count == width {
+				return b[:i], nil
+			}
+			_, size := utf8.DecodeRune(b[i:])
+			i += size
+			count++
+		}
+		if count == width {
+			return b, nil
+		}
 	}
 	pad := width - count
 	if len(b) > maxCharTypmod || pad > maxCharTypmod-len(b) {

@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"math/bits"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
@@ -126,9 +126,27 @@ func dictColumnBytesAt(col *collections.ProjectedColumnSlice, code int) []byte {
 
 func dictColumnRuneLenAt(col *collections.ProjectedColumnSlice, code int) int64 {
 	if col.DictBytes != nil {
-		return int64(utf8.RuneCount(col.DictBytes[code]))
+		return int64(fastRuneCountBytes(col.DictBytes[code]))
 	}
-	return int64(utf8.RuneCountInString(col.Dict[code]))
+	return int64(fastRuneCountString(col.Dict[code]))
+}
+
+// dictColumnRuneLenMemoAt returns the rune length of col's dictionary entry at
+// code using a lazy per-part []uint32 cache encoded as (runeLen + 1) so the
+// zero value represents an uncomputed entry (eliminating any -1 init loop and
+// halving cache memory compared to []int64).
+func dictColumnRuneLenMemoAt(col *collections.ProjectedColumnSlice, code int, cache []uint32) int64 {
+	if uint(code) < uint(len(cache)) {
+		if v := cache[code]; v != 0 {
+			return int64(v - 1)
+		}
+		l := dictColumnRuneLenAt(col, code)
+		if uint64(l) < math.MaxUint32 {
+			cache[code] = uint32(l + 1)
+		}
+		return l
+	}
+	return dictColumnRuneLenAt(col, code)
 }
 
 func evalDictLikeEntry(b []byte, p *columnarFastPred) bool {
@@ -1181,18 +1199,19 @@ func accumulateSameDictColPart(
 }
 
 // prepareDictLenCaches validates all aggregate columns in plan against batch
-// and allocates lazy []int64 rune-length caches (initialized to -1) for each
-// length(dictCol) aggregate.
+// and allocates lazy []uint32 rune-length caches (encoded as runeLen+1 so 0
+// means uncomputed — zero initialization loop and half the memory of []int64)
+// for each length(dictCol) aggregate.
 func prepareDictLenCaches(
 	batch *collections.ProjectedColumnBatch,
 	plan columnarDictEvalPlan,
 	maxMem int64,
-) ([][]int64, bool) {
+) ([][]uint32, bool) {
 	n := batch.Rows
-	caches := make([][]int64, len(plan.aggs))
+	caches := make([][]uint32, len(plan.aggs))
 	var totalBytes int64
 	// Share a single cache slice when multiple aggregates reference the same dict slot.
-	bySlot := make(map[int][]int64, len(plan.aggs))
+	bySlot := make(map[int][]uint32, len(plan.aggs))
 	for i, a := range plan.aggs {
 		switch a.kind {
 		case dictEvalAggCountStar:
@@ -1210,14 +1229,11 @@ func prepareDictLenCaches(
 				continue
 			}
 			dLen := dictColumnLen(col)
-			totalBytes += int64(dLen) * 8
+			totalBytes += int64(dLen) * 4
 			if maxMem > 0 && totalBytes > maxMem/2 {
 				return nil, false
 			}
-			c := make([]int64, dLen)
-			for j := range c {
-				c[j] = -1
-			}
+			c := make([]uint32, dLen)
 			bySlot[a.colSlot] = c
 			caches[i] = c
 		case dictEvalAggInt64Field:
@@ -1238,7 +1254,7 @@ func prepareDictLenCaches(
 func updateDictLenAggsRow(
 	batch *collections.ProjectedColumnBatch,
 	aggs []dictEvalAggSpec,
-	lenCaches [][]int64,
+	lenCaches [][]uint32,
 	dst []fastIntAggAccum,
 	r int,
 ) {
@@ -1261,11 +1277,7 @@ func updateDictLenAggsRow(
 				acc.count++
 				continue
 			}
-			v := cache[c]
-			if v < 0 {
-				v = dictColumnRuneLenAt(col, int(c))
-				cache[c] = v
-			}
+			v := dictColumnRuneLenMemoAt(col, int(c), cache)
 			switch a.op {
 			case AggSum, AggAvg:
 				acc.addInt(v)
@@ -1425,10 +1437,14 @@ func accumulateInt64KeyDictLenPart(
 				base := gi * 2
 				c := codes[r]
 				if uint64(c) < uCache {
-					l := cache[c]
-					if l < 0 {
+					var l int64
+					if v := cache[c]; v != 0 {
+						l = int64(v - 1)
+					} else {
 						l = dictColumnRuneLenAt(argCol, int(c))
-						cache[c] = l
+						if uint64(l) < math.MaxUint32 {
+							cache[c] = uint32(l + 1)
+						}
 					}
 					local.aggs[base].addInt(l)
 				}

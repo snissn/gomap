@@ -6,7 +6,6 @@ import (
 	"math/big"
 	"strings"
 	"time"
-	"unicode/utf8"
 	"unsafe"
 )
 
@@ -943,16 +942,9 @@ func (ce *CompiledExpr) evalRegexpSubstr(tuple []Value, meta RowMeta, arena *Byt
 		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
 	}
 
-	startByte := 0
-	for runeIdx := int64(1); runeIdx < start; runeIdx++ {
-		if startByte >= len(s) {
-			return NullValue(), nil
-		}
-		_, sz := utf8.DecodeRuneInString(s[startByte:])
-		if sz <= 0 {
-			sz = 1
-		}
-		startByte += sz
+	startByte, ok := fastAdvanceRunesString(s, start-1)
+	if !ok {
+		return NullValue(), nil
 	}
 
 	if nOcc > int64(len(s)-startByte)+1 {

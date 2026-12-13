@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 func (ce *CompiledExpr) evalPGWave7Func(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
@@ -552,18 +551,9 @@ func (ce *CompiledExpr) evalRegexpCount(tuple []Value, meta RowMeta, arena *Byte
 		return Value{}, fmt.Errorf("invalid regular expression: %w", err)
 	}
 
-	startByte := 0
-	var runeIdx int64 = 1
-	for runeIdx < start {
-		if startByte >= len(s) {
-			return Int64Value(0), nil
-		}
-		_, sz := utf8.DecodeRuneInString(s[startByte:])
-		if sz <= 0 {
-			sz = 1
-		}
-		startByte += sz
-		runeIdx++
+	startByte, ok := fastAdvanceRunesString(s, start-1)
+	if !ok {
+		return Int64Value(0), nil
 	}
 
 	maxMatches, err := pgRegexpMatchLimit(re.NumSubexp(), plan, arena)
