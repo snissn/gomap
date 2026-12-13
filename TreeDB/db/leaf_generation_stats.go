@@ -121,6 +121,46 @@ func (db *DB) collectLeafGenerationMetrics(set *valuelog.Set, excludePinIDs []ui
 	return m
 }
 
+// LeafGenerationHasGCCandidates reports in O(generations) (without scanning the
+// index tree, cloning the manifest, or acquiring maintenanceMu) whether any
+// unpinned sealed, retiring, or deleted leaf-log generation currently exists,
+// along with the current CommitSeq, LeafGenerationStateVersion, and total pin
+// count so callers can skip redundant periodic full-tree reachability scans.
+func (db *DB) LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, pinnedCount uint64) {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false, 0, 0, 0
+	}
+	db.writeMu.RLock()
+	db.mu.RLock()
+	if state := db.state.Load(); state != nil {
+		commitSeq = state.CommitSeq
+		stateVersion = state.LeafGenerationStateVersion
+	}
+	manifest := db.leafGenerationManifest
+	if manifest != nil {
+		for _, gen := range manifest.Generations {
+			if db.leafGenerationHasRemoteSegment(nil, gen) {
+				continue
+			}
+			pins := db.leafGenerationPins.count(gen.GenerationID)
+			pinnedCount += pins
+			switch gen.State {
+			case leafGenerationStateWritable:
+				continue
+			case leafGenerationStateSealed:
+				if pins == 0 {
+					hasCandidates = true
+				}
+			case leafGenerationStateRetiring, leafGenerationStateDeleted:
+				hasCandidates = true
+			}
+		}
+	}
+	db.mu.RUnlock()
+	db.writeMu.RUnlock()
+	return hasCandidates, commitSeq, stateVersion, pinnedCount
+}
+
 func leafGenerationRawFileSizeBestEffort(rootDir string, set *valuelog.Set, rawFileID uint32) int64 {
 	if rawFileID == 0 {
 		return 0

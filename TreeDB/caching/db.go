@@ -10715,6 +10715,10 @@ type DB struct {
 	vlogGenerationSchedulerState                                 atomic.Uint32
 	vlogGenerationMaintenanceActive                              atomic.Bool
 	vlogGenerationMaintenanceAutomatic                           atomic.Bool
+	vlogGenerationLeafGCLastCleanValid                           atomic.Bool
+	vlogGenerationLeafGCLastCleanCommitSeq                       atomic.Uint64
+	vlogGenerationLeafGCLastCleanStateVersion                    atomic.Uint64
+	vlogGenerationLeafGCLastCleanPinnedCount                     atomic.Uint64
 	deferredVectorBuildVlogMaintenanceState                      atomic.Uint32
 	deferredVectorBuildVlogMaintenanceDebt                       atomic.Bool
 	deferredVectorBuildVlogMaintenanceSkips                      atomic.Uint64
@@ -21737,15 +21741,136 @@ func (db *DB) maybeRunPeriodicVlogGenerationMaintenance(runGC bool) bool {
 	now := time.Now()
 	quiet := db.foregroundActivityQuietFor(now, vlogGenerationMaintenanceQuietWindow, vlogForegroundReadQuietWindow)
 	leafPackAdmission := db.foregroundLeafPackAdmission(now)
-	if !quiet && !leafPackAdmission.allowed &&
+	hardRetainedPressure := db.vlogGenerationHardRetainedPressure()
+	allowLeafPackPreflight := !runGC && leafPackAdmission.allowed
+	if !quiet && !hardRetainedPressure && !allowLeafPackPreflight &&
 		!db.vlogGenerationCheckpointKickPending.Load() &&
 		!db.vlogGenerationDeferredMaintenancePending.Load() &&
 		!db.vlogGenerationDeferredMaintenanceDue(now) {
+		db.vlogGenerationMaintenanceSkipQuiet.Add(1)
 		db.observeVlogGenerationLeafPackAdmissionSkip(leafPackAdmission.reason)
 		return false
 	}
-	db.maybeRunVlogGenerationMaintenance(runGC)
+	db.maybeRunVlogGenerationMaintenanceWithOptions(runGC, vlogGenerationMaintenanceOptions{periodic: true})
 	return true
+}
+
+func (db *DB) vlogGenerationHardRetainedPressure() bool {
+	if db == nil {
+		return false
+	}
+	limit := db.maxValueLogRetainedBytesHard
+	if limit <= 0 {
+		return false
+	}
+	bytes := db.valueLogRetainedClosedBytes.Load()
+	if bytes >= limit {
+		return true
+	}
+	for i := range db.lanes {
+		l := &db.lanes[i]
+		l.vlogMu.Lock()
+		if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
+			bytes += l.vlogLiveBytes.Load()
+		}
+		l.vlogMu.Unlock()
+		if bytes >= limit {
+			return true
+		}
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		l.vlogMu.Lock()
+		if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
+			bytes += l.vlogLiveBytes.Load()
+		}
+		l.vlogMu.Unlock()
+		if bytes >= limit {
+			return true
+		}
+	}
+	if db.indexOuterLeavesInValueLog {
+		for _, l := range db.leafLogAppendLanesSnapshot() {
+			if l == nil {
+				continue
+			}
+			l.vlogMu.Lock()
+			if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
+				bytes += l.vlogLiveBytes.Load()
+			}
+			l.vlogMu.Unlock()
+			if bytes >= limit {
+				return true
+			}
+		}
+	}
+	return bytes >= limit
+}
+
+// hasClosedOrdinaryValueLogCandidate reports in O(lanes + segments) whether any
+// closed non-active ordinary value_vlog segment (excluding leaf_vlog) exists.
+func (db *DB) hasClosedOrdinaryValueLogCandidate() bool {
+	if db == nil {
+		return false
+	}
+	db.valueLogMu.Lock()
+	hasExternal := len(db.externalVlogClosedSizes) > 0
+	db.valueLogMu.Unlock()
+	if hasExternal {
+		return true
+	}
+	var activePaths []string
+	for i := range db.lanes {
+		l := &db.lanes[i]
+		l.vlogMu.Lock()
+		hasClosed := len(l.vlogClosedSizes) > 0
+		path := l.vlogPath
+		l.vlogMu.Unlock()
+		if hasClosed {
+			return true
+		}
+		if path != "" {
+			activePaths = append(activePaths, path)
+		}
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		l.vlogMu.Lock()
+		hasClosed := len(l.vlogClosedSizes) > 0
+		path := l.vlogPath
+		l.vlogMu.Unlock()
+		if hasClosed {
+			return true
+		}
+		if path != "" {
+			activePaths = append(activePaths, path)
+		}
+	}
+	if db.valueLogReader == nil {
+		return true
+	}
+	set := db.valueLogReader.CurrentSetNoRefresh()
+	if set == nil {
+		return false
+	}
+	defer func() { _ = db.valueLogReader.Release(set) }()
+	for id, file := range set.Files {
+		if file == nil {
+			continue
+		}
+		if lane, _ := valuelog.DecodeFileID(id); db.indexOuterLeavesInValueLog && int(lane) == leafLogLaneID {
+			continue
+		}
+		isActive := false
+		for _, p := range activePaths {
+			if p == file.Path {
+				isActive = true
+				break
+			}
+		}
+		if !isActive {
+			return true
+		}
+	}
+	return false
 }
 
 func (db *DB) vlogGenerationRewriteBudgetCapBytes() int64 {
@@ -23146,6 +23271,7 @@ type vlogGenerationMaintenanceOptions struct {
 	skipRetainedPruneWait  bool
 	skipCheckpoint         bool
 	automatic              bool
+	periodic               bool
 	rewriteDebtDrain       bool
 	debugSource            string
 	callerContext          context.Context
@@ -24100,7 +24226,12 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 	}
 	// Explicit GC runs bypass the foreground quiet-window gate so callers can
 	// force a safety/cleanup pass even while foreground activity is ongoing.
-	if !runGC && !opts.bypassQuiet && !quiet && !leafPackAdmission.allowed {
+	// Automatic periodic GC defers while foreground activity is hot unless
+	// hard retained-space pressure is breached.
+	isAutomaticPeriodic := opts.periodic || opts.automatic
+	explicitGC := runGC && !isAutomaticPeriodic
+	hardRetainedPressure := db.vlogGenerationHardRetainedPressure()
+	if !explicitGC && !opts.bypassQuiet && !quiet && !hardRetainedPressure && (!leafPackAdmission.allowed || runGC) {
 		db.vlogGenerationMaintenanceSkipQuiet.Add(1)
 		db.observeVlogGenerationLeafPackAdmissionSkip(leafPackAdmission.reason)
 		return
@@ -25749,6 +25880,10 @@ planned:
 		// a prior rewrite/GC cycle.
 		return
 	}
+	if !explicitGC && !opts.bypassQuiet && !quiet && !hardRetainedPressure && !forceObservedSourceGC {
+		db.vlogGenerationMaintenanceSkipQuiet.Add(1)
+		return
+	}
 	if envBool(envDisableVlogGenerationGC) {
 		db.debugVlogMaintf(
 			"gc_skip reason=disabled_env run_gc=%t force_observed=%t observed_ids=%d",
@@ -25833,6 +25968,25 @@ planned:
 			}
 		}
 	}
+	runLeafGC := db.indexOuterLeavesInValueLog
+	runValueGC := true
+	if isAutomaticPeriodic && !forceObservedSourceGC {
+		if runLeafGC {
+			runLeafGC = db.shouldRunAutomaticPeriodicLeafGC()
+		}
+		if !db.hasClosedOrdinaryValueLogCandidate() {
+			runValueGC = false
+		}
+		if !runLeafGC && !runValueGC {
+			db.debugVlogMaintf(
+				"gc_skip reason=no_candidates run_gc=%t periodic=%t automatic=%t",
+				runGC,
+				opts.periodic,
+				opts.automatic,
+			)
+			return
+		}
+	}
 	db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerRunning)
 	db.vlogGenerationLastReason.Store(vlogGenerationReasonPeriodicGC)
 	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{
@@ -25844,19 +25998,36 @@ planned:
 		// barrier, but run before value-only eligibility can short-circuit it.
 		ctx, cancel := db.vlogGenerationMaintenanceContext(30*time.Second, opts)
 		defer cancel()
-		leafStats, leafAttempted, err := db.runVlogGenerationLeafGC(ctx)
-		gcAttempted = leafAttempted
-		if leafAttempted {
-			// A leaf-only pass consumes the same bounded retry interval even if
-			// the following value eligibility estimate returns early.
-			db.vlogGenerationLastGCUnixNano.Store(time.Now().UnixNano())
+		leafProgress := false
+		if runLeafGC {
+			leafGCPreStateVersion := uint64(0)
+			if isAutomaticPeriodic {
+				leafGCPreStateVersion = db.leafGenerationGCStateVersion()
+			}
+			leafStats, leafAttempted, err := db.runVlogGenerationLeafGC(ctx)
+			gcAttempted = leafAttempted
+			if leafAttempted {
+				// A leaf-only pass consumes the same bounded retry interval even if
+				// the following value eligibility estimate returns early.
+				db.vlogGenerationLastGCUnixNano.Store(time.Now().UnixNano())
+			}
+			leafProgress = leafStats.GenerationsDeleted > 0 || leafStats.ManifestRevisionsDeleted > 0 || leafStats.FilesDeleted > 0
+			if isAutomaticPeriodic {
+				db.recordAutomaticPeriodicLeafGCOutcome(leafGCPreStateVersion, leafProgress, err)
+			}
+			if err != nil {
+				return fmt.Errorf("generational leaf gc: %w", err)
+			}
+			if leafProgress {
+				db.vlogGenerationLastGCNoopUnixNano.Store(0)
+			}
 		}
-		if err != nil {
-			return fmt.Errorf("generational leaf gc: %w", err)
-		}
-		leafProgress := leafStats.GenerationsDeleted > 0 || leafStats.ManifestRevisionsDeleted > 0 || leafStats.FilesDeleted > 0
-		if leafProgress {
-			db.vlogGenerationLastGCNoopUnixNano.Store(0)
+		if !runValueGC {
+			if !leafProgress {
+				db.vlogGenerationLastGCNoopUnixNano.Store(time.Now().UnixNano())
+			}
+			db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerIdle)
+			return nil
 		}
 		if needEligibilityEstimate {
 			gcStats, err := db.estimateVlogGenerationGCEligible(gcer)

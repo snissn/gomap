@@ -7,6 +7,74 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
+type backendLeafGenerationGCCandidateReader interface {
+	LeafGenerationHasGCCandidates() (hasCandidates bool, commitSeq uint64, stateVersion uint64, pinnedCount uint64)
+}
+
+// shouldRunAutomaticPeriodicLeafGC performs an O(1) manifest precheck for
+// automatic periodic leaf-generation GC so clean/single-generation DBs or
+// unchanged CommitSeq states skip full-tree reachability scans.
+func (db *DB) shouldRunAutomaticPeriodicLeafGC() bool {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false
+	}
+	if _, ok := db.backend.(backendLeafGenerationGCRunner); !ok {
+		return false
+	}
+	reader, ok := db.backend.(backendLeafGenerationGCCandidateReader)
+	if !ok {
+		return true
+	}
+	hasCandidates, commitSeq, stateVersion, pinnedCount := reader.LeafGenerationHasGCCandidates()
+	if !hasCandidates {
+		return false
+	}
+	if db.vlogGenerationLeafGCLastCleanValid.Load() &&
+		db.vlogGenerationLeafGCLastCleanCommitSeq.Load() == commitSeq &&
+		db.vlogGenerationLeafGCLastCleanStateVersion.Load() == stateVersion &&
+		db.vlogGenerationLeafGCLastCleanPinnedCount.Load() == pinnedCount {
+		return false
+	}
+	return true
+}
+
+func (db *DB) leafGenerationGCStateVersion() uint64 {
+	if db == nil {
+		return 0
+	}
+	reader, ok := db.backend.(backendLeafGenerationGCCandidateReader)
+	if !ok {
+		return 0
+	}
+	_, _, stateVersion, _ := reader.LeafGenerationHasGCCandidates()
+	return stateVersion
+}
+
+func (db *DB) recordAutomaticPeriodicLeafGCOutcome(preStateVersion uint64, leafProgress bool, err error) {
+	if db == nil {
+		return
+	}
+	if err != nil || leafProgress {
+		db.vlogGenerationLeafGCLastCleanValid.Store(false)
+		return
+	}
+	reader, ok := db.backend.(backendLeafGenerationGCCandidateReader)
+	if !ok {
+		return
+	}
+	_, commitSeq, stateVersion, pinnedCount := reader.LeafGenerationHasGCCandidates()
+	if stateVersion != preStateVersion {
+		// Manifest state transitioned (e.g. Sealed -> Retiring); allow the
+		// follow-up pass to complete retirement/deletion.
+		db.vlogGenerationLeafGCLastCleanValid.Store(false)
+		return
+	}
+	db.vlogGenerationLeafGCLastCleanCommitSeq.Store(commitSeq)
+	db.vlogGenerationLeafGCLastCleanStateVersion.Store(stateVersion)
+	db.vlogGenerationLeafGCLastCleanPinnedCount.Store(pinnedCount)
+	db.vlogGenerationLeafGCLastCleanValid.Store(true)
+}
+
 // runVlogGenerationLeafGC runs only inside the existing backend maintenance
 // fence. The maintained collector owns all reachability, recoverable-root and
 // physical-identity deletion authority, including immutable manifest revisions.
