@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -693,6 +694,10 @@ type rawBSONSetIncOpKind uint8
 const (
 	rawBSONOpSet rawBSONSetIncOpKind = iota
 	rawBSONOpInc
+	rawBSONOpMin
+	rawBSONOpMax
+	rawBSONOpCurrentDate
+	rawBSONOpUnset
 )
 
 type rawBSONSetIncField struct {
@@ -701,19 +706,229 @@ type rawBSONSetIncField struct {
 	value      bson.RawValue
 	incInt64   int64
 	incFloat64 float64
+	timestamp  bool
 }
 
 type rawBSONSetIncPlan struct {
-	fields      []rawBSONSetIncField
-	fieldIndex  map[string]int
-	appendSlack int
+	fields         []rawBSONSetIncField
+	fieldIndex     map[string]int
+	appendSlack    int
+	hasCurrentDate bool
 }
 
 type rawBSONSameShapePatch struct {
 	offset   int
 	fieldIdx int
-	incLen   uint8
-	incVal   [8]byte
+	valLen   uint8
+	valBuf   [8]byte
+}
+
+var rawBSONMutatorBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 512)
+		return &b
+	},
+}
+
+func getRawBSONMutatorBuf() *[]byte {
+	return rawBSONMutatorBufPool.Get().(*[]byte)
+}
+
+func putRawBSONMutatorBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > 64*1024 {
+		return
+	}
+	*bp = (*bp)[:0]
+	rawBSONMutatorBufPool.Put(bp)
+}
+
+func rawBSONMinMaxOperandOK(v bson.RawValue) bool {
+	switch v.Type {
+	case bson.TypeNull:
+		return len(v.Value) == 0
+	case bson.TypeBoolean:
+		return len(v.Value) == 1
+	case bson.TypeInt32:
+		return len(v.Value) == 4
+	case bson.TypeInt64, bson.TypeDateTime, bson.TypeTimestamp:
+		return len(v.Value) == 8
+	case bson.TypeDouble:
+		if len(v.Value) != 8 {
+			return false
+		}
+		return !math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(v.Value[:8])))
+	case bson.TypeString:
+		_, ok := rawValueStringBytes(v)
+		return ok
+	case bson.TypeObjectID:
+		return len(v.Value) == 12
+	default:
+		return false
+	}
+}
+
+func rawBSONIsFastNumber(t bson.Type) bool {
+	return t == bson.TypeInt32 || t == bson.TypeInt64 || t == bson.TypeDouble
+}
+
+func rawBSONCompareInt64Float64(i int64, f float64, iRaw, fRaw bson.RawValue) int {
+	if math.IsInf(f, 1) {
+		return -1
+	}
+	if math.IsInf(f, -1) {
+		return 1
+	}
+	const maxExactInt = int64(1) << 53
+	if i >= -maxExactInt && i <= maxExactInt {
+		fi := float64(i)
+		if fi < f {
+			return -1
+		}
+		if fi > f {
+			return 1
+		}
+		return 0
+	}
+	return compareRawNumbers(iRaw, fRaw)
+}
+
+// rawBSONMinMaxCompare compares opVal against an existing BSON value (curType, curVal)
+// using MongoDB BSON comparison order. Returns ok=false for exotic or unsupported
+// types (e.g. Decimal128, NaN, arrays, embedded documents) so callers fall back to
+// the generic mutation path.
+func rawBSONMinMaxCompare(opVal bson.RawValue, curType bson.Type, curVal []byte) (int, bool) {
+	switch curType {
+	case bson.TypeNull, bson.TypeBoolean, bson.TypeInt32, bson.TypeInt64, bson.TypeDouble,
+		bson.TypeString, bson.TypeObjectID, bson.TypeDateTime, bson.TypeTimestamp:
+	default:
+		return 0, false
+	}
+	if curType == bson.TypeDouble {
+		if len(curVal) != 8 || math.IsNaN(math.Float64frombits(binary.LittleEndian.Uint64(curVal[:8]))) {
+			return 0, false
+		}
+	}
+	if rawBSONIsFastNumber(opVal.Type) && rawBSONIsFastNumber(curType) {
+		if opVal.Type != bson.TypeDouble && curType != bson.TypeDouble {
+			var a, b int64
+			if opVal.Type == bson.TypeInt64 {
+				a = int64(binary.LittleEndian.Uint64(opVal.Value[:8]))
+			} else {
+				a = int64(int32(binary.LittleEndian.Uint32(opVal.Value[:4])))
+			}
+			if curType == bson.TypeInt64 {
+				if len(curVal) != 8 {
+					return 0, false
+				}
+				b = int64(binary.LittleEndian.Uint64(curVal[:8]))
+			} else {
+				if len(curVal) != 4 {
+					return 0, false
+				}
+				b = int64(int32(binary.LittleEndian.Uint32(curVal[:4])))
+			}
+			return compareInt64(a, b), true
+		}
+		if opVal.Type == bson.TypeDouble && curType == bson.TypeDouble {
+			a := math.Float64frombits(binary.LittleEndian.Uint64(opVal.Value[:8]))
+			b := math.Float64frombits(binary.LittleEndian.Uint64(curVal[:8]))
+			if a < b {
+				return -1, true
+			}
+			if a > b {
+				return 1, true
+			}
+			return 0, true
+		}
+		curRaw := bson.RawValue{Type: curType, Value: curVal}
+		if opVal.Type == bson.TypeDouble {
+			a := math.Float64frombits(binary.LittleEndian.Uint64(opVal.Value[:8]))
+			var b int64
+			if curType == bson.TypeInt64 {
+				if len(curVal) != 8 {
+					return 0, false
+				}
+				b = int64(binary.LittleEndian.Uint64(curVal[:8]))
+			} else {
+				if len(curVal) != 4 {
+					return 0, false
+				}
+				b = int64(int32(binary.LittleEndian.Uint32(curVal[:4])))
+			}
+			return -rawBSONCompareInt64Float64(b, a, curRaw, opVal), true
+		}
+		var a int64
+		if opVal.Type == bson.TypeInt64 {
+			a = int64(binary.LittleEndian.Uint64(opVal.Value[:8]))
+		} else {
+			a = int64(int32(binary.LittleEndian.Uint32(opVal.Value[:4])))
+		}
+		b := math.Float64frombits(binary.LittleEndian.Uint64(curVal[:8]))
+		return rawBSONCompareInt64Float64(a, b, opVal, curRaw), true
+	}
+	if opVal.Type != curType {
+		return compareInt(bsonTypeSortRank(opVal.Type), bsonTypeSortRank(curType)), true
+	}
+	switch curType {
+	case bson.TypeNull:
+		return 0, true
+	case bson.TypeBoolean:
+		if len(curVal) != 1 {
+			return 0, false
+		}
+		a := opVal.Value[0] != 0
+		b := curVal[0] != 0
+		if a == b {
+			return 0, true
+		}
+		if !a {
+			return -1, true
+		}
+		return 1, true
+	case bson.TypeString:
+		lb, lok := rawValueStringBytes(opVal)
+		rb, rok := rawValueStringBytes(bson.RawValue{Type: curType, Value: curVal})
+		if !lok || !rok {
+			return 0, false
+		}
+		return bytes.Compare(lb, rb), true
+	case bson.TypeObjectID:
+		if len(curVal) != 12 {
+			return 0, false
+		}
+		return bytes.Compare(opVal.Value[:12], curVal[:12]), true
+	case bson.TypeDateTime:
+		if len(curVal) != 8 {
+			return 0, false
+		}
+		a := int64(binary.LittleEndian.Uint64(opVal.Value[:8]))
+		b := int64(binary.LittleEndian.Uint64(curVal[:8]))
+		return compareInt64(a, b), true
+	case bson.TypeTimestamp:
+		if len(curVal) != 8 {
+			return 0, false
+		}
+		aT := binary.LittleEndian.Uint32(opVal.Value[4:8])
+		bT := binary.LittleEndian.Uint32(curVal[4:8])
+		if c := compareUint32(aT, bT); c != 0 {
+			return c, true
+		}
+		aI := binary.LittleEndian.Uint32(opVal.Value[0:4])
+		bI := binary.LittleEndian.Uint32(curVal[0:4])
+		return compareUint32(aI, bI), true
+	default:
+		return 0, false
+	}
+}
+
+func encodeRawBSONCurrentDate(now time.Time, timestamp bool, buf *[8]byte) (bson.Type, []byte) {
+	if timestamp {
+		binary.LittleEndian.PutUint32(buf[0:4], 1)
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(now.Unix()))
+		return bson.TypeTimestamp, buf[:8]
+	}
+	binary.LittleEndian.PutUint64(buf[:8], uint64(bson.NewDateTimeFromTime(now)))
+	return bson.TypeDateTime, buf[:8]
 }
 
 func isUnconditionalFindPlan(plan findPlan) bool {
@@ -736,6 +951,7 @@ func buildRawBSONSetIncPlan(update mongoUpdateItem) (rawBSONSetIncPlan, bool) {
 	}
 	var fields []rawBSONSetIncField
 	appendSlack := 0
+	hasCurrentDate := false
 	if update.pureSet {
 		if !update.bsonSetFieldsOK || len(update.bsonSetFields) == 0 || mongoUpdateItemNeedsNestingValidation(update) {
 			return rawBSONSetIncPlan{}, false
@@ -755,14 +971,13 @@ func buildRawBSONSetIncPlan(update mongoUpdateItem) (rawBSONSetIncPlan, bool) {
 	} else {
 		m := update.mutation
 		if len(m.replace) != 0 || len(m.positional) != 0 ||
-			len(m.setOnInsert) != 0 || len(m.unset) != 0 ||
+			len(m.setOnInsert) != 0 ||
 			len(m.push) != 0 || len(m.addToSet) != 0 ||
-			len(m.min) != 0 || len(m.max) != 0 || len(m.mul) != 0 ||
-			len(m.currentDate) != 0 || len(m.rename) != 0 ||
+			len(m.mul) != 0 || len(m.rename) != 0 ||
 			len(m.pop) != 0 || len(m.pull) != 0 || len(m.pullAll) != 0 {
 			return rawBSONSetIncPlan{}, false
 		}
-		total := len(m.set) + len(m.inc)
+		total := len(m.set) + len(m.inc) + len(m.min) + len(m.max) + len(m.currentDate) + len(m.unset)
 		if total == 0 {
 			return rawBSONSetIncPlan{}, false
 		}
@@ -817,6 +1032,49 @@ func buildRawBSONSetIncPlan(update mongoUpdateItem) (rawBSONSetIncPlan, bool) {
 				incFloat64: incF64,
 			})
 		}
+		for _, f := range m.min {
+			if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") || !rawBSONMinMaxOperandOK(f.value) {
+				return rawBSONSetIncPlan{}, false
+			}
+			appendSlack += 1 + len(f.name) + 1 + len(f.value.Value)
+			fields = append(fields, rawBSONSetIncField{
+				key:   f.name,
+				op:    rawBSONOpMin,
+				value: f.value,
+			})
+		}
+		for _, f := range m.max {
+			if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") || !rawBSONMinMaxOperandOK(f.value) {
+				return rawBSONSetIncPlan{}, false
+			}
+			appendSlack += 1 + len(f.name) + 1 + len(f.value.Value)
+			fields = append(fields, rawBSONSetIncField{
+				key:   f.name,
+				op:    rawBSONOpMax,
+				value: f.value,
+			})
+		}
+		for _, f := range m.currentDate {
+			if f.name == "" || f.name == "_id" || strings.Contains(f.name, ".") {
+				return rawBSONSetIncPlan{}, false
+			}
+			hasCurrentDate = true
+			appendSlack += 1 + len(f.name) + 1 + 8
+			fields = append(fields, rawBSONSetIncField{
+				key:       f.name,
+				op:        rawBSONOpCurrentDate,
+				timestamp: f.timestamp,
+			})
+		}
+		for _, name := range m.unset {
+			if name == "" || name == "_id" || strings.Contains(name, ".") {
+				return rawBSONSetIncPlan{}, false
+			}
+			fields = append(fields, rawBSONSetIncField{
+				key: name,
+				op:  rawBSONOpUnset,
+			})
+		}
 	}
 	var fieldIndex map[string]int
 	if len(fields) > 8 {
@@ -826,9 +1084,10 @@ func buildRawBSONSetIncPlan(update mongoUpdateItem) (rawBSONSetIncPlan, bool) {
 		}
 	}
 	return rawBSONSetIncPlan{
-		fields:      fields,
-		fieldIndex:  fieldIndex,
-		appendSlack: appendSlack,
+		fields:         fields,
+		fieldIndex:     fieldIndex,
+		appendSlack:    appendSlack,
+		hasCurrentDate: hasCurrentDate,
 	}, true
 }
 
@@ -886,24 +1145,37 @@ func rawBSONIncrement(curType bson.Type, curVal []byte, f *rawBSONSetIncField, b
 	return bson.TypeInt64, buf[:8], changed, nil
 }
 
-// applyRawBSONSetInc applies a pure top-level $set/$inc plan directly to a
-// validated raw BSON document without generic bson.D decode/marshal overhead.
-// When all modified fields retain their BSON type and byte length, it copies
-// stored once and patches the updated value bytes in place.
+// applyRawBSONSetInc applies a top-level $set/$inc/$min/$max/$currentDate/$unset
+// plan directly to a validated raw BSON document without generic bson.D
+// decode/marshal overhead. When all modified fields retain their BSON type and
+// byte length, it copies stored once and patches the updated value bytes in place.
 func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, bool, error) {
+	return applyRawBSONSetIncInto(nil, stored, plan)
+}
+
+func applyRawBSONSetIncInto(dst []byte, stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, bool, error) {
 	size := len(stored)
 	var usedInline [8]bool
+	var replaceInline [8]bool
 	used := usedInline[:]
+	replace := replaceInline[:]
 	if len(plan.fields) > len(usedInline) {
 		used = make([]bool, len(plan.fields))
+		replace = make([]bool, len(plan.fields))
 	} else {
 		used = used[:len(plan.fields)]
+		replace = replace[:len(plan.fields)]
 	}
 	var patchesInline [8]rawBSONSameShapePatch
 	patchCount := 0
 	sameShape := true
 	changed := false
 	sawID := false
+
+	var now time.Time
+	if plan.hasCurrentDate {
+		now = time.Now().UTC()
+	}
 
 	rem := stored[4 : size-1]
 	for len(rem) > 0 {
@@ -936,18 +1208,45 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 			nextType     bson.Type
 			nextVal      []byte
 			fieldChanged bool
-			incBuf       [8]byte
+			valBuf       [8]byte
+			useInlineBuf bool
 		)
-		if f.op == rawBSONOpSet {
+		switch f.op {
+		case rawBSONOpSet:
 			nextType = f.value.Type
 			nextVal = f.value.Value
 			fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
-		} else {
+			replace[fieldIdx] = fieldChanged
+		case rawBSONOpInc:
 			var incErr error
-			nextType, nextVal, fieldChanged, incErr = rawBSONIncrement(elemType, valData, f, &incBuf)
+			nextType, nextVal, fieldChanged, incErr = rawBSONIncrement(elemType, valData, f, &valBuf)
 			if incErr != nil {
 				return nil, false, false, incErr
 			}
+			useInlineBuf = true
+			replace[fieldIdx] = fieldChanged
+		case rawBSONOpMin, rawBSONOpMax:
+			cmp, cmpOK := rawBSONMinMaxCompare(f.value, elemType, valData)
+			if !cmpOK {
+				return nil, false, true, nil
+			}
+			shouldReplace := (f.op == rawBSONOpMin && cmp < 0) || (f.op == rawBSONOpMax && cmp > 0)
+			if !shouldReplace {
+				continue
+			}
+			nextType = f.value.Type
+			nextVal = f.value.Value
+			fieldChanged = true
+			replace[fieldIdx] = true
+		case rawBSONOpCurrentDate:
+			nextType, nextVal = encodeRawBSONCurrentDate(now, f.timestamp, &valBuf)
+			fieldChanged = elemType != nextType || !bytes.Equal(valData, nextVal)
+			useInlineBuf = true
+			replace[fieldIdx] = fieldChanged
+		case rawBSONOpUnset:
+			changed = true
+			sameShape = false
+			continue
 		}
 		if !fieldChanged {
 			continue
@@ -958,9 +1257,9 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 				offset:   elemStart + 1 + nul + 1,
 				fieldIdx: fieldIdx,
 			}
-			if f.op == rawBSONOpInc {
-				p.incLen = uint8(len(nextVal))
-				copy(p.incVal[:], nextVal)
+			if useInlineBuf {
+				p.valLen = uint8(len(nextVal))
+				copy(p.valBuf[:], nextVal)
 			}
 			patchesInline[patchCount] = p
 			patchCount++
@@ -972,8 +1271,8 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 		return nil, false, true, nil
 	}
 	hasAppends := false
-	for _, u := range used {
-		if !u {
+	for i, u := range used {
+		if !u && plan.fields[i].op != rawBSONOpUnset {
 			hasAppends = true
 			changed = true
 			sameShape = false
@@ -984,12 +1283,17 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 		return nil, false, false, nil
 	}
 	if sameShape {
-		out := make([]byte, size)
+		var out []byte
+		if cap(dst) >= size {
+			out = dst[:size]
+		} else {
+			out = make([]byte, size)
+		}
 		copy(out, stored)
 		for i := 0; i < patchCount; i++ {
 			p := &patchesInline[i]
-			if p.incLen != 0 {
-				copy(out[p.offset:p.offset+int(p.incLen)], p.incVal[:p.incLen])
+			if p.valLen != 0 {
+				copy(out[p.offset:p.offset+int(p.valLen)], p.valBuf[:p.valLen])
 			} else {
 				v := plan.fields[p.fieldIdx].value.Value
 				copy(out[p.offset:p.offset+len(v)], v)
@@ -997,7 +1301,13 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 		}
 		return out, true, false, nil
 	}
-	out := make([]byte, 4, size+plan.appendSlack)
+	needCap := size + plan.appendSlack
+	var out []byte
+	if cap(dst) >= needCap {
+		out = dst[:4]
+	} else {
+		out = make([]byte, 4, needCap)
+	}
 	rem = stored[4 : size-1]
 	for len(rem) > 0 {
 		elemType := bson.Type(rem[0])
@@ -1017,14 +1327,33 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 			continue
 		}
 		f := &plan.fields[fieldIdx]
-		if f.op == rawBSONOpSet {
+		switch f.op {
+		case rawBSONOpUnset:
+			continue
+		case rawBSONOpSet:
 			out = append(out, byte(f.value.Type))
 			out = append(out, elemKey...)
 			out = append(out, 0)
 			out = append(out, f.value.Value...)
-		} else {
+		case rawBSONOpInc:
 			var incBuf [8]byte
 			nextType, nextVal, _, _ := rawBSONIncrement(elemType, valData, f, &incBuf)
+			out = append(out, byte(nextType))
+			out = append(out, elemKey...)
+			out = append(out, 0)
+			out = append(out, nextVal...)
+		case rawBSONOpMin, rawBSONOpMax:
+			if !replace[fieldIdx] {
+				out = append(out, elemBytes...)
+				continue
+			}
+			out = append(out, byte(f.value.Type))
+			out = append(out, elemKey...)
+			out = append(out, 0)
+			out = append(out, f.value.Value...)
+		case rawBSONOpCurrentDate:
+			var cdBuf [8]byte
+			nextType, nextVal := encodeRawBSONCurrentDate(now, f.timestamp, &cdBuf)
 			out = append(out, byte(nextType))
 			out = append(out, elemKey...)
 			out = append(out, 0)
@@ -1037,10 +1366,22 @@ func applyRawBSONSetInc(stored []byte, plan *rawBSONSetIncPlan) ([]byte, bool, b
 				continue
 			}
 			f := &plan.fields[i]
-			out = append(out, byte(f.value.Type))
-			out = append(out, f.key...)
-			out = append(out, 0)
-			out = append(out, f.value.Value...)
+			switch f.op {
+			case rawBSONOpUnset:
+				continue
+			case rawBSONOpCurrentDate:
+				var cdBuf [8]byte
+				nextType, nextVal := encodeRawBSONCurrentDate(now, f.timestamp, &cdBuf)
+				out = append(out, byte(nextType))
+				out = append(out, f.key...)
+				out = append(out, 0)
+				out = append(out, nextVal...)
+			default:
+				out = append(out, byte(f.value.Type))
+				out = append(out, f.key...)
+				out = append(out, 0)
+				out = append(out, f.value.Value...)
+			}
 		}
 	}
 	out = append(out, 0)

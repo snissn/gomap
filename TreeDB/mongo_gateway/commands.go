@@ -3370,6 +3370,68 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: fmt.Sprintf("updates[%d]: %v", index, err)}
 		}
 	}
+	return parseMongoUpdateFieldsCore(index, filter, updateDoc, multi, upsert, elemMatchPreds, id, directID, plan, key, fieldsBuf)
+}
+
+var emptyBSONDocument = wire.Document{5, 0, 0, 0, 0}
+
+// parseMongoUpdateFieldsInto parses already-extracted query/update documents
+// directly into a mongoUpdateItem without marshaling an intermediate wrapper
+// BSON document.
+func parseMongoUpdateFieldsInto(index int, filter, updateDoc wire.Document, multi, upsert bool, keyBuf []byte, fieldsBuf []collections.BSONSetField) (mongoUpdateItem, error) {
+	var elemMatchPreds []positionalElemMatchPredicate
+	if bytes.Contains(updateDoc, []byte(".$")) && updateDocumentHasPositionalOp(updateDoc) {
+		var emErr error
+		filter, elemMatchPreds, emErr = extractPositionalElemMatchFromFilter(filter)
+		if emErr != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, emErr)}
+		}
+	}
+	id, directErr := idEqualityFilterValue(filter, "update")
+	directID := len(elemMatchPreds) == 0 && directErr == nil && !mongoIDOperatorDocument(id)
+	var (
+		plan findPlan
+		err  error
+	)
+	if !directID {
+		plan, err = parseFindPlan(nil, filter)
+		if err != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, err)}
+		}
+		if err := validateMongoWritePlan(plan); err != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, err)}
+		}
+		if len(elemMatchPreds) == 0 {
+			id, directID = simplePrimaryEqualityFindValue(plan)
+		}
+	}
+	if upsert && len(elemMatchPreds) > 0 {
+		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update does not support $elemMatch with upsert", index)}
+	}
+	if upsert && !directID {
+		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update upsert requires an exact _id equality filter", index)}
+	}
+	var key []byte
+	if directID {
+		key, err = encodePrimaryKeyInto(keyBuf, id)
+		if err != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, err)}
+		}
+	}
+	return parseMongoUpdateFieldsCore(index, filter, updateDoc, multi, upsert, elemMatchPreds, id, directID, plan, key, fieldsBuf)
+}
+
+func parseMongoUpdateFieldsCore(
+	index int,
+	filter, updateDoc wire.Document,
+	multi, upsert bool,
+	elemMatchPreds []positionalElemMatchPredicate,
+	id bson.RawValue,
+	directID bool,
+	plan findPlan,
+	key []byte,
+	fieldsBuf []collections.BSONSetField,
+) (mongoUpdateItem, error) {
 	if bsonSetFields, setFieldsOK, bsonSetFieldsOK, needsNesting, handled := parseFastPureSetUpdateDocIntoWithNesting(updateDoc, fieldsBuf); handled {
 		return mongoUpdateItem{
 			index:                 index,
@@ -3406,6 +3468,7 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update exceeds %d target fields", index, mongoMutationMaxTargets)}
 	}
 	if !pureSet {
+		var err error
 		mutation, err = parseMongoMutation(updateDoc)
 		if err != nil {
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, err)}
@@ -3557,6 +3620,52 @@ func runMongoUpdateOneWithUpsert(col *collections.Collection, update mongoUpdate
 		}
 		return mongoInsertUpsert(col, update)
 	}
+	format := normalizedMongoUpdateDocumentFormat(col)
+	if format == collections.DocumentFormatBSON {
+		if fastPlan, ok := buildRawBSONSetIncPlan(update); ok {
+			if err := update.budget.checkDeadline(); err != nil {
+				return false, false, false, err
+			}
+			bp := getRawBSONMutatorBuf()
+			defer putRawBSONMutatorBuf(bp)
+			matched, modified, err := col.Update(update.key, func(stored []byte) ([]byte, bool, error) {
+				if err := validateStoredBSONFrame(stored); err != nil {
+					return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
+				}
+				updated, changed, fallback, err := applyRawBSONSetIncInto((*bp)[:0], stored, &fastPlan)
+				if err != nil {
+					return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
+				}
+				if !fallback {
+					if cap(updated) > cap(*bp) {
+						*bp = updated
+					}
+					return updated, changed, nil
+				}
+				return applyMongoUpdateToStoredDocumentWithFormat(col, format, nil, update, stored)
+			})
+			if err != nil || matched || !update.upsert {
+				return matched, modified, false, err
+			}
+			if err := update.budget.checkDeadline(); err != nil {
+				return matched, modified, false, err
+			}
+			return mongoInsertUpsert(col, update)
+		}
+		if err := update.budget.checkDeadline(); err != nil {
+			return false, false, false, err
+		}
+		matched, modified, err := col.Update(update.key, func(stored []byte) ([]byte, bool, error) {
+			return applyMongoUpdateToStoredDocumentWithFormat(col, format, nil, update, stored)
+		})
+		if err != nil || matched || !update.upsert {
+			return matched, modified, false, err
+		}
+		if err := update.budget.checkDeadline(); err != nil {
+			return matched, modified, false, err
+		}
+		return mongoInsertUpsert(col, update)
+	}
 	materializer, err := storedDocumentMaterializerForCollection(col)
 	if err != nil {
 		return false, false, false, fmt.Errorf("updates[%d]: %w", update.index, err)
@@ -3571,7 +3680,7 @@ func runMongoUpdateOneWithUpsert(col *collections.Collection, update mongoUpdate
 		return false, false, false, err
 	}
 	matched, modified, err := col.Update(update.key, func(stored []byte) ([]byte, bool, error) {
-		return applyMongoUpdateToStoredDocument(col, materializer, update, stored)
+		return applyMongoUpdateToStoredDocumentWithFormat(col, format, materializer, update, stored)
 	})
 	if err != nil || matched || !update.upsert {
 		return matched, modified, false, err
@@ -3786,20 +3895,47 @@ func runMongoUpdateBatchResultsWithJournal(col *collections.Collection, updates 
 		}
 		return col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
 	}
-	materializer, err := storedDocumentMaterializerForCollection(col)
-	if err != nil {
-		return nil, false, err
-	}
-	if materializer != nil {
-		defer func() { _ = materializer.Close() }()
+	format := normalizedMongoUpdateDocumentFormat(col)
+	var materializer *collections.StoredDocumentJSONMaterializer
+	if format != collections.DocumentFormatBSON {
+		var err error
+		materializer, err = storedDocumentMaterializerForCollection(col)
+		if err != nil {
+			return nil, false, err
+		}
+		if materializer != nil {
+			defer func() { _ = materializer.Close() }()
+		}
 	}
 	items := make([]collections.UpdateBatchItem, len(updates))
 	for i, update := range updates {
 		update := update
+		if format == collections.DocumentFormatBSON {
+			if fastPlan, ok := buildRawBSONSetIncPlan(update); ok {
+				plan := fastPlan
+				items[i] = collections.UpdateBatchItem{
+					DocumentID: update.key,
+					Update: func(stored []byte) ([]byte, bool, error) {
+						if err := validateStoredBSONFrame(stored); err != nil {
+							return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
+						}
+						updated, changed, fallback, err := applyRawBSONSetInc(stored, &plan)
+						if err != nil {
+							return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
+						}
+						if !fallback {
+							return updated, changed, nil
+						}
+						return applyMongoUpdateToStoredDocumentWithFormat(col, format, nil, update, stored)
+					},
+				}
+				continue
+			}
+		}
 		items[i] = collections.UpdateBatchItem{
 			DocumentID: update.key,
 			Update: func(stored []byte) ([]byte, bool, error) {
-				return applyMongoUpdateToStoredDocument(col, materializer, update, stored)
+				return applyMongoUpdateToStoredDocumentWithFormat(col, format, materializer, update, stored)
 			},
 		}
 	}
@@ -3825,14 +3961,18 @@ func runMongoUpdateBatchResultsWithJournal(col *collections.Collection, updates 
 }
 
 func applyMongoUpdateToStoredDocument(col *collections.Collection, materializer *collections.StoredDocumentJSONMaterializer, update mongoUpdateItem, stored []byte) ([]byte, bool, error) {
-	raw, err := storedDocumentToBSON(col, materializer, stored)
+	return applyMongoUpdateToStoredDocumentWithFormat(col, normalizedMongoUpdateDocumentFormat(col), materializer, update, stored)
+}
+
+func applyMongoUpdateToStoredDocumentWithFormat(col *collections.Collection, format collections.DocumentFormat, materializer *collections.StoredDocumentJSONMaterializer, update mongoUpdateItem, stored []byte) ([]byte, bool, error) {
+	raw, err := storedDocumentToBSONWithFormat(col, format, materializer, stored)
 	if err != nil {
 		return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
 	}
 	var updated wire.Document
 	var changed bool
 	if update.pureSet {
-		if normalizedMongoUpdateDocumentFormat(col) == collections.DocumentFormatBSON && update.bsonSetFieldsOK {
+		if format == collections.DocumentFormatBSON && update.bsonSetFieldsOK {
 			updated, changed, err = applyBSONSetUpdate(raw, update.bsonSetFields)
 		} else {
 			updated, changed, err = applySetUpdate(raw, update.updateDoc)
@@ -3843,7 +3983,7 @@ func applyMongoUpdateToStoredDocument(col *collections.Collection, materializer 
 	if err != nil {
 		return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
 	}
-	updatedKey, encoded, err := prepareInsertDocument(updated, col.MetaView().Options.DocumentFormat)
+	updatedKey, encoded, err := prepareInsertDocument(updated, format)
 	if err != nil {
 		return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
 	}
