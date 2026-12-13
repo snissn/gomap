@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -435,14 +437,14 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 	}
 
 	cols := []string{"day", "amount", "score", "flag", "region", "url", "tag"}
-	runFullScan := func(label string, workers int) {
+	runFullScan := func(label string, workers int, skipStringDict bool) {
 		t.Helper()
 		var mu sync.Mutex
 		gotByDay := make(map[int64]rowCheck, len(allRows))
 		_, err := col.ScanProjectedColumnsParallel(
 			context.Background(),
 			cols,
-			ColumnarBatchScanOptions{Workers: workers},
+			ColumnarBatchScanOptions{Workers: workers, SkipStringDictMaterialization: skipStringDict},
 			func(_ int, batch *ProjectedColumnBatch) error {
 				dayCol := batch.Columns[0]
 				amtCol := batch.Columns[1]
@@ -452,19 +454,23 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 				urlCol := batch.Columns[5]
 				tagCol := batch.Columns[6]
 
-				if len(regCol.Dict) == 0 || len(regCol.DictBytes) != len(regCol.Dict) || len(regCol.DictOffsets) != len(regCol.Dict)+1 {
+				if len(regCol.DictBytes) == 0 || len(regCol.DictOffsets) != len(regCol.DictBytes)+1 {
 					return fmt.Errorf("%s: incomplete region dict slices", label)
 				}
-				if len(urlCol.Dict) == 0 || len(urlCol.DictBytes) != len(urlCol.Dict) || len(urlCol.DictOffsets) != len(urlCol.Dict)+1 {
+				if len(urlCol.DictBytes) == 0 || len(urlCol.DictOffsets) != len(urlCol.DictBytes)+1 {
 					return fmt.Errorf("%s: incomplete url dict slices", label)
 				}
-				for ci, s := range urlCol.Dict {
-					if !bytes.Equal(urlCol.DictBytes[ci], []byte(s)) {
-						return fmt.Errorf("%s: url DictBytes[%d]=%q want %q", label, ci, urlCol.DictBytes[ci], s)
+				if skipStringDict {
+					if regCol.Dict != nil || urlCol.Dict != nil {
+						return fmt.Errorf("%s: expected SkipStringDictMaterialization to leave Dict nil", label)
 					}
+				} else if len(regCol.Dict) != len(regCol.DictBytes) || len(urlCol.Dict) != len(urlCol.DictBytes) {
+					return fmt.Errorf("%s: expected Dict len to match DictBytes when SkipStringDictMaterialization=false", label)
+				}
+				for ci, b := range urlCol.DictBytes {
 					lo, hi := urlCol.DictOffsets[ci], urlCol.DictOffsets[ci+1]
-					if string(urlCol.DictArena[lo:hi]) != s {
-						return fmt.Errorf("%s: url DictArena[%d:%d]=%q want %q", label, lo, hi, urlCol.DictArena[lo:hi], s)
+					if !bytes.Equal(urlCol.DictArena[lo:hi], b) {
+						return fmt.Errorf("%s: url DictArena[%d:%d]=%q want %q", label, lo, hi, urlCol.DictArena[lo:hi], b)
 					}
 				}
 
@@ -474,12 +480,12 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 						amount: amtCol.Int64s[r],
 						score:  scoreCol.Float64s[r],
 						flag:   flagCol.Bools[r],
-						region: regCol.Dict[regCol.DictCodes[r]],
-						url:    urlCol.Dict[urlCol.DictCodes[r]],
+						region: string(regCol.DictBytes[regCol.DictCodes[r]]),
+						url:    string(urlCol.DictBytes[urlCol.DictCodes[r]]),
 					}
 					if tagCol.Valid == nil || tagCol.Valid[r] {
 						rc.hasTag = true
-						rc.tag = tagCol.Dict[tagCol.DictCodes[r]]
+						rc.tag = string(tagCol.DictBytes[tagCol.DictCodes[r]])
 					}
 					gotByDay[dayCol.Int64s[r]] = rc
 				}
@@ -507,7 +513,7 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 
 	// 1. Cold scan populates dictionary & granule caches.
 	coldDictDecodes := i5BlockCacheDeltaDictDecodes(func() {
-		runFullScan("cold", 4)
+		runFullScan("cold", 4, false)
 	})
 	if coldDictDecodes == 0 {
 		t.Fatalf("expected cold scan to decode dictionaries, got 0")
@@ -519,7 +525,8 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 
 	// 2. Hot scan must perform ZERO dictionary section decodes and hit both dict + granule caches!
 	hotDictDecodes := i5BlockCacheDeltaDictDecodes(func() {
-		runFullScan("hot", 4)
+		runFullScan("hot", 4, false)
+		runFullScan("hot_flat_only", 4, true)
 	})
 	if hotDictDecodes != 0 {
 		t.Fatalf("hot scan performed %d dictionary decodes, want 0", hotDictDecodes)
@@ -560,7 +567,7 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 			regCol := batch.Columns[1]
 			local := 0
 			for r := 0; r < batch.Rows; r++ {
-				if dayCol.Int64s[r] >= 200000 && dayCol.Int64s[r] < 300000 && regCol.Dict[regCol.DictCodes[r]] == "eu-west" {
+				if dayCol.Int64s[r] >= 200000 && dayCol.Int64s[r] < 300000 && string(regCol.DictBytes[regCol.DictCodes[r]]) == "eu-west" {
 					local++
 				}
 			}
@@ -585,7 +592,7 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 		t.Fatalf("after InvalidateRoot stats=%+v want 0 entries and 0 bytes", st)
 	}
 	rewarmDictDecodes := i5BlockCacheDeltaDictDecodes(func() {
-		runFullScan("rewarm", 4)
+		runFullScan("rewarm", 4, false)
 	})
 	if rewarmDictDecodes == 0 {
 		t.Fatalf("expected rewarm scan after InvalidateRoot to decode dictionaries")
@@ -593,7 +600,7 @@ func TestColumnBlockCache_EndToEndHotScanZeroDictDecodesAndParity(t *testing.T) 
 
 	// 5. Cache-disabled parity check.
 	restoreDisabled := setGlobalColumnBlockCacheForTest(newColumnBlockCache(0))
-	runFullScan("disabled", 4)
+	runFullScan("disabled", 4, false)
 	restoreDisabled()
 }
 
@@ -695,8 +702,8 @@ func TestColumnBlockCache_V1MonolithicAndV2PerColumnDictCompatibility(t *testing
 			if url1.cachedProjectedDict.count() != url2.cachedProjectedDict.count() || url2.cachedProjectedDict.count() != 19 {
 				t.Fatalf("url dict len mismatch: cold=%d hot=%d", url1.cachedProjectedDict.count(), url2.cachedProjectedDict.count())
 			}
-			if url2.cachedProjectedDict == nil || len(url2.cachedProjectedDict.dictOffsets) != 20 || url2.cachedProjectedDict.valuesByCode != nil {
-				t.Fatalf("expected pointer-free flat cachedProjectedDict with 20 offsets and nil valuesByCode")
+			if url2.cachedProjectedDict == nil || len(url2.cachedProjectedDict.dictOffsets) != 20 {
+				t.Fatalf("expected pointer-free flat cachedProjectedDict with 20 offsets")
 			}
 		})
 	}
@@ -732,7 +739,7 @@ func TestColumnBlockCache_ConcurrentProjectedScansRace(t *testing.T) {
 						var local int64
 						for r := 0; r < batch.Rows; r++ {
 							local += amt[r]
-							_ = reg.Dict[reg.DictCodes[r]]
+							_ = reg.DictBytes[reg.DictCodes[r]]
 							_ = url.DictBytes[url.DictCodes[r]]
 						}
 						mu.Lock()
@@ -856,8 +863,8 @@ func TestColumnBlockCache_ZeroCopyFlatDictAndInMemoryForwardUpgrade(t *testing.T
 		t.Fatalf("cold decodes=%d want 1", decodes)
 	}
 	url1, _ := parsed1.part.columnByName("url")
-	if url1.cachedProjectedDict == nil || url1.cachedProjectedDict.valuesByCode != nil || url1.cachedProjectedDict.forward != nil {
-		t.Fatalf("expected pointer-free flat dict entry without valuesByCode or forward map")
+	if url1.cachedProjectedDict == nil || url1.cachedProjectedDict.forward != nil {
+		t.Fatalf("expected pointer-free flat dict entry without forward map")
 	}
 	if got := url1.cachedProjectedDict.count(); got != 64 {
 		t.Fatalf("flat dict count=%d want 64", got)
@@ -1117,4 +1124,186 @@ func BenchmarkNewColumnBlockCachedDictFromFlat(b *testing.B) {
 			_ = newColumnBlockCachedDict(vals, nil, nil)
 		}
 	})
+}
+
+func columnBlockTypeHasPointers(rt reflect.Type) bool {
+	switch rt.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.String, reflect.Slice,
+		reflect.Map, reflect.Chan, reflect.Func, reflect.Interface:
+		return true
+	case reflect.Array:
+		return columnBlockTypeHasPointers(rt.Elem())
+	case reflect.Struct:
+		for i := 0; i < rt.NumField(); i++ {
+			if columnBlockTypeHasPointers(rt.Field(i).Type) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func TestColumnBlockCache_PointerFreeTypesAndIntrusiveArena(t *testing.T) {
+	if columnBlockTypeHasPointers(reflect.TypeOf(columnBlockCompactKey{})) {
+		t.Fatalf("columnBlockCompactKey must be 100%% pointer-free (noscan)")
+	}
+	if columnBlockTypeHasPointers(reflect.TypeOf(columnBlockCacheSlot{})) {
+		t.Fatalf("columnBlockCacheSlot must be 100%% pointer-free (noscan)")
+	}
+	dictType := reflect.TypeOf(columnBlockCachedDict{})
+	stringSliceType := reflect.TypeOf([]string(nil))
+	for i := 0; i < dictType.NumField(); i++ {
+		if dictType.Field(i).Type == stringSliceType {
+			t.Fatalf("columnBlockCachedDict must not retain []string field %q", dictType.Field(i).Name)
+		}
+	}
+
+	// Verify intrusive arena slot reuse under heavy eviction and invalidation.
+	const maxBytes int64 = 16 << 10 // 16 KiB (single shard)
+	cache := newColumnBlockCache(maxBytes)
+	pk := i5BlockCachePartKey("/tmp/arena_reuse", "ns", 1, 0)
+	for i := 0; i < 400; i++ {
+		vals := make([]int64, 128)
+		vals[0] = int64(i)
+		if !cache.putGranule(pk, "c", int32(i), newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			t.Fatalf("putGranule(%d) failed", i)
+		}
+		if i%25 == 0 {
+			cache.InvalidateSegment("/tmp/arena_reuse", "ns", 1)
+		}
+	}
+	shard := &cache.shards[0]
+	shard.mu.Lock()
+	active := len(shard.entries)
+	slotCap := len(shard.slots)
+	payloadCap := len(shard.payloads)
+	// Walk intrusive LRU list forward and backward to verify structural integrity.
+	fwdCount := 0
+	for idx := shard.head; idx != columnBlockCacheNoIdx; idx = shard.slots[idx].next {
+		if !shard.slots[idx].inUse {
+			shard.mu.Unlock()
+			t.Fatalf("LRU list contains unused slot %d", idx)
+		}
+		fwdCount++
+		if fwdCount > slotCap {
+			shard.mu.Unlock()
+			t.Fatalf("LRU list cycle detected")
+		}
+	}
+	bwdCount := 0
+	for idx := shard.tail; idx != columnBlockCacheNoIdx; idx = shard.slots[idx].prev {
+		bwdCount++
+		if bwdCount > slotCap {
+			shard.mu.Unlock()
+			t.Fatalf("LRU reverse list cycle detected")
+		}
+	}
+	shard.mu.Unlock()
+
+	if fwdCount != active || bwdCount != active {
+		t.Fatalf("LRU list counts fwd=%d bwd=%d want active=%d", fwdCount, bwdCount, active)
+	}
+	if slotCap != payloadCap {
+		t.Fatalf("slotCap=%d != payloadCap=%d", slotCap, payloadCap)
+	}
+	// With 16 KiB budget and ~1152-byte granules, active <= ~14; free-list reuse
+	// must prevent len(slots) from growing to 400.
+	if slotCap > 32 {
+		t.Fatalf("arena slots=%d grew unboundedly (expected reuse <= 32 for active=%d)", slotCap, active)
+	}
+}
+
+func BenchmarkColumnBlockCache_GCScanLargeCache(b *testing.B) {
+	const numEntries = 50000
+	cache := newColumnBlockCache(256 << 20)
+	pk := i5BlockCachePartKey("/tmp/gc_bench", "ns", 1, 0)
+	for i := 0; i < numEntries; i++ {
+		vals := make([]int64, 64)
+		vals[0] = int64(i)
+		if !cache.putGranule(pk, "c", int32(i), newColumnBlockCachedInt64Granule(vals, nil, nil)) {
+			b.Fatalf("putGranule(%d) failed", i)
+		}
+	}
+	runtime.GC()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		runtime.GC()
+	}
+	b.StopTimer()
+	if st := cache.Stats(); st.ActiveEntries != numEntries {
+		b.Fatalf("ActiveEntries=%d want %d", st.ActiveEntries, numEntries)
+	}
+	cache.Close()
+}
+
+func BenchmarkColumnBlockCache_DecodeProjectedBatchHot(b *testing.B) {
+	fields := []TypedStorageField{
+		{Name: "day", Path: "day", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 1024,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"url": {ValuesByCode: true},
+		},
+	}
+	rows := make([]typedColumnAdapterRow, 8192)
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"day":    {Type: ColumnStoreValueInt64, Present: true, Int64: int64(100000 + i)},
+				"amount": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i * 7)},
+				"url":    {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("https://cdn.example.org/p/%05d", i%2048)},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		b.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := builtPart.imageOptions()
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, imgOpts)
+	if err != nil {
+		b.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	cache := newColumnBlockCache(64 << 20)
+	pk := i5BlockCachePartKey("/tmp/decode_hot_bench", "ns", 1, 0)
+	parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, img.Bytes, false)
+	if err != nil {
+		b.Fatalf("parse: %v", err)
+	}
+	if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, cache, pk, true); err != nil {
+		b.Fatalf("decode dicts: %v", err)
+	}
+
+	names := []string{"day", "amount", "url"}
+	scanDst := make(map[string][]int64, len(names))
+	var scanColNames []string
+	var scratch typedColumnProjectedBatchScratch
+	batch := ProjectedColumnBatch{
+		Rows:     parsed.rowCount,
+		Granules: parsed.granuleCount,
+		Columns:  make([]ProjectedColumnSlice, len(names)),
+	}
+	// Warm granules.
+	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, scanDst, &scanColNames, nil, &batch, cache, pk, true, &scratch); err != nil {
+		b.Fatalf("warm decode: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		batch.Rows = parsed.rowCount
+		if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, scanDst, &scanColNames, nil, &batch, cache, pk, true, &scratch); err != nil {
+			b.Fatalf("decode: %v", err)
+		}
+	}
 }

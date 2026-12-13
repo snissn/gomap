@@ -46,8 +46,11 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 }
 
 // ProjectedColumnSlice holds one decoded column for a columnar part batch.
-// Exactly one value slice (or Dict+DictBytes+DictCodes) is populated according
-// to Kind. Valid is nil when every row in the batch is present and non-null.
+// Exactly one value slice (or DictBytes+DictArena+DictOffsets+DictCodes, or
+// Dict+DictCodes) is populated according to Kind. On the pointer-free flat
+// dictionary fast path, DictBytes, DictArena, and DictOffsets are populated
+// without materializing a redundant Dict []string slice. Valid is nil when
+// every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
 	Name        string
 	Kind        ProjectedColumnKind
@@ -59,7 +62,7 @@ type ProjectedColumnSlice struct {
 	Dict        []string
 	DictBytes   [][]byte
 	DictArena   []byte   // contiguous backing bytes for DictBytes when non-nil
-	DictOffsets []uint32 // len(Dict)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictOffsets []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
 	DictCodes   []int64
 	Valid       []bool
 	Missing     []bool // nil when no row in the batch is missing
@@ -88,6 +91,12 @@ type ColumnarBatchScanOptions struct {
 	IncludeDocIDs  bool
 	ZonePredicates []ColumnZonePredicate
 	TopKBound      *ColumnTopKBound
+	// SkipStringDictMaterialization skips populating ProjectedColumnSlice.Dict
+	// ([]string) when a pointer-free flat dictionary (DictBytes + DictArena +
+	// DictOffsets) is available. Callers that consume DictBytes or
+	// DictArena/DictOffsets directly can enable this to avoid per-part []string
+	// header writes and GC write barriers.
+	SkipStringDictMaterialization bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -329,7 +338,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					name = f.Path
 				}
 				m := dictModes[name]
-				m.Forward = true
+				m.ValuesByCode = true
 				dictModes[name] = m
 				hasStringZonePred = true
 			}
@@ -363,6 +372,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var docIDArena []byte
 			var docIDs [][]byte
 			var batchScratch typedColumnProjectedBatchScratch
+			batchScratch.skipStringDict = opts.SkipStringDictMaterialization
 			scanDst := make(map[string][]int64, len(resolvedNames))
 			var scanColNames []string
 			batch := ProjectedColumnBatch{
