@@ -501,6 +501,72 @@ func (d *columnBlockCachedDict) materializeProjectedBytesSlice(
 	return nil, nil, nil
 }
 
+// materializeProjectedStringSlice fills a worker-local reusable []string slice
+// from the cached flat arena without copying string bytes and without
+// materializing a redundant [][]byte slice.
+func (d *columnBlockCachedDict) materializeProjectedStringSlice(
+	prevDict []string,
+) ([]string, []byte, []uint32) {
+	if d == nil {
+		return nil, nil, nil
+	}
+	if len(d.dictOffsets) > 1 {
+		n := len(d.dictOffsets) - 1
+		dict := prevDict
+		if cap(dict) < n {
+			dict = make([]string, n)
+		} else {
+			dict = dict[:n]
+		}
+		arena := d.dictArena
+		if len(arena) == 0 {
+			clear(dict)
+			return dict, arena, d.dictOffsets
+		}
+		offsets := d.dictOffsets[:n+1]
+		_ = dict[n-1]
+		_ = offsets[n]
+		start := offsets[0]
+		for code := 0; code < n; code++ {
+			end := offsets[code+1]
+			if start < end {
+				dict[code] = unsafe.String(&arena[start], int(end-start))
+			} else {
+				dict[code] = ""
+			}
+			start = end
+		}
+		return dict, arena, d.dictOffsets
+	}
+	if len(d.dictOffsets64) > 1 {
+		n := len(d.dictOffsets64) - 1
+		dict := prevDict
+		if cap(dict) < n {
+			dict = make([]string, n)
+		} else {
+			dict = dict[:n]
+		}
+		arena := d.dictArena
+		if len(arena) == 0 {
+			clear(dict)
+			return dict, arena, nil
+		}
+		offsets := d.dictOffsets64[:n+1]
+		start := offsets[0]
+		for code := range dict {
+			end := offsets[code+1]
+			if start < end {
+				dict[code] = unsafe.String(&arena[start], int(end-start))
+			} else {
+				dict[code] = ""
+			}
+			start = end
+		}
+		return dict, arena, nil
+	}
+	return nil, nil, nil
+}
+
 // buildForwardMap constructs a forward lookup map directly from the cached
 // flat representation, avoiding redundant section decompression when upgrading
 // a cached ValuesByCode entry to ValuesByCode|Forward.

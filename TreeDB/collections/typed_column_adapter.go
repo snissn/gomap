@@ -11040,6 +11040,10 @@ func populateProjectedDictSlicesWithOptions(
 			dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedBytesSlice(prev.DictBytes)
 			return nil, dictBytes, dictArena, dictOffsets, allASCII, true
 		}
+		if skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
+			dict, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedStringSlice(prev.Dict)
+			return dict, nil, dictArena, dictOffsets, allASCII, true
+		}
 		dict, dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedSlices(prev.Dict, prev.DictBytes)
 		return dict, dictBytes, dictArena, dictOffsets, allASCII, true
 	}
@@ -12162,6 +12166,12 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 						dictBytes, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedBytesSlice(colScratch.dictBytes)
 						colScratch.dictBytes = dictBytes
 						dst.DictBytes = dictBytes
+						dst.DictArena = dictArena
+						dst.DictOffsets = dictOffsets
+					} else if scratch.skipDictBytes && len(col.cachedProjectedDict.dictOffsets) > 1 {
+						dict, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedStringSlice(colScratch.dict)
+						colScratch.dict = dict
+						dst.Dict = dict
 						dst.DictArena = dictArena
 						dst.DictOffsets = dictOffsets
 					} else {
