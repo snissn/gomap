@@ -324,4 +324,64 @@ func TestLeafGenerationPackDirectDestination_PublishAndRollback(t *testing.T) {
 
 		closeAndReopenVerifyDirectDest(t, d, leafLog, dir, expected)
 	})
+
+	t.Run("stable_file_sync_barrier_invoked_and_error_rolls_back", func(t *testing.T) {
+		d, leafLog, dir, packGenID, expected := setupDirectDestPackTestDB(t)
+		beforeFiles := listLeafVLogFiles(t, dir)
+
+		origSync := leafGenerationPackAuthoritySyncFile
+		t.Cleanup(func() { leafGenerationPackAuthoritySyncFile = origSync })
+
+		syncErr := errors.New("injected stable file sync barrier error")
+		syncCalls := 0
+		leafGenerationPackAuthoritySyncFile = func(f *os.File) error {
+			syncCalls++
+			return syncErr
+		}
+		_, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{packGenID},
+			Force:         true,
+			Sync:          true,
+		})
+		if !errors.Is(err, syncErr) {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatalf("LeafGenerationPack sync error=%v want %v", err, syncErr)
+		}
+		if syncCalls == 0 {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatal("expected leafGenerationPackAuthoritySyncFile (rootpublication.SyncStableFile) to be called")
+		}
+		afterFiles := listLeafVLogFiles(t, dir)
+		if !slices.Equal(beforeFiles, afterFiles) {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatalf("orphan files left after stable file sync failure: before=%v after=%v", beforeFiles, afterFiles)
+		}
+
+		// Now let the real SyncStableFile run and verify it is invoked and succeeds.
+		syncCalls = 0
+		leafGenerationPackAuthoritySyncFile = func(f *os.File) error {
+			syncCalls++
+			return origSync(f)
+		}
+		stats, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{packGenID},
+			Force:         true,
+			Sync:          true,
+		})
+		if err != nil {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatalf("LeafGenerationPack with real SyncStableFile: %v", err)
+		}
+		if syncCalls == 0 || stats.LeafPagesCopied == 0 {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatalf("expected SyncStableFile calls > 0 and LeafPagesCopied > 0, got syncCalls=%d stats=%+v", syncCalls, stats)
+		}
+
+		closeAndReopenVerifyDirectDest(t, d, leafLog, dir, expected)
+	})
 }

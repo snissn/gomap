@@ -447,7 +447,7 @@ func (authority *leafGenerationPackPromotionAuthority) capture(created []rewrite
 			if !rootpublication.SamePhysicalIdentity(identity, owned.identity) || !rootpublication.SamePhysicalIdentity(identity, segment.identity) {
 				return fmt.Errorf("%w: packed segment creation identity changed before capture", rootpublication.ErrResourceConflict)
 			}
-			if err := owned.handle.Sync(); err != nil {
+			if err := leafGenerationPackAuthoritySyncFile(owned.handle); err != nil {
 				return err
 			}
 			info, err := owned.handle.Stat()
@@ -976,6 +976,7 @@ func (authority *leafGenerationPackPromotionAuthority) releaseCaptured() error {
 }
 
 var leafGenerationPackAuthorityCloseFile = func(file *os.File) error { return file.Close() }
+var leafGenerationPackAuthoritySyncFile = rootpublication.SyncStableFile
 var leafGenerationPackAuthoritySyncDirectory = func(file *os.File) error { return file.Sync() }
 
 func (authority *leafGenerationPackPromotionAuthority) unhideDirectDestinationSegments() {
