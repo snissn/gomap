@@ -1,8 +1,6 @@
 package query
 
 import (
-	"bytes"
-
 	"github.com/snissn/gomap/TreeDB/collections"
 )
 
@@ -229,7 +227,7 @@ func evalColumnarFastFilterMask(
 				return nil, false
 			}
 		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
-			if col.Kind != collections.ProjectedColumnString || col.DictBytes == nil || len(col.DictCodes) != n {
+			if !isDictStringColumn(col, n) {
 				return nil, false
 			}
 		}
@@ -243,91 +241,19 @@ func evalColumnarFastFilterMask(
 			continue
 		}
 		col := &batch.Columns[p.slotIdx]
-		dict := col.DictBytes
+		dictLen := dictColumnLen(col)
 		var lut []uint8
 		if len(preds) == 1 && lutScratch != nil {
-			if cap(*lutScratch) < len(dict) {
-				*lutScratch = make([]uint8, len(dict))
+			if cap(*lutScratch) < dictLen {
+				*lutScratch = make([]uint8, dictLen)
 			} else {
-				*lutScratch = (*lutScratch)[:len(dict)]
+				*lutScratch = (*lutScratch)[:dictLen]
 			}
 			lut = *lutScratch
 		} else {
-			lut = make([]uint8, len(dict))
+			lut = make([]uint8, dictLen)
 		}
-		// Grep-style contiguous-buffer fast paths over DictArena + DictOffsets:
-		// avoids per-entry function calls and scans raw bytes in a single pass.
-		hasArena := col.DictArena != nil && len(col.DictOffsets) == len(dict)+1
-		if hasArena && p.kind == colPredDictLike && !p.caseInsensitive {
-			if p.likeFast == likeFastContains {
-				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
-				luts[i] = lut
-				continue
-			}
-			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
-				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
-					return matchSQLLike(b, p.likePattern, false)
-				}, lut)
-				luts[i] = lut
-				continue
-			}
-		}
-		if hasArena && p.kind == colPredDictMultiLike {
-			evalDictMultiLikeContiguous(col.DictArena, col.DictOffsets, p.acNeedles, p.ac, p.negated, lut)
-			luts[i] = lut
-			continue
-		}
-		for code, b := range dict {
-			var m bool
-			switch p.kind {
-			case colPredDictEq:
-				m = bytes.Equal(b, p.strVal)
-			case colPredDictNeq:
-				m = !bytes.Equal(b, p.strVal)
-			case colPredDictIn:
-				_, m = p.strSet[string(b)]
-				if p.negated {
-					m = !m
-				}
-			case colPredDictMultiLike:
-				for _, needle := range p.acNeedles {
-					if bytes.Contains(b, needle) {
-						m = true
-						break
-					}
-				}
-				if p.negated {
-					m = !m
-				}
-			case colPredDictLike:
-				if p.caseInsensitive {
-					m = matchSQLLike(b, p.likePattern, true)
-				} else {
-					switch p.likeFast {
-					case likeFastMatchAll:
-						m = true
-					case likeFastExact:
-						m = bytes.Equal(b, p.likeNeedle)
-					case likeFastPrefix:
-						m = bytes.HasPrefix(b, p.likeNeedle)
-					case likeFastSuffix:
-						m = bytes.HasSuffix(b, p.likeNeedle)
-					case likeFastContains:
-						m = bytes.Contains(b, p.likeNeedle)
-					default:
-						m = matchSQLLike(b, p.likePattern, false)
-					}
-				}
-				if p.negated {
-					m = !m
-				}
-			}
-			if m {
-				lut[code] = 1
-			} else {
-				lut[code] = 0
-			}
-		}
+		buildDictPredLUT(col, p, lut)
 		luts[i] = lut
 	}
 

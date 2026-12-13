@@ -700,8 +700,10 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 	emptyMeta := RowMeta{}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers:        workers,
-		ZonePredicates: zonePreds,
+		Workers:                       workers,
+		ZonePredicates:                zonePreds,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if earlyStopped.Load() {
 			return errUnnestEarlyStop
@@ -720,7 +722,7 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 				case collections.ProjectedColumnInt64:
 					canDirectKey = len(kc.Int64s) == batch.Rows
 				case collections.ProjectedColumnString:
-					if kc.DictBytes != nil || kc.Dict != nil {
+					if kc.DictBytes != nil || len(kc.DictOffsets) > 1 || kc.Dict != nil {
 						canDirectKey = len(kc.DictCodes) == batch.Rows
 					} else {
 						canDirectKey = len(kc.Strings) == batch.Rows
@@ -739,6 +741,13 @@ func (cp *CompiledPlan) tryExecColumnarGroupByLimitEarlyExit(
 				c := kCol.DictCodes[r]
 				if c >= 0 && int(c) < len(kCol.DictBytes) {
 					scratch.GroupKeys[0] = StringBytesValue(kCol.DictBytes[c])
+				} else {
+					scratch.GroupKeys[0] = NullValue()
+				}
+			} else if len(kCol.DictOffsets) > 1 {
+				c := kCol.DictCodes[r]
+				if c >= 0 && int(c)+1 < len(kCol.DictOffsets) {
+					scratch.GroupKeys[0] = StringBytesValue(kCol.DictArena[kCol.DictOffsets[c]:kCol.DictOffsets[c+1]])
 				} else {
 					scratch.GroupKeys[0] = NullValue()
 				}

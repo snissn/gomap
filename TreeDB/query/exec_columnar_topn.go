@@ -413,6 +413,13 @@ func fillSingleValueFromProjectedColumn(col *collections.ProjectedColumnSlice, r
 			}
 			return NullValue()
 		}
+		if len(col.DictOffsets) > 1 {
+			code := col.DictCodes[rowIdx]
+			if code >= 0 && int(code)+1 < len(col.DictOffsets) {
+				return StringBytesValue(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]])
+			}
+			return NullValue()
+		}
 		if col.Dict != nil {
 			code := col.DictCodes[rowIdx]
 			if code >= 0 && int(code) < len(col.Dict) {
@@ -487,10 +494,12 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	// physical part row indices. Part-level TopKBound pruning is safe because it
 	// only prunes whole parts without shifting within-part row indices.
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, spec.phase1Cols, collections.ColumnarBatchScanOptions{
-		Workers:       workers,
-		ReadIntegrity: collections.ColumnAssetReadIntegrityCachedVerify,
-		IncludeDocIDs: includeDocIDs,
-		TopKBound:     topKBound,
+		Workers:                       workers,
+		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
+		IncludeDocIDs:                 includeDocIDs,
+		TopKBound:                     topKBound,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if workerID < 0 || workerID >= len(workerHeaps) {
 			return recordFatal(collections.ErrColumnQueryPlanUnsupported)

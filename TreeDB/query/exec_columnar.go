@@ -232,6 +232,13 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 				} else {
 					dst[ci] = NullValue()
 				}
+			} else if len(col.DictOffsets) > 1 {
+				code := col.DictCodes[rowIdx]
+				if code >= 0 && int(code)+1 < len(col.DictOffsets) {
+					dst[ci] = StringBytesValue(col.DictArena[col.DictOffsets[code]:col.DictOffsets[code+1]])
+				} else {
+					dst[ci] = NullValue()
+				}
 			} else if col.Dict != nil {
 				code := col.DictCodes[rowIdx]
 				if code >= 0 && int(code) < len(col.Dict) {
@@ -338,8 +345,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	dictEvalPlan, hasDictEvalPlan := cp.compileColumnarDictEvalPlan()
 	emptyMeta := RowMeta{}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers:        workers,
-		ZonePredicates: zonePreds,
+		Workers:                       workers,
+		ZonePredicates:                zonePreds,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		tbl, scratch, err := getWorkerState(workerID)
 		if err != nil {
@@ -610,10 +619,12 @@ func (cp *CompiledPlan) execColumnarRows(
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	includeDocIDs := !cp.opts.OmitRowID || (len(cp.orderBy) > 0 && !cp.opts.SkipOrderByDocIDTieBreak)
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers:        workers,
-		IncludeDocIDs:  includeDocIDs,
-		ZonePredicates: zonePreds,
-		TopKBound:      topKBound,
+		Workers:                       workers,
+		IncludeDocIDs:                 includeDocIDs,
+		ZonePredicates:                zonePreds,
+		TopKBound:                     topKBound,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
@@ -952,9 +963,11 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 	numFields := len(cp.lateMatScanFields)
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.lateMatColumnarCols, collections.ColumnarBatchScanOptions{
-		Workers:       workers,
-		ReadIntegrity: collections.ColumnAssetReadIntegrityCachedVerify,
-		IncludeDocIDs: true,
+		Workers:                       workers,
+		ReadIntegrity:                 collections.ColumnAssetReadIntegrityCachedVerify,
+		IncludeDocIDs:                 true,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if workerID < 0 || workerID >= len(workerHeaps) {
 			return errors.New("query: late-mat columnar workerID out of range")
@@ -1145,7 +1158,9 @@ func (cp *CompiledPlan) execColumnarGlobalInt64CountDistinct(
 		return nil
 	}
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers: workers,
+		Workers:                       workers,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if nonInt64.Load() {
 			return collections.ErrColumnQueryPlanUnsupported
