@@ -78,9 +78,19 @@ func TestLoadFixedWALMapped_ParallelSingleFrameExtentsLowAlloc(t *testing.T) {
 		}
 	}
 
-	// Anti-regression: previously loadFixedWALMapped allocated 1 slice per
-	// extent (>512 allocs/run for 512 extents) plus unpooled cands/results.
-	allocs := testing.AllocsPerRun(10, func() {
+	// Anti-regression: previously parallel loadFixedWALMapped allocated 1 slice
+	// per extent (>512 allocs/run for 512 extents) plus unpooled cands/results.
+	// Measure with runtime.ReadMemStats instead of testing.AllocsPerRun because
+	// testing.AllocsPerRun forces GOMAXPROCS(1) and would bypass the parallel
+	// loader path.
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Fatalf("expected GOMAXPROCS >= 2 to exercise parallel loadFixedWALMapped, got %d", runtime.GOMAXPROCS(0))
+	}
+	const runs = 10
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for iter := 0; iter < runs; iter++ {
 		r, openErr := NewReaderWithOptions(segPath, Options{})
 		if openErr != nil {
 			t.Fatalf("NewReaderWithOptions: %v", openErr)
@@ -99,8 +109,12 @@ func TestLoadFixedWALMapped_ParallelSingleFrameExtentsLowAlloc(t *testing.T) {
 		if count != extentCount {
 			t.Fatalf("count=%d, want %d", count, extentCount)
 		}
-	})
-	if allocs > 60 {
-		t.Fatalf("parallel loadFixedWALMapped allocated %.1f allocs/run for %d extents (want <= 60; per-extent slice alloc regression)", allocs, extentCount)
+	}
+	runtime.ReadMemStats(&after)
+	allocsPerRun := float64(after.Mallocs-before.Mallocs) / float64(runs)
+	// Keep budget strict enough to fail immediately if per-extent allocations
+	// (512+/run) return, while allowing minor goroutine/race-detector overhead.
+	if allocsPerRun > 120 {
+		t.Fatalf("parallel loadFixedWALMapped allocated %.1f allocs/run for %d extents (want <= 120; per-extent slice alloc regression)", allocsPerRun, extentCount)
 	}
 }
