@@ -59,11 +59,11 @@ func TestAcquireSnapshot_CachedPathAllocsAreBounded(t *testing.T) {
 			panic(err)
 		}
 	})
-	// Each acquisition deliberately allocates distinct exported cached and
-	// backend handles. Reusing either address would allow a stale pointer to
-	// operate on a later snapshot; keep the safety cost bounded to those handles.
-	if allocs > 2.1 {
-		t.Fatalf("cached AcquireSnapshot allocs/run=%f want <= 2.1", allocs)
+	// Only the exported caching.Snapshot handle is allocated per acquisition;
+	// cachingSnapshotBody and its inline backenddb.Snapshot are reused via pool
+	// after clean Close(). Keep the safety cost bounded to that single handle.
+	if allocs > 1.1 {
+		t.Fatalf("cached AcquireSnapshot allocs/run=%f want <= 1.1", allocs)
 	}
 }
 
@@ -281,5 +281,78 @@ func TestAcquireBackendSnapshotFastPath_InvalidatesOnWriteAndRecoversAfterCheckp
 	}
 	if err := snap2.Close(); err != nil {
 		t.Fatalf("Close after Checkpoint 2: %v", err)
+	}
+}
+
+func TestAcquireSnapshot_InlineBackendSingleAllocAndSafety(t *testing.T) {
+	cached, backend := newCachedSnapshotTestDB(t)
+	defer func() {
+		_ = cached.Close()
+		_ = backend.Close()
+	}()
+
+	key := []byte("inline-backend-snap-key")
+	val := []byte("inline-backend-snap-val")
+	if err := cached.Set(key, val); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := cached.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Backend fast path inside caching.DB.AcquireSnapshot uses inline backenddb.Snapshot
+	// inside the pooled body and allocates only the exported caching.Snapshot handle.
+	warm := cached.AcquireSnapshot()
+	if warm == nil {
+		t.Fatal("warm AcquireSnapshot=nil")
+	}
+	if !warm.backendInline || warm.pooled == nil || warm.backend != &warm.pooled.inlineBackend {
+		_ = warm.Close()
+		t.Fatalf("expected inline backend snapshot: inline=%v pooled=%v", warm.backendInline, warm.pooled)
+	}
+	if err := warm.Close(); err != nil {
+		t.Fatalf("warm Close: %v", err)
+	}
+
+	var buf [64]byte
+	allocs := testing.AllocsPerRun(500, func() {
+		snap := cached.AcquireSnapshot()
+		if snap == nil {
+			panic("AcquireSnapshot=nil")
+		}
+		if !snap.backendInline {
+			panic("expected inline backend snapshot")
+		}
+		out, err := snap.GetAppend(key, buf[:0])
+		if err != nil || len(out) != len(val) {
+			panic("unexpected GetAppend result")
+		}
+		if err := snap.Close(); err != nil {
+			panic(err)
+		}
+	})
+	if allocs > 1.1 {
+		t.Fatalf("fast-path AcquireSnapshot+GetAppend+Close allocs/run=%f want <= 1.1", allocs)
+	}
+
+	// AcquireBackendSnapshotFastPath exposes *backenddb.Snapshot directly, so
+	// it must still allocate distinct unpooled handles across calls.
+	raw1 := cached.AcquireBackendSnapshotFastPath()
+	if raw1 == nil {
+		t.Fatal("AcquireBackendSnapshotFastPath #1 = nil")
+	}
+	if err := raw1.Close(); err != nil {
+		t.Fatalf("raw1.Close: %v", err)
+	}
+	raw2 := cached.AcquireBackendSnapshotFastPath()
+	if raw2 == nil {
+		t.Fatal("AcquireBackendSnapshotFastPath #2 = nil")
+	}
+	if raw1 == raw2 {
+		_ = raw2.Close()
+		t.Fatal("AcquireBackendSnapshotFastPath reused exported *backenddb.Snapshot address")
+	}
+	if err := raw2.Close(); err != nil {
+		t.Fatalf("raw2.Close: %v", err)
 	}
 }

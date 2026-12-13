@@ -64,8 +64,10 @@ type cachingSnapshotBody struct {
 	cowCut          *cowReadCut
 	rootPointShards []rootDomainSnapshot // snapshot point roots; mutable runs are intentionally excluded
 	coldDirty       bool
+	backendInline   bool
 
-	// Cold fields (only populated for COW snapshots, root-domain views, or bound iterators).
+	// Cold fields (only populated for pooled bodies, COW snapshots, root-domain views, or bound iterators).
+	pooled           *pooledCachingSnapshotBody
 	rootVersion      uint64
 	rootSystem       rootDomainSnapshot
 	rootIterator     rootDomainSnapshot
@@ -86,21 +88,33 @@ type boundedCachingSnapshot struct {
 	body cachingSnapshotBody
 }
 
+// pooledCachingSnapshotBody co-locates the pooled cachingSnapshotBody with an
+// inline backenddb.Snapshot so ordinary caching.DB.AcquireSnapshot calls avoid
+// heap-allocating a separate backenddb.Snapshot handle. COW snapshots use
+// boundedCachingSnapshot directly and never allocate inlineBackend storage.
+type pooledCachingSnapshotBody struct {
+	body          cachingSnapshotBody
+	inlineBackend backenddb.Snapshot
+}
+
 var cachingSnapshotBodyPool = sync.Pool{
 	New: func() any {
-		return &cachingSnapshotBody{}
+		return &pooledCachingSnapshotBody{}
 	},
 }
 
-func getCachingSnapshotBody() *cachingSnapshotBody {
-	return cachingSnapshotBodyPool.Get().(*cachingSnapshotBody)
+func getCachingSnapshotBody() *pooledCachingSnapshotBody {
+	p := cachingSnapshotBodyPool.Get().(*pooledCachingSnapshotBody)
+	p.body.pooled = p
+	return p
 }
 
-func putCachingSnapshotBody(b *cachingSnapshotBody) {
-	if b == nil {
+func putCachingSnapshotBody(p *pooledCachingSnapshotBody) {
+	if p == nil {
 		return
 	}
-	cachingSnapshotBodyPool.Put(b)
+	p.body.pooled = nil
+	cachingSnapshotBodyPool.Put(p)
 }
 
 type ownedReadScratch struct {
@@ -117,8 +131,9 @@ func getSnapshot() *Snapshot {
 	// Exported Snapshot handles must have unique identities. Reusing an address
 	// would let a stale pointer retained after Close operate on the new snapshot;
 	// no generation stored in the reused object can distinguish those aliases.
+	pooled := getCachingSnapshotBody()
 	snap := &Snapshot{
-		cachingSnapshotBody: getCachingSnapshotBody(),
+		cachingSnapshotBody: &pooled.body,
 		bodyPooled:          true,
 	}
 	snap.generation.Store(1)
@@ -127,15 +142,22 @@ func getSnapshot() *Snapshot {
 	return snap
 }
 
-// newActiveSnapshot initializes an active exported Snapshot handle directly
-// without acquiring iteratorMu twice on the unshared freshly allocated struct.
-func newActiveSnapshot() *Snapshot {
+// newActiveSnapshotWithBody initializes an active exported Snapshot handle
+// backed by a pooled body without acquiring iteratorMu twice on the unshared
+// freshly allocated struct.
+func newActiveSnapshotWithBody(pooled *pooledCachingSnapshotBody) *Snapshot {
 	snap := &Snapshot{
-		cachingSnapshotBody: getCachingSnapshotBody(),
+		cachingSnapshotBody: &pooled.body,
 		bodyPooled:          true,
 	}
 	snap.generation.Store(1)
 	return snap
+}
+
+// newActiveSnapshot initializes an active exported Snapshot handle directly
+// without acquiring iteratorMu twice on the unshared freshly allocated struct.
+func newActiveSnapshot() *Snapshot {
+	return newActiveSnapshotWithBody(getCachingSnapshotBody())
 }
 
 // newActiveCOWSnapshot initializes an active exported Snapshot handle with an
@@ -166,6 +188,8 @@ func scrubSnapshotBody(b *cachingSnapshotBody) {
 	b.backend = nil
 	b.backendRootID = 0
 	b.backendFallback = backendSnapshotLookup{}
+	b.backendInline = false
+	b.pooled = nil
 	if !b.coldDirty && b.view == nil && b.publishedRoots == nil && b.cowCut == nil &&
 		b.rootPointShards == nil && b.iterators == nil && b.cowIterators == nil {
 		return
@@ -253,6 +277,10 @@ type backendSnapshotProvider interface {
 	AcquireSnapshot() *backenddb.Snapshot
 }
 
+type backendSnapshotIntoProvider interface {
+	AcquireSnapshotInto(dst *backenddb.Snapshot) *backenddb.Snapshot
+}
+
 func snapshotRootDomainBlocksBackendFastPath(snap rootDomainSnapshot) bool {
 	return rootDomainSnapshotHasInMemoryState(snap) || rootDomainSnapshotHasPublishedState(snap)
 }
@@ -338,45 +366,66 @@ func memtableViewStaticAllowsBackendFastPath(cur *memtableView) bool {
 // cached Snapshot wrapper must preserve. The returned snapshot has the normal
 // backend snapshot lifetime and must be closed by the caller.
 func (db *DB) AcquireBackendSnapshotFastPath() *backenddb.Snapshot {
+	snap, _, _ := db.acquireBackendSnapshotFastPathInto(nil)
+	return snap
+}
+
+func (db *DB) acquireBackendSnapshotFastPathInto(dst *backenddb.Snapshot) (snap *backenddb.Snapshot, inline bool, dstReusable bool) {
 	if db == nil || db.backend == nil || db.closing.Load() {
-		return nil
+		return nil, false, true
 	}
 	if db.cow != nil {
-		return nil
+		return nil, false, true
 	}
 	if !db.backendReadValueLogCleanForSnapshotFastPath() {
-		return nil
+		return nil, false, true
 	}
 	cur := db.memtables.Load()
 	if cur == nil || len(cur.queue) != 0 || cur.publishedRoots != nil {
-		return nil
+		return nil, false, true
 	}
 	if !(cur.mutablesInitiallyEmpty && db.mutableBytes.Load() == 0 && db.mutableDirtySeq.Load() == cur.mutablesEmptyAtSeq && memtableViewStaticAllowsBackendFastPath(cur)) {
 		view := db.retainMemtableViewUntracked()
 		if !db.memtableViewAllowsBackendSnapshotFastPath(view) {
 			db.releaseUntrackedMemtableView(view)
-			return nil
+			return nil, false, true
 		}
 		db.releaseUntrackedMemtableView(view)
 	}
 
-	provider, ok := db.backend.(backendSnapshotProvider)
-	if !ok {
-		return nil
+	var backendSnap *backenddb.Snapshot
+	if dst != nil {
+		if intoProvider, ok := db.backend.(backendSnapshotIntoProvider); ok {
+			backendSnap = intoProvider.AcquireSnapshotInto(dst)
+			inline = backendSnap == dst
+		} else if provider, ok := db.backend.(backendSnapshotProvider); ok {
+			backendSnap = provider.AcquireSnapshot()
+		} else {
+			return nil, false, true
+		}
+	} else {
+		provider, ok := db.backend.(backendSnapshotProvider)
+		if !ok {
+			return nil, false, true
+		}
+		backendSnap = provider.AcquireSnapshot()
 	}
-	backendSnap := provider.AcquireSnapshot()
 	if backendSnap == nil {
-		return nil
+		return nil, false, true
 	}
 	// A durability-none value-log flush can race between the clean check above
 	// and the backend snapshot acquisition. If that happens, the raw backend
 	// snapshot may see a newly-published pointer whose value-log tail still needs
 	// the cached read barrier. Fail closed to the cached Snapshot wrapper.
 	if !db.backendReadValueLogCleanForSnapshotFastPath() {
+		if inline {
+			reusable, _ := backendSnap.CloseAndResetInline()
+			return nil, false, reusable
+		}
 		_ = backendSnap.Close()
-		return nil
+		return nil, false, true
 	}
-	return backendSnap
+	return backendSnap, inline, true
 }
 
 // AcquireSnapshot returns a cached snapshot that includes queued memtable writes.
@@ -391,17 +440,21 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 	if snapshotDebug {
 		db.snapshotCallsTotal.Add(1)
 	}
-	if backendSnap := db.AcquireBackendSnapshotFastPath(); backendSnap != nil {
+	pooled := getCachingSnapshotBody()
+	if backendSnap, inline, dstReusable := db.acquireBackendSnapshotFastPathInto(&pooled.inlineBackend); backendSnap != nil {
 		var backendRootID uint64
 		if state, ok := backendSnap.StateToken(); ok {
 			backendRootID = state.RootPageID
 		}
-		snap := newActiveSnapshot()
+		snap := newActiveSnapshotWithBody(pooled)
 		snap.db = db
 		snap.backend = backendSnap
+		snap.backendInline = inline
 		snap.backendRootID = backendRootID
 		snap.backendFallback = backendSnapshotLookup{db: db, snapshot: backendSnap, rootID: backendRootID}
 		return snap
+	} else if !dstReusable {
+		pooled = getCachingSnapshotBody()
 	}
 
 	view := db.retainMemtableView()
@@ -438,6 +491,7 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 				if db.notifyError != nil {
 					db.notifyError(err)
 				}
+				putCachingSnapshotBody(pooled)
 				return nil
 			}
 			if snapshotDebug {
@@ -479,18 +533,25 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 		}
 	}
 
-	provider, ok := db.backend.(backendSnapshotProvider)
-	if !ok {
+	var backendSnap *backenddb.Snapshot
+	var backendInline bool
+	if intoProvider, ok := db.backend.(backendSnapshotIntoProvider); ok {
+		backendSnap = intoProvider.AcquireSnapshotInto(&pooled.inlineBackend)
+		backendInline = backendSnap == &pooled.inlineBackend
+	} else if provider, ok := db.backend.(backendSnapshotProvider); ok {
+		backendSnap = provider.AcquireSnapshot()
+	} else {
 		if view != nil {
 			db.releaseMemtableView(view)
 		}
+		putCachingSnapshotBody(pooled)
 		return nil
 	}
-	backendSnap := provider.AcquireSnapshot()
 	if backendSnap == nil {
 		if view != nil {
 			db.releaseMemtableView(view)
 		}
+		putCachingSnapshotBody(pooled)
 		return nil
 	}
 
@@ -498,10 +559,11 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 	if state, ok := backendSnap.StateToken(); ok {
 		backendRootID = state.RootPageID
 	}
-	snap := newActiveSnapshot()
+	snap := newActiveSnapshotWithBody(pooled)
 	snap.db = db
 	snap.view = view
 	snap.backend = backendSnap
+	snap.backendInline = backendInline
 	snap.backendRootID = backendRootID
 	snap.backendFallback = backendSnapshotLookup{db: db, snapshot: backendSnap, rootID: backendRootID}
 	snap.rootVersion = viewRootVersion
@@ -596,6 +658,7 @@ func (s *Snapshot) finalizeCloseIfUnreferenced() error {
 
 func (s *Snapshot) finalizeClosed() error {
 	var err error
+	backendReusable := true
 	if s.cowCut != nil {
 		s.cowDomainsLazy.Store(false)
 		s.rootPointShards = nil
@@ -613,18 +676,26 @@ func (s *Snapshot) finalizeClosed() error {
 		}
 		err = s.db.cow.releaseCut(s.cowCut)
 	} else if s.backend != nil {
-		err = s.backend.Close()
+		if s.backendInline {
+			backendReusable, err = s.backend.CloseAndResetInline()
+		} else {
+			err = s.backend.Close()
+		}
 	}
 	if s.view != nil && s.db != nil {
 		s.db.releaseMemtableView(s.view)
 	}
+	canPoolBody := err == nil && s.bodyPooled && backendReusable
+	var pooled *pooledCachingSnapshotBody
+	if canPoolBody {
+		pooled = s.pooled
+	}
 	putSnapshot(s)
-	if err == nil && s.bodyPooled {
+	if canPoolBody {
 		s.iteratorMu.Lock()
-		pooledBody := s.cachingSnapshotBody
 		s.cachingSnapshotBody = nil
 		s.iteratorMu.Unlock()
-		putCachingSnapshotBody(pooledBody)
+		putCachingSnapshotBody(pooled)
 	}
 	return err
 }

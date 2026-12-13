@@ -2020,6 +2020,26 @@ func (db *DB) AcquireSnapshot() *Snapshot {
 	return db.acquireSnapshotWithValueLogPublicationLockHeld()
 }
 
+// AcquireSnapshotInto initializes caller-owned storage dst as an active
+// snapshot without heap-allocating the Snapshot wrapper struct.
+//
+// Safety contract: the caller must remain the exclusive owner of dst (dst must
+// never be exposed directly to external callers who could retain a stale
+// pointer past Close) and must close it via CloseAndResetInline, reusing dst's
+// backing storage only when CloseAndResetInline reports reusable == true.
+// Passing dst == nil falls back to AcquireSnapshot.
+func (db *DB) AcquireSnapshotInto(dst *Snapshot) *Snapshot {
+	if db == nil {
+		return nil
+	}
+	if dst == nil {
+		return db.AcquireSnapshot()
+	}
+	db.valueLogPublicationMu.RLock()
+	defer db.valueLogPublicationMu.RUnlock()
+	return db.acquireSnapshotIntoWithValueLogPublicationLockHeld(dst)
+}
+
 // acquireSnapshotWithValueLogPublicationLockHeld captures a normal snapshot
 // when the caller already owns either side of valueLogPublicationMu. It exists
 // for publication paths that hold the exclusive side while sealing a candidate;
@@ -2036,6 +2056,27 @@ func (db *DB) acquireSnapshotWithValueLogPublicationLockHeld() *Snapshot {
 		return nil
 	}
 	return snap
+}
+
+func (db *DB) acquireSnapshotIntoWithValueLogPublicationLockHeld(dst *Snapshot) *Snapshot {
+	if db == nil {
+		return nil
+	}
+	if dst == nil {
+		return db.acquireSnapshotWithValueLogPublicationLockHeld()
+	}
+	*dst = Snapshot{
+		snapshotBody: getSnapshotBody(),
+		bodyPooled:   true,
+	}
+	dst.generation.Store(1)
+	dst.closed.Store(true)
+	if !db.captureSnapshotWithValueLogPublicationLockHeld(dst) {
+		db.snapPool.Put(dst)
+		*dst = Snapshot{}
+		return nil
+	}
+	return dst
 }
 
 // SnapshotAllocationSizes reports raw allocation capacities. Round each field
@@ -2591,11 +2632,32 @@ func (s *Snapshot) Close() error {
 	return s.closeRead(false)
 }
 
+// CloseAndResetInline closes a caller-owned Snapshot initialized via
+// DB.AcquireSnapshotInto and resets *s to the zero value if and only if
+// cleanup finalized cleanly with no error, no adopted cleanup completion, and
+// no remaining readers or iterators. Callers may reuse the storage backing s
+// only when reusable is true.
+func (s *Snapshot) CloseAndResetInline() (reusable bool, err error) {
+	if s == nil {
+		return false, nil
+	}
+	reusable, err = s.closeReadWithReusable(false)
+	if reusable {
+		*s = Snapshot{}
+	}
+	return reusable, err
+}
+
 // The private branch is used only by oneShotRead, which exposes no Snapshot,
 // iterator or completion callback. Both branches drain the same finalizer.
 func (s *Snapshot) closeRead(oneShot bool) error {
+	_, err := s.closeReadWithReusable(oneShot)
+	return err
+}
+
+func (s *Snapshot) closeReadWithReusable(oneShot bool) (bool, error) {
 	if s == nil {
-		return nil
+		return false, nil
 	}
 	if !oneShot {
 		s.iteratorMu.Lock()
@@ -2604,15 +2666,15 @@ func (s *Snapshot) closeRead(oneShot bool) error {
 		if !oneShot {
 			s.iteratorMu.Unlock()
 		}
-		return nil
+		return false, nil
 	}
 	s.closed.Store(true)
 	readStripesZero := s.markReadStripesClosedAndCheckZero()
 	if !oneShot {
 		s.invalidateBoundIteratorsLocked()
-		return s.finalizeCloseReadLocked(false, readStripesZero)
+		return s.finalizeCloseReadLockedWithReusable(false, readStripesZero)
 	}
-	return s.finalizeCloseReadLocked(true, readStripesZero)
+	return s.finalizeCloseReadLockedWithReusable(true, readStripesZero)
 }
 
 func (s *Snapshot) finalizeCloseIfUnreferenced() error {
@@ -2623,16 +2685,17 @@ func (s *Snapshot) finalizeCloseRead(oneShot bool) error {
 	if !oneShot {
 		s.iteratorMu.Lock()
 	}
-	return s.finalizeCloseReadLocked(oneShot, s.allReadStripesClosedAndZero())
+	_, err := s.finalizeCloseReadLockedWithReusable(oneShot, s.allReadStripesClosedAndZero())
+	return err
 }
 
-func (s *Snapshot) finalizeCloseReadLocked(oneShot bool, readStripesZero bool) error {
+func (s *Snapshot) finalizeCloseReadLockedWithReusable(oneShot bool, readStripesZero bool) (bool, error) {
 	if s.snapshotBody == nil {
 		if s.finalized.Load() {
 			if !oneShot {
 				s.iteratorMu.Unlock()
 			}
-			return nil
+			return false, nil
 		}
 		s.finalized.Store(true)
 		s.cleanupFinished = true
@@ -2644,13 +2707,13 @@ func (s *Snapshot) finalizeCloseReadLocked(oneShot bool, readStripesZero bool) e
 		if completion != nil {
 			completion.SnapshotCleanupCompleted(nil)
 		}
-		return nil
+		return false, nil
 	}
 	if len(s.iterators) != 0 || !readStripesZero || s.finalized.Load() {
 		if !oneShot {
 			s.iteratorMu.Unlock()
 		}
-		return nil
+		return false, nil
 	}
 	s.finalized.Store(true)
 	originalIndex, originalDB := s.idx, s.db
@@ -2789,6 +2852,7 @@ func (s *Snapshot) finalizeCloseReadLocked(oneShot bool, readStripesZero bool) e
 		pooledBody = s.snapshotBody
 		s.snapshotBody = nil
 	}
+	reusable := err == nil && !oneShot && s.bodyPooled && s.snapshotBody == nil && !s.cleanupCompletionAdopted
 	s.cleanupFinished, s.cleanupErr = true, err
 	completion := s.cleanupCompletion
 	s.cleanupCompletion = nil
@@ -2811,7 +2875,7 @@ func (s *Snapshot) finalizeCloseReadLocked(oneShot bool, readStripesZero bool) e
 	}
 	s = nil
 	primaryOwnerCompletion.complete()
-	return err
+	return reusable, err
 }
 
 // Open opens the database.
