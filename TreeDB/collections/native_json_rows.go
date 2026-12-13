@@ -931,8 +931,11 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 		t.dependencies = next
 	}
 	var idArena []byte
-	if totalIDBytes <= uint64(len(t.inlinePrefetchIDs)) {
-		idArena = t.inlinePrefetchIDs[:totalIDBytes]
+	if avail := len(t.inlinePrefetchIDs) - t.inlinePrefetchIDsUsed; avail >= 0 && totalIDBytes <= uint64(avail) {
+		start := t.inlinePrefetchIDsUsed
+		end := start + int(totalIDBytes)
+		idArena = t.inlinePrefetchIDs[start:end:end]
+		t.inlinePrefetchIDsUsed = end
 	} else {
 		idArena = make([]byte, totalIDBytes)
 	}

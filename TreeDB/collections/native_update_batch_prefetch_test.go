@@ -200,3 +200,91 @@ func TestNativeUpdateBatchPrefetch_PointerValuesDuplicatesMissingAndSafety(t *te
 		t.Fatalf("doc-0002 missing from idx_age=32 after UpdateBatch: ids=%q", indexedIDs)
 	}
 }
+
+func TestNativeUpdateBatchPrefetch_MultiCollectionInlineIDsDoNotAlias(t *testing.T) {
+	owner, _, mgr := openFastPathStandaloneCOWDB(t, t.TempDir())
+	defer func() { _ = owner.Close() }()
+
+	for _, name := range []string{"c1", "c2"} {
+		meta := &CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	c1, err := mgr.OpenCollection("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := mgr.OpenCollection("c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	marshal := func(id string, v int32) []byte {
+		raw, err := bson.Marshal(bson.D{{Key: "_id", Value: id}, {Key: "v", Value: v}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if _, err := c1.InsertBatchValidatedBSON([][]byte{[]byte("aa"), []byte("ab")}, [][]byte{marshal("aa", 1), marshal("ab", 2)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c2.InsertBatchValidatedBSON([][]byte{[]byte("xx"), []byte("xy")}, [][]byte{marshal("xx", 10), marshal("xy", 20)}); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := c1.nativeJSON.Begin("c1", "c2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Close() }()
+
+	inc := func(cur []byte) ([]byte, bool, error) {
+		var d bson.D
+		if err := bson.Unmarshal(cur, &d); err != nil {
+			return nil, false, err
+		}
+		for i := range d {
+			if d[i].Key == "v" {
+				d[i].Value = d[i].Value.(int32) + 100
+			}
+		}
+		out, err := bson.Marshal(d)
+		return out, true, err
+	}
+	if _, err := tx.UpdateBatchInto("c1", []UpdateBatchItem{
+		{DocumentID: []byte("aa"), Update: inc},
+		{DocumentID: []byte("ab"), Update: inc},
+	}); err != nil {
+		t.Fatalf("UpdateBatchInto(c1): %v", err)
+	}
+	if _, err := tx.UpdateBatchInto("c2", []UpdateBatchItem{
+		{DocumentID: []byte("xx"), Update: inc},
+		{DocumentID: []byte("xy"), Update: inc},
+	}); err != nil {
+		t.Fatalf("UpdateBatchInto(c2): %v", err)
+	}
+	gotAA, err := tx.GetFrom("c1", []byte("aa"))
+	if err != nil || bson.Raw(gotAA).Lookup("v").Int32() != 101 {
+		t.Fatalf("RYW c1/aa: err=%v v=%v", err, bson.Raw(gotAA).Lookup("v"))
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	for _, tc := range []struct {
+		col  *Collection
+		id   string
+		want int32
+	}{
+		{c1, "aa", 101}, {c1, "ab", 102},
+		{c2, "xx", 110}, {c2, "xy", 120},
+	} {
+		got, err := tc.col.Get([]byte(tc.id))
+		if err != nil || bson.Raw(got).Lookup("v").Int32() != tc.want {
+			t.Fatalf("post-commit %s/%s: err=%v got=%v want=%d", tc.col.Name(), tc.id, err, bson.Raw(got).Lookup("v"), tc.want)
+		}
+	}
+}
