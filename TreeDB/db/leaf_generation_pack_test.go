@@ -1395,3 +1395,137 @@ func TestLeafGenerationPack_RejectsWritableGeneration(t *testing.T) {
 		t.Fatalf("expected writable generation pack to fail")
 	}
 }
+
+func TestLeafGenerationPackTreeWideParallelPipelineIntegrityAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	openOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: false,
+			PointerThreshold:   512,
+		},
+	}
+	db, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.blockCompression = true
+	leafLog.blockCodec = valuelog.BlockCodecZSTD
+	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
+	db.SetLeafPageLog(leafLog)
+
+	// Write enough keys to span many internal pages (>1000 leaf pages -> >32 frames of k=32).
+	const totalKeys = 32000
+	val := make([]byte, 256)
+	writeRange := func(start, end int, ver byte) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := start; i < end; i++ {
+			k := fmt.Sprintf("key-%08d", i)
+			for j := range val {
+				val[j] = ver ^ byte((i+j)*13)
+			}
+			val[0] = byte(i >> 8)
+			val[1] = byte(i)
+			val[2] = ver
+			if err := b.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	writeRange(0, totalKeys, 1)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(1): %v", err)
+	}
+	// Overwrite every 3rd key so the first generation has ~33% dead bytes across all internal pages.
+	{
+		b := db.NewBatch()
+		for i := 0; i < totalKeys; i += 3 {
+			k := fmt.Sprintf("key-%08d", i)
+			for j := range val {
+				val[j] = 2 ^ byte((i+j)*13)
+			}
+			val[0] = byte(i >> 8)
+			val[1] = byte(i)
+			val[2] = 2
+			if err := b.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write overwrite: %v", err)
+		}
+		_ = b.Close()
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(2): %v", err)
+	}
+	writeRange(totalKeys, totalKeys+200, 3)
+
+	plan, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected pack candidates, got none: %+v", plan.Generations)
+	}
+
+	stats, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: plan.CandidateGenerationIDs,
+		LeafFrameK:    32,
+		Force:         true,
+		Sync:          true,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if stats.LeafPagesCopied < 100 {
+		t.Fatalf("LeafPagesCopied=%d, want >= 100", stats.LeafPagesCopied)
+	}
+	// Tree-wide parallel pipeline packs full k=32 frames across internal page boundaries
+	// instead of flushing partial frames at every internal page.
+	wantMaxFrames := (stats.LeafPagesCopied+31)/32 + 2
+	if stats.LeafFramesWritten > wantMaxFrames {
+		t.Fatalf("LeafFramesWritten=%d for %d pages (internalVisited=%d), want <= %d (cross-internal-page frame batching)",
+			stats.LeafFramesWritten, stats.LeafPagesCopied, stats.InternalPagesVisited, wantMaxFrames)
+	}
+
+	_ = leafLog.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for i := 0; i < totalKeys; i += 17 {
+		k := fmt.Sprintf("key-%08d", i)
+		got, err := reopened.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		wantVer := byte(1)
+		if i%3 == 0 {
+			wantVer = 2
+		}
+		if len(got) != 256 || got[0] != byte(i>>8) || got[1] != byte(i) || got[2] != wantVer {
+			t.Fatalf("Get(%q) mismatch: len=%d got[0:3]=%x wantVer=%d", k, len(got), got[:min(3, len(got))], wantVer)
+		}
+	}
+}

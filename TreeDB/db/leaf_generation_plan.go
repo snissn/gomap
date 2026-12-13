@@ -50,6 +50,15 @@ type LeafGenerationPlanOptions struct {
 	// ProtectedSystemRootIDs are system-root page IDs whose collection root
 	// descriptors should be expanded into additional protected roots.
 	ProtectedSystemRootIDs []uint64
+
+	// Internal small-generation consolidation knobs enabled only by
+	// CompactStorageFull so fragmented sealed generations (e.g., sequential
+	// LZ4 segments with 0 dead bytes) are consolidated into the packed ZSTD
+	// output without affecting CompactStorageQuick or direct LeafGenerationPlan.
+	consolidateSmallGenerationMinBytes        int64
+	consolidateSmallGenerationMaxBytes        int64
+	consolidateSmallGenerationMinCount        int
+	consolidateSmallGenerationStandaloneCount int
 }
 
 type LeafGenerationPlanGeneration struct {
@@ -92,6 +101,7 @@ type LeafGenerationPlan struct {
 	Admission                         string
 	RemoteImmutableSkippedGenerations int
 	RemoteImmutableSkippedBytes       int64
+	ConsolidationCandidates           int
 
 	stateKey  treeReachabilityCacheKey
 	liveStats leafGenerationLiveScanStats
@@ -404,6 +414,44 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 		}
 	}
 
+	if !opts.Force && opts.consolidateSmallGenerationMaxBytes > 0 {
+		minCount := opts.consolidateSmallGenerationMinCount
+		if minCount <= 0 {
+			minCount = 2
+		}
+		standaloneCount := opts.consolidateSmallGenerationStandaloneCount
+		if standaloneCount < minCount {
+			standaloneCount = minCount
+		}
+		var smallIdxs []int
+		for i := range plan.Generations {
+			g := plan.Generations[i]
+			if g.Eligible || g.SkipReason != leafGenerationPlanSkipNoDeadBytes {
+				continue
+			}
+			if g.State != leafGenerationStateSealed || g.BytesLive <= 0 {
+				continue
+			}
+			if g.BytesTotal < opts.consolidateSmallGenerationMinBytes || g.BytesTotal > opts.consolidateSmallGenerationMaxBytes {
+				continue
+			}
+			if opts.MinPublishedAgeCommits > 0 && g.AgeCommits < opts.MinPublishedAgeCommits {
+				continue
+			}
+			smallIdxs = append(smallIdxs, i)
+		}
+		shouldConsolidate := (len(plan.Candidates) > 0 && len(smallIdxs) >= minCount) ||
+			(len(plan.Candidates) == 0 && len(smallIdxs) >= standaloneCount)
+		if shouldConsolidate {
+			for _, idx := range smallIdxs {
+				plan.Generations[idx].Eligible = true
+				plan.Generations[idx].SkipReason = ""
+				plan.Candidates = append(plan.Candidates, plan.Generations[idx])
+			}
+			plan.ConsolidationCandidates = len(smallIdxs)
+		}
+	}
+
 	rankLeafGenerationPlanCandidates(plan.Candidates)
 	plan.CandidateGenerationIDs = make([]uint64, 0, len(plan.Candidates))
 	for _, gen := range plan.Candidates {
@@ -430,6 +478,9 @@ func leafGenerationPlanAdmission(opts LeafGenerationPlanOptions, plan LeafGenera
 	}
 	if opts.MinCandidateGenerations > 0 && len(plan.Candidates) < opts.MinCandidateGenerations {
 		return leafGenerationPlanAdmissionTooFewGenerations
+	}
+	if plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0 && opts.consolidateSmallGenerationMaxBytes > 0 {
+		return leafGenerationPlanAdmissionEligible
 	}
 	if opts.MinExpectedReclaimBytes > 0 && plan.ExpectedReclaimBytes < opts.MinExpectedReclaimBytes {
 		return leafGenerationPlanAdmissionReclaimTooSmall

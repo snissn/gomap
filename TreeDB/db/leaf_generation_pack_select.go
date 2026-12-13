@@ -16,6 +16,7 @@ type LeafGenerationPackSelectOptions struct {
 	MaxGenerations             int
 	MaxBytesToCopy             int64
 	MinReclaimPerByteCopiedPPM int
+	allowZeroDeadConsolidation bool
 }
 
 // LeafGenerationPackSelection summarizes a bounded subset of pack candidates.
@@ -61,6 +62,9 @@ func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan Lea
 	}
 	if len(plan.Candidates) == 0 {
 		return LeafGenerationPackSelection{}, fmt.Errorf("leaf generation pack selection: plan produced no candidate generations")
+	}
+	if opts.allowZeroDeadConsolidation && plan.ConsolidationCandidates > 0 && plan.ExpectedReclaimBytes == 0 {
+		opts.Force = true
 	}
 	if opts.MaxGenerations <= 0 {
 		return selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)

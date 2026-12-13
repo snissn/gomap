@@ -4937,7 +4937,7 @@ func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
 		leafCodec = w.blockCodec
 	}
 	fp.SetBlockCompression(leafCodec, w.blockCompression)
-	fp.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
+	fp.SetDictFrameEncoderOptions(zstd.SpeedFastest, true)
 	fp.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	return fp
 }

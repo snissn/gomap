@@ -3926,3 +3926,183 @@ func TestPruneClosedEmptyCommandWALSegmentsRetainsNonEmptySegments(t *testing.T)
 		t.Fatalf("removed=%d want 0 when non-empty command WAL segment exists", removed)
 	}
 }
+
+func TestCompactStorageFullConsolidatesSmallSealedLeafGenerationsAndReopens(t *testing.T) {
+	dir := t.TempDir()
+	openOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: false,
+			PointerThreshold:   512,
+		},
+	}
+	db, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 2<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.blockCompression = true
+	leafLog.blockCodec = valuelog.BlockCodecZSTD
+	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
+	db.SetLeafPageLog(leafLog)
+
+	writeBatch := func(prefix string, start, count int, seed uint64) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		val := make([]byte, 256)
+		for i := 0; i < count; i++ {
+			k := fmt.Sprintf("%s-%08d", prefix, start+i)
+			x := seed ^ uint64(start+i)*0x9e3779b97f4a7c15
+			// Semi-compressible 256B value (like repeat_tail64) so each generation is >1 MiB.
+			for off := 0; off < 192; off += 8 {
+				x ^= x << 13
+				x ^= x >> 7
+				x ^= x << 17
+				val[off] = byte(x)
+				val[off+1] = byte(x >> 8)
+				val[off+2] = byte(x >> 16)
+				val[off+3] = byte(x >> 24)
+				val[off+4] = byte(x >> 32)
+				val[off+5] = byte(x >> 40)
+				val[off+6] = byte(x >> 48)
+				val[off+7] = byte(x >> 56)
+			}
+			for off := 192; off < 256; off++ {
+				val[off] = byte(seed)
+			}
+			val[0] = byte((start + i) >> 8)
+			val[1] = byte(start + i)
+			val[2] = byte(seed)
+			if err := b.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+
+	// Create generations with partial dead bytes.
+	writeBatch("0_rand", 0, 12000, 0x11)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(1): %v", err)
+	}
+	writeBatch("0_rand", 0, 6000, 0x22)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(2): %v", err)
+	}
+
+	// Write a large sequential batch that naturally rotates into multiple
+	// small (~2 MiB) sealed generations with 0 dead bytes, mirroring batch_write.
+	writeBatch("1_seq", 0, 36000, 0x33)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(3): %v", err)
+	}
+	// One small write into the writable generation so previous generations are sealed.
+	writeBatch("9_tail", 0, 100, 0x77)
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Quick mode must NOT select 0-dead-byte small generations for consolidation.
+	quickPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageQuick,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Quick): %v", err)
+	}
+	for _, g := range quickPlan.LeafGenerationPlan.Candidates {
+		if g.BytesDead == 0 {
+			t.Fatalf("CompactStorageQuick unexpectedly selected 0-dead-byte generation %d (total=%d)", g.GenerationID, g.BytesTotal)
+		}
+	}
+
+	// Full mode MUST select the small sealed 0-dead-byte generations alongside
+	// the dead-byte generations for consolidation.
+	fullPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full): %v", err)
+	}
+	smallSealedTotal := 0
+	smallSealedSelected := 0
+	for _, g := range fullPlan.LeafGenerationPlan.Generations {
+		if g.State == leafGenerationStateSealed && g.BytesTotal >= 1<<20 && g.BytesTotal <= 12<<20 && g.BytesDead == 0 {
+			smallSealedTotal++
+			if g.Eligible {
+				smallSealedSelected++
+			}
+		}
+	}
+	if smallSealedTotal == 0 {
+		t.Fatalf("expected at least 1 zero-dead small sealed generation in fixture, got generations=%+v", fullPlan.LeafGenerationPlan.Generations)
+	}
+	if smallSealedSelected != smallSealedTotal {
+		t.Fatalf("CompactStoragePlan(Full) selected %d/%d zero-dead small generations (generations=%+v)", smallSealedSelected, smallSealedTotal, fullPlan.LeafGenerationPlan.Generations)
+	}
+
+	stats, err := db.CompactStorage(context.Background(), CompactStorageOptions{
+		Mode:          CompactStorageFull,
+		SyncEachPhase: true,
+	})
+	if err != nil {
+		t.Fatalf("CompactStorage(Full): %v", err)
+	}
+	if len(stats.LeafGenerationPacks) == 0 || !stats.LeafGenerationPacks[0].Ran {
+		t.Fatalf("expected leaf generation pack to run")
+	}
+
+	// Idempotency: a second Full plan must report no leaf pack debt.
+	afterPlan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{
+		Mode: CompactStorageFull,
+	})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan(Full after): %v", err)
+	}
+	if afterPlan.RemainingDebt.LeafPackGenerations != 0 {
+		t.Fatalf("post-compact LeafPackGenerations=%d, want 0 (generations=%+v)", afterPlan.RemainingDebt.LeafPackGenerations, afterPlan.LeafGenerationPlan.Generations)
+	}
+
+	_ = leafLog.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen and verify all live keys.
+	reopened, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	verifyKey := func(k string, seed byte, idx int) {
+		t.Helper()
+		got, err := reopened.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		if len(got) != 256 || got[0] != byte(idx>>8) || got[1] != byte(idx) || got[2] != seed || got[255] != seed {
+			t.Fatalf("Get(%q) mismatch: len=%d prefix=%x tail=%x", k, len(got), got[:min(8, len(got))], got[len(got)-1])
+		}
+	}
+	for i := 0; i < 6000; i += 97 {
+		verifyKey(fmt.Sprintf("0_rand-%08d", i), 0x22, i)
+	}
+	for i := 6000; i < 12000; i += 97 {
+		verifyKey(fmt.Sprintf("0_rand-%08d", i), 0x11, i)
+	}
+	for i := 0; i < 36000; i += 197 {
+		verifyKey(fmt.Sprintf("1_seq-%08d", i), 0x33, i)
+	}
+	verifyKey("9_tail-00000042", 0x77, 42)
+}

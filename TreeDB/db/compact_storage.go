@@ -1960,6 +1960,13 @@ func compactStorageRewritePlanOptions(opts CompactStorageOptions, protectedPaths
 	}
 }
 
+const (
+	compactStorageFullConsolidateSmallGenMinBytes        int64 = 1 << 20
+	compactStorageFullConsolidateSmallGenMaxBytes        int64 = 12 << 20
+	compactStorageFullConsolidateSmallGenMinCount        int   = 2
+	compactStorageFullConsolidateSmallGenStandaloneCount int   = 4
+)
+
 func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protectedRootIDs, protectedSystemRootIDs []uint64) LeafGenerationPackFromPlanOptions {
 	out := LeafGenerationPackFromPlanOptions{
 		Sync:                       opts.SyncEachPhase,
@@ -1973,6 +1980,12 @@ func compactStorageLeafPackFromPlanOptions(opts CompactStorageOptions, protected
 		LeafFrameK:                 normalizeLeafGenerationPackLeafFrameK(opts.LeafPackLeafFrameK),
 		ProtectedRootIDs:           protectedRootIDs,
 		ProtectedSystemRootIDs:     protectedSystemRootIDs,
+	}
+	if !out.Force && opts.Mode == CompactStorageFull {
+		out.consolidateSmallGenerationMinBytes = compactStorageFullConsolidateSmallGenMinBytes
+		out.consolidateSmallGenerationMaxBytes = compactStorageFullConsolidateSmallGenMaxBytes
+		out.consolidateSmallGenerationMinCount = compactStorageFullConsolidateSmallGenMinCount
+		out.consolidateSmallGenerationStandaloneCount = compactStorageFullConsolidateSmallGenStandaloneCount
 	}
 	if !out.Force && out.MinExpectedReclaimBytes == 0 && out.MinExpectedReclaimRatioPPM == 0 && out.MinReclaimPerByteCopiedPPM == 0 {
 		out.MinReclaimPerByteCopiedPPM = leafGenerationPackDefaultMinReclaimPerByteCopiedPPM
@@ -2190,6 +2203,7 @@ func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafG
 	out.CandidateBytesDead = 0
 	out.CandidateBytesToCopy = 0
 	out.CandidateLivePages = 0
+	out.ConsolidationCandidates = 0
 	for _, gen := range plan.Candidates {
 		if _, ignored := ignoredGenerationIDs[gen.GenerationID]; ignored {
 			continue
@@ -2201,6 +2215,11 @@ func compactStorageFilterIgnoredLeafPackPlan(plan LeafGenerationPlan, opts LeafG
 		out.CandidateBytesDead += gen.BytesDead
 		out.CandidateBytesToCopy += gen.BytesToCopy
 		out.CandidateLivePages += gen.LivePages
+		if gen.BytesDead == 0 && opts.consolidateSmallGenerationMaxBytes > 0 &&
+			gen.BytesTotal >= opts.consolidateSmallGenerationMinBytes &&
+			gen.BytesTotal <= opts.consolidateSmallGenerationMaxBytes {
+			out.ConsolidationCandidates++
+		}
 	}
 	out.ExpectedReclaimBytes = out.CandidateBytesDead
 	out.ExpectedReclaimRatioPPM = ratioPPM(out.CandidateBytesDead, out.CandidateBytesTotal)
