@@ -3441,10 +3441,10 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 	return nil
 }
 
-// isInfallibleRadixHavingExpr reports whether e is guaranteed not to return an
+// isInfallibleRadixExpr reports whether e is guaranteed not to return an
 // evaluation error, allowing Top-K threshold pruning to skip entries before
-// evaluating HAVING.
-func isInfallibleRadixHavingExpr(e *CompiledExpr) bool {
+// evaluating HAVING and secondary ORDER BY expressions.
+func isInfallibleRadixExpr(e *CompiledExpr) bool {
 	if e == nil {
 		return true
 	}
@@ -3456,7 +3456,7 @@ func isInfallibleRadixHavingExpr(e *CompiledExpr) bool {
 	case ExprUnary:
 		switch e.unOp {
 		case OpNot, OpIsNull, OpIsNotNull:
-			return isInfallibleRadixHavingExpr(e.child)
+			return isInfallibleRadixExpr(e.child)
 		default:
 			return false
 		}
@@ -3465,7 +3465,7 @@ func isInfallibleRadixHavingExpr(e *CompiledExpr) bool {
 		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,
 			OpIsDistinctFrom, OpIsNotDistinctFrom,
 			OpAnd, OpOr:
-			return isInfallibleRadixHavingExpr(e.left) && isInfallibleRadixHavingExpr(e.right)
+			return isInfallibleRadixExpr(e.left) && isInfallibleRadixExpr(e.right)
 		default:
 			return false
 		}
@@ -3590,14 +3590,17 @@ func (c *radixPhase2Collector) harvestTable(
 		)
 		numAggs := len(tbl.plan.aggs)
 		numKeys := len(tbl.plan.origKeyRole)
+		allOrderInfallible := len(cp.orderBy) > 0
 		for oi := range cp.orderBy {
 			oe := cp.orderBy[oi].expr
+			if !isInfallibleRadixExpr(oe) {
+				allOrderInfallible = false
+			}
 			if oe == nil || oe.kind != ExprFieldRef || len(oe.subPath) != 0 || oe.slotIdx < 0 || oe.slotIdx >= numCols {
 				allDirectOrder = false
-				break
 			}
 		}
-		if len(cp.orderBy) > 0 && isInfallibleRadixHavingExpr(cp.havingExpr) {
+		if allOrderInfallible && isInfallibleRadixExpr(cp.havingExpr) {
 			ob0 := cp.orderBy[0]
 			ob0Desc = ob0.desc
 			ob0NullsLast = ob0.nullsLast

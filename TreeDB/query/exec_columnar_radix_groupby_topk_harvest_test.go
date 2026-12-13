@@ -529,6 +529,57 @@ func TestColumnarRadixGroupBy_TopKHarvest_FallibleHavingStillErrors(t *testing.T
 	}
 }
 
+func TestColumnarRadixGroupBy_TopKHarvest_FallibleSecondaryOrderByStillErrors(t *testing.T) {
+	// Ensure fast-pruning on orderBy[0] does NOT skip a fallible secondary
+	// ORDER BY expression (e.g. division/modulo by zero on a pruned group).
+	rows := make([]map[string]any, 0, 64)
+	rows = append(rows, map[string]any{
+		"UserID":    int64(0),
+		"IsRefresh": int64(1),
+	})
+	for i := 1; i < 64; i++ {
+		rows = append(rows, map[string]any{
+			"UserID":    int64(i),
+			"IsRefresh": int64(0),
+		})
+	}
+	fx := openCB4TestFixture(t, rows)
+	defer fx.close()
+
+	plan := QueryPlan{
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "u", Expr: Field("UserID")}},
+			Aggs: []AggSpec{
+				{Name: "s", Op: AggSum, Expr: Field("IsRefresh")},
+			},
+		},
+		OrderBy: []OrderBySpec{
+			{Expr: Field("u"), Desc: false},
+			{Expr: Call("MOD", Lit(Int64Value(1)), Field("s")), Desc: false},
+		},
+		Limit: 1,
+	}
+	cp, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	_, execErr := cp.Execute(context.Background())
+	radixTestHooks.Store(&radixSpillTestHooks{forceDisable: true})
+	cpBase, err := Compile(fx.colCol, fx.mgr, plan, QueryOptions{Workers: 4, NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		radixTestHooks.Store(nil)
+		t.Fatalf("Compile base: %v", err)
+	}
+	_, baseErr := cpBase.Execute(context.Background())
+	radixTestHooks.Store(nil)
+	if (execErr == nil) != (baseErr == nil) {
+		t.Fatalf("secondary ORDER BY error parity mismatch: radixErr=%v baseErr=%v", execErr, baseErr)
+	}
+	if execErr == nil {
+		t.Fatalf("expected error from fallible secondary ORDER BY MOD(1, 0), got nil")
+	}
+}
+
 func BenchmarkRadixPhase2HarvestTopK(b *testing.B) {
 	const (
 		numParts   = 16
