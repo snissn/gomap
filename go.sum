@@ -125,6 +125,8 @@ github.com/glycerine/yogadb v0.23.0 h1:ZqgAfnaPpjykV8f4SUgTO9aFruGzGS4BWoQltaHmF
 github.com/glycerine/yogadb v0.23.0/go.mod h1:GaQMthvdIxg0nikEcpFgwOC/v9VvngDI9CXZuk1sHOY=
 github.com/glycerine/yogadb v0.24.0 h1:LeGGVzbwuwqykudvxhh3v5aJdkOy48qGN5FbfL2V9hQ=
 github.com/glycerine/yogadb v0.24.0/go.mod h1:GaQMthvdIxg0nikEcpFgwOC/v9VvngDI9CXZuk1sHOY=
+github.com/glycerine/yogadb v0.24.1 h1:Ep5q4uXUOfFPWQ29cqwYk2kzWUEc9mkOxYev+IWsLaQ=
+github.com/glycerine/yogadb v0.24.1/go.mod h1:GaQMthvdIxg0nikEcpFgwOC/v9VvngDI9CXZuk1sHOY=
 github.com/go-errors/errors v1.5.1 h1:ZwEMSLRCapFLflTpT7NKaAc7ukJ8ZPEjzlxt8rPN8bk=
 github.com/go-errors/errors v1.5.1/go.mod h1:sIVyrIiJhuEF+Pj9Ebtd6P/rEYROXFi3BopGUQ5a5Og=
 github.com/go-kit/kit v0.8.0/go.mod h1:xBxKIO96dXMWWy0MnWVtmwkA9/13aqxPnvrjFYMA2as=
