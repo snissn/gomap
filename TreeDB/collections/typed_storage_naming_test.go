@@ -872,7 +872,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/command_wal_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 9, occurrences: 11},
 	{path: "TreeDB/collections/column_physical_sortkey_pruning.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 7},
 	{path: "TreeDB/collections/column_physical_sortkey_pruning_1949_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},
-	{path: "TreeDB/collections/column_block_cache_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 24, occurrences: 24},
+	{path: "TreeDB/collections/column_block_cache_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 30, occurrences: 30},
 	{path: "TreeDB/collections/column_projected_scan.go", classification: typedStorageLegacyCompatibility, matchingLines: 14, occurrences: 15},
 	{path: "TreeDB/collections/column_zone_meta.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 13},
 	{path: "TreeDB/collections/column_per_col_dict_v2_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 12, occurrences: 12},

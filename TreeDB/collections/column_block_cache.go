@@ -19,6 +19,9 @@ const (
 
 	columnBlockCacheEntryOverheadBytes int64 = 128
 	columnBlockCacheMapEntryBytes      int64 = 48
+
+	columnBlockCacheNoIdx             int32 = -1
+	columnBlockCacheInternPruneThresh int32 = 4096
 )
 
 const (
@@ -73,48 +76,169 @@ func columnBlockDictModeMask(mode typedColumnAdapterDictionaryMode) uint8 {
 	return mask
 }
 
-type columnBlockCacheKey struct {
-	part       columnBlockPartKey
-	colName    string
-	kind       columnBlockCacheKind
-	dictMode   uint8
-	granuleIdx int32
+// columnBlockStringInterner maps small cardinality metadata strings (rootDir,
+// namespace, column name) to dense monotonic uint32 IDs so cache keys and shard
+// index maps remain 100% pointer-free (noscan for Go's GC). Reads are lock-free
+// and unreferenced strings are reclaimed on invalidation, Clear, and eviction
+// pruning.
+type columnBlockStringInterner struct {
+	mu     sync.Mutex
+	m      atomic.Pointer[map[string]uint32]
+	count  atomic.Int32
+	nextID uint32 // guarded by mu; monotonic, 0 is reserved (invalid)
 }
 
-func hashColumnBlockCacheKey(k columnBlockCacheKey) uint64 {
-	const (
-		offset64 uint64 = 14695981039346656037
-		prime64  uint64 = 1099511628211
-	)
-	h := offset64
-	mixByte := func(b byte) {
-		h ^= uint64(b)
-		h *= prime64
+func (in *columnBlockStringInterner) len() int {
+	return int(in.count.Load())
+}
+
+func (in *columnBlockStringInterner) lookup(s string) (uint32, bool) {
+	cur := in.m.Load()
+	if cur == nil {
+		return 0, false
 	}
-	mixUint64 := func(v uint64) {
-		for i := 0; i < 8; i++ {
-			h ^= v & 0xff
-			h *= prime64
-			v >>= 8
+	id, ok := (*cur)[s]
+	return id, ok
+}
+
+func (in *columnBlockStringInterner) intern(s string) uint32 {
+	if cur := in.m.Load(); cur != nil {
+		if id, ok := (*cur)[s]; ok {
+			return id
 		}
 	}
-	mixString := func(s string) {
-		for i := 0; i < len(s); i++ {
-			h ^= uint64(s[i])
-			h *= prime64
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	cur := in.m.Load()
+	if cur != nil {
+		if id, ok := (*cur)[s]; ok {
+			return id
 		}
-		mixByte(0xff)
 	}
-	mixString(k.part.rootDir)
-	mixString(k.part.namespace)
-	mixUint64(uint64(k.part.fileID))
-	mixUint64(uint64(k.part.offset))
-	mixUint64(uint64(k.part.length))
-	mixUint64(uint64(k.part.verifiedChecksum))
-	mixString(k.colName)
-	mixByte(byte(k.kind))
-	mixByte(k.dictMode)
-	mixUint64(uint64(uint32(k.granuleIdx)))
+	n := 0
+	if cur != nil {
+		n = len(*cur)
+	}
+	next := make(map[string]uint32, n+1)
+	if cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	in.nextID++
+	if in.nextID == 0 {
+		in.nextID = 1
+	}
+	owned := strings.Clone(s)
+	id := in.nextID
+	next[owned] = id
+	in.m.Store(&next)
+	in.count.Store(int32(len(next)))
+	return id
+}
+
+func (in *columnBlockStringInterner) delete(s string, expectedID uint32) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	cur := in.m.Load()
+	if cur == nil {
+		return
+	}
+	id, ok := (*cur)[s]
+	if !ok || id != expectedID {
+		return
+	}
+	if len(*cur) == 1 {
+		in.m.Store(nil)
+		in.count.Store(0)
+		return
+	}
+	next := make(map[string]uint32, len(*cur)-1)
+	for k, v := range *cur {
+		if k != s {
+			next[k] = v
+		}
+	}
+	in.m.Store(&next)
+	in.count.Store(int32(len(next)))
+}
+
+func (in *columnBlockStringInterner) clear() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	in.m.Store(nil)
+	in.count.Store(0)
+}
+
+func (in *columnBlockStringInterner) prune(inUse map[uint32]struct{}) {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	cur := in.m.Load()
+	if cur == nil || len(*cur) == 0 {
+		return
+	}
+	kept := 0
+	for _, id := range *cur {
+		if _, ok := inUse[id]; ok {
+			kept++
+		}
+	}
+	if kept == len(*cur) {
+		return
+	}
+	if kept == 0 {
+		in.m.Store(nil)
+		in.count.Store(0)
+		return
+	}
+	next := make(map[string]uint32, kept)
+	for k, id := range *cur {
+		if _, ok := inUse[id]; ok {
+			next[k] = id
+		}
+	}
+	in.m.Store(&next)
+	in.count.Store(int32(len(next)))
+}
+
+// columnBlockCompactPartKey is a pointer-free representation of
+// columnBlockPartKey using interned rootID and namespaceID.
+type columnBlockCompactPartKey struct {
+	rootID           uint32
+	namespaceID      uint32
+	fileID           uint32
+	verifiedChecksum uint32
+	offset           int64
+	length           int64
+}
+
+// columnBlockCompactKey is a 100% pointer-free cache key so Go allocates
+// shard maps (map[columnBlockCompactKey]int32) and arena slot slices in
+// noscan spans that the GC never traverses.
+type columnBlockCompactKey struct {
+	part       columnBlockCompactPartKey
+	colID      uint32
+	granuleIdx int32
+	kind       columnBlockCacheKind
+	dictMode   uint8
+}
+
+func hashColumnBlockCompactKey(k columnBlockCompactKey) uint64 {
+	h := uint64(k.part.rootID)<<32 | uint64(k.part.namespaceID)
+	h ^= uint64(k.part.fileID)<<32 | uint64(k.part.verifiedChecksum)
+	h *= 0x9e3779b97f4a7c15
+	h ^= uint64(k.part.offset)
+	h *= 0xbf58476d1ce4e5b9
+	h ^= uint64(k.part.length)
+	h *= 0x94d049bb133111eb
+	h ^= uint64(k.colID)<<32 | uint64(uint32(k.granuleIdx))
+	h *= 0x9e3779b97f4a7c15
+	h ^= uint64(k.kind)<<8 | uint64(k.dictMode)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
 	return h
 }
 
@@ -122,17 +246,16 @@ func hashColumnBlockCacheKey(k columnBlockCacheKey) uint64 {
 // dictionary representations for a verified typed_column_part. Callers must
 // never mutate any returned slice or map.
 //
-// For dictionaries whose total string bytes fit in uint32 (<= 4 GiB), entries
-// are stored in pointer-free flat form (dictArena + dictOffsets) so Go GC
-// does not scan per-entry string/slice headers and ~2-3x more dictionaries fit
-// within the same byte budget.
+// Dictionary values are ALWAYS stored in pointer-free flat form
+// (dictArena + dictOffsets, or dictOffsets64 when totalBytes > 4 GiB) with
+// zero []string headers so Go's GC never scans per-entry string headers.
 type columnBlockCachedDict struct {
-	dictArena    []byte
-	dictOffsets  []uint32 // len == N+1 when flat; entry i is dictArena[dictOffsets[i]:dictOffsets[i+1]]
-	valuesByCode []string // fallback only when totalBytes > math.MaxUint32
-	forward      map[string]int64
-	reverse      map[int64]string
-	approxBytes  int64
+	dictArena     []byte
+	dictOffsets   []uint32 // len == N+1 when flat and totalBytes <= MaxUint32
+	dictOffsets64 []uint64 // len == N+1 when flat and totalBytes > MaxUint32
+	forward       map[string]int64
+	reverse       map[int64]string
+	approxBytes   int64
 }
 
 func (d *columnBlockCachedDict) count() int {
@@ -142,7 +265,10 @@ func (d *columnBlockCachedDict) count() int {
 	if len(d.dictOffsets) > 1 {
 		return len(d.dictOffsets) - 1
 	}
-	return len(d.valuesByCode)
+	if len(d.dictOffsets64) > 1 {
+		return len(d.dictOffsets64) - 1
+	}
+	return 0
 }
 
 func (d *columnBlockCachedDict) valueAt(code int) (string, bool) {
@@ -159,8 +285,15 @@ func (d *columnBlockCachedDict) valueAt(code int) (string, bool) {
 		}
 		return unsafe.String(&d.dictArena[start], int(end-start)), true
 	}
-	if code < len(d.valuesByCode) {
-		return d.valuesByCode[code], true
+	if len(d.dictOffsets64) > 1 {
+		if code >= len(d.dictOffsets64)-1 {
+			return "", false
+		}
+		start, end := d.dictOffsets64[code], d.dictOffsets64[code+1]
+		if start == end {
+			return "", true
+		}
+		return unsafe.String(&d.dictArena[start], int(end-start)), true
 	}
 	return "", false
 }
@@ -179,16 +312,20 @@ func (d *columnBlockCachedDict) bytesAt(code int) ([]byte, bool) {
 		}
 		return d.dictArena[start:end:end], true
 	}
-	if code < len(d.valuesByCode) {
-		if s := d.valuesByCode[code]; len(s) > 0 {
-			return []byte(s), true
+	if len(d.dictOffsets64) > 1 {
+		if code >= len(d.dictOffsets64)-1 {
+			return nil, false
 		}
-		return nil, true
+		start, end := d.dictOffsets64[code], d.dictOffsets64[code+1]
+		if start == end {
+			return nil, true
+		}
+		return d.dictArena[start:end:end], true
 	}
 	return nil, false
 }
 
-// materializeProjectedSlices fills worker-local reusable dict and dictBytes
+// materializeProjectedSlices fills worker-local reusable []string and [][]byte
 // slices from the cached flat arena without copying any string bytes.
 func (d *columnBlockCachedDict) materializeProjectedSlices(
 	prevDict []string,
@@ -212,9 +349,14 @@ func (d *columnBlockCachedDict) materializeProjectedSlices(
 			dictBytes = dictBytes[:n]
 		}
 		arena := d.dictArena
-		offsets := d.dictOffsets
-		for code := 0; code < n; code++ {
-			start := offsets[code]
+		if len(arena) == 0 {
+			clear(dict)
+			clear(dictBytes)
+			return dict, dictBytes, arena, d.dictOffsets
+		}
+		offsets := d.dictOffsets[:n+1]
+		start := offsets[0]
+		for code := range dictBytes {
 			end := offsets[code+1]
 			if start < end {
 				dictBytes[code] = arena[start:end:end]
@@ -223,34 +365,110 @@ func (d *columnBlockCachedDict) materializeProjectedSlices(
 				dictBytes[code] = nil
 				dict[code] = ""
 			}
+			start = end
 		}
-		return dict, dictBytes, arena, offsets
+		return dict, dictBytes, arena, d.dictOffsets
 	}
-	if n := len(d.valuesByCode); n > 0 {
+	if len(d.dictOffsets64) > 1 {
+		n := len(d.dictOffsets64) - 1
 		dict := prevDict
 		if cap(dict) < n {
 			dict = make([]string, n)
 		} else {
 			dict = dict[:n]
 		}
-		copy(dict, d.valuesByCode)
 		dictBytes := prevDictBytes
 		if cap(dictBytes) < n {
 			dictBytes = make([][]byte, n)
 		} else {
 			dictBytes = dictBytes[:n]
 		}
-		for code, s := range dict {
-			if len(s) > 0 {
-				b := []byte(s)
-				dictBytes[code] = b[:len(b):len(b)]
+		arena := d.dictArena
+		if len(arena) == 0 {
+			clear(dict)
+			clear(dictBytes)
+			return dict, dictBytes, arena, nil
+		}
+		offsets := d.dictOffsets64[:n+1]
+		start := offsets[0]
+		for code := range dictBytes {
+			end := offsets[code+1]
+			if start < end {
+				dictBytes[code] = arena[start:end:end]
+				dict[code] = unsafe.String(&arena[start], int(end-start))
+			} else {
+				dictBytes[code] = nil
+				dict[code] = ""
+			}
+			start = end
+		}
+		return dict, dictBytes, arena, nil
+	}
+	return nil, nil, nil, nil
+}
+
+// materializeProjectedBytesSlice fills a worker-local reusable [][]byte slice
+// from the cached flat arena without copying string bytes and without
+// materializing a redundant []string slice.
+func (d *columnBlockCachedDict) materializeProjectedBytesSlice(
+	prevDictBytes [][]byte,
+) ([][]byte, []byte, []uint32) {
+	if d == nil {
+		return nil, nil, nil
+	}
+	if len(d.dictOffsets) > 1 {
+		n := len(d.dictOffsets) - 1
+		dictBytes := prevDictBytes
+		if cap(dictBytes) < n {
+			dictBytes = make([][]byte, n)
+		} else {
+			dictBytes = dictBytes[:n]
+		}
+		arena := d.dictArena
+		if len(arena) == 0 {
+			clear(dictBytes)
+			return dictBytes, arena, d.dictOffsets
+		}
+		offsets := d.dictOffsets[:n+1]
+		start := offsets[0]
+		for code := range dictBytes {
+			end := offsets[code+1]
+			if start < end {
+				dictBytes[code] = arena[start:end:end]
 			} else {
 				dictBytes[code] = nil
 			}
+			start = end
 		}
-		return dict, dictBytes, nil, nil
+		return dictBytes, arena, d.dictOffsets
 	}
-	return nil, nil, nil, nil
+	if len(d.dictOffsets64) > 1 {
+		n := len(d.dictOffsets64) - 1
+		dictBytes := prevDictBytes
+		if cap(dictBytes) < n {
+			dictBytes = make([][]byte, n)
+		} else {
+			dictBytes = dictBytes[:n]
+		}
+		arena := d.dictArena
+		if len(arena) == 0 {
+			clear(dictBytes)
+			return dictBytes, arena, nil
+		}
+		offsets := d.dictOffsets64[:n+1]
+		start := offsets[0]
+		for code := range dictBytes {
+			end := offsets[code+1]
+			if start < end {
+				dictBytes[code] = arena[start:end:end]
+			} else {
+				dictBytes[code] = nil
+			}
+			start = end
+		}
+		return dictBytes, arena, nil
+	}
+	return nil, nil, nil
 }
 
 // buildForwardMap constructs a forward lookup map directly from the cached
@@ -270,19 +488,33 @@ func (d *columnBlockCachedDict) buildForwardMap() map[string]int64 {
 	fwd := make(map[string]int64, n)
 	if len(d.dictOffsets) > 1 {
 		arena := d.dictArena
-		offsets := d.dictOffsets
+		offsets := d.dictOffsets[:n+1]
+		start := offsets[0]
 		for i := 0; i < n; i++ {
-			start, end := offsets[i], offsets[i+1]
+			end := offsets[i+1]
 			var s string
 			if start < end {
 				s = unsafe.String(&arena[start], int(end-start))
 			}
 			fwd[s] = int64(i)
+			start = end
 		}
 		return fwd
 	}
-	for i, s := range d.valuesByCode {
-		fwd[s] = int64(i)
+	if len(d.dictOffsets64) > 1 {
+		arena := d.dictArena
+		offsets := d.dictOffsets64[:n+1]
+		start := offsets[0]
+		for i := 0; i < n; i++ {
+			end := offsets[i+1]
+			var s string
+			if start < end {
+				s = unsafe.String(&arena[start], int(end-start))
+			}
+			fwd[s] = int64(i)
+			start = end
+		}
+		return fwd
 	}
 	return fwd
 }
@@ -314,16 +546,96 @@ func newColumnBlockCachedDictFromFlat(
 	} else if len(fallbackValuesByCode) > 0 {
 		hasByCode = true
 		n := len(fallbackValuesByCode)
-		vals := make([]string, n)
-		copy(vals, fallbackValuesByCode)
-		d.valuesByCode = vals[:n:n]
-		totalBytes := 0
-		for _, s := range vals {
-			totalBytes += len(s)
+		var totalBytes uint64
+		for _, s := range fallbackValuesByCode {
+			totalBytes += uint64(len(s))
 		}
-		approx += int64(n)*16 + int64(totalBytes)
+		var flatArena []byte
+		if totalBytes > 0 {
+			flatArena = make([]byte, totalBytes)
+		}
+		if totalBytes <= math.MaxUint32 {
+			flatOffsets := make([]uint32, n+1)
+			var pos uint64
+			for code, s := range fallbackValuesByCode {
+				flatOffsets[code] = uint32(pos)
+				if len(s) > 0 {
+					copy(flatArena[pos:pos+uint64(len(s))], s)
+					pos += uint64(len(s))
+				}
+			}
+			flatOffsets[n] = uint32(pos)
+			if len(flatArena) > 0 {
+				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
+			}
+			d.dictOffsets = flatOffsets[:len(flatOffsets):len(flatOffsets)]
+			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
+		} else {
+			flatOffsets := make([]uint64, n+1)
+			var pos uint64
+			for code, s := range fallbackValuesByCode {
+				flatOffsets[code] = pos
+				if len(s) > 0 {
+					copy(flatArena[pos:pos+uint64(len(s))], s)
+					pos += uint64(len(s))
+				}
+			}
+			flatOffsets[n] = pos
+			if len(flatArena) > 0 {
+				d.dictArena = flatArena[:len(flatArena):len(flatArena)]
+			}
+			d.dictOffsets64 = flatOffsets[:len(flatOffsets):len(flatOffsets)]
+			approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
+		}
 	}
 
+	if len(forward) > 0 {
+		approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
+		if !hasByCode {
+			for k := range forward {
+				approx += int64(len(k))
+			}
+		}
+	}
+	if len(reverse) > 0 {
+		approx += int64(len(reverse)) * columnBlockCacheMapEntryBytes
+		if !hasByCode && len(forward) == 0 {
+			for _, v := range reverse {
+				approx += int64(len(v))
+			}
+		}
+	}
+	if approx < columnBlockCacheEntryOverheadBytes {
+		approx = columnBlockCacheEntryOverheadBytes
+	}
+	d.approxBytes = approx
+	return d
+}
+
+// newColumnBlockCachedDictFromExisting upgrades an existing cached flat dict
+// with a forward/reverse map while reusing its flat arena and offsets zero-copy.
+func newColumnBlockCachedDictFromExisting(
+	base *columnBlockCachedDict,
+	forward map[string]int64,
+	reverse map[int64]string,
+) *columnBlockCachedDict {
+	if base == nil {
+		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
+	}
+	if len(base.dictOffsets) > 1 {
+		return newColumnBlockCachedDictFromFlat(base.dictArena, base.dictOffsets, nil, forward, reverse)
+	}
+	d := &columnBlockCachedDict{
+		dictArena:     base.dictArena,
+		dictOffsets64: base.dictOffsets64,
+		forward:       forward,
+		reverse:       reverse,
+	}
+	approx := columnBlockCacheEntryOverheadBytes
+	hasByCode := len(d.dictOffsets64) > 1
+	if hasByCode {
+		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets64))*8
+	}
 	if len(forward) > 0 {
 		approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
 		if !hasByCode {
@@ -352,32 +664,7 @@ func newColumnBlockCachedDict(
 	forward map[string]int64,
 	reverse map[int64]string,
 ) *columnBlockCachedDict {
-	if len(valuesByCode) == 0 {
-		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
-	}
-	n := len(valuesByCode)
-	totalBytes := 0
-	for _, s := range valuesByCode {
-		totalBytes += len(s)
-	}
-	if totalBytes > math.MaxUint32 {
-		return newColumnBlockCachedDictFromFlat(nil, nil, valuesByCode, forward, reverse)
-	}
-	var arena []byte
-	if totalBytes > 0 {
-		arena = make([]byte, totalBytes)
-	}
-	offsets := make([]uint32, n+1)
-	pos := 0
-	for code, s := range valuesByCode {
-		offsets[code] = uint32(pos)
-		if len(s) > 0 {
-			copy(arena[pos:pos+len(s)], s)
-			pos += len(s)
-		}
-	}
-	offsets[n] = uint32(pos)
-	return newColumnBlockCachedDictFromFlat(arena, offsets, nil, forward, reverse)
+	return newColumnBlockCachedDictFromFlat(nil, nil, valuesByCode, forward, reverse)
 }
 
 // columnBlockCachedGranule holds immutable, strictly read-only decoded values
@@ -460,55 +747,104 @@ func newColumnBlockCachedBoolGranule(values []bool, valid, missing []bool) *colu
 	return g
 }
 
-type columnBlockCacheEntry struct {
-	key     columnBlockCacheKey
+// columnBlockCacheSlot is 100% pointer-free metadata for a single arena slot
+// forming an intrusive doubly-linked LRU list (or free list when !inUse).
+// Because it contains zero pointers, Go allocates the slots slice in a noscan
+// span and LRU updates emit zero GC write barriers.
+type columnBlockCacheSlot struct {
+	key   columnBlockCompactKey
+	bytes int64
+	prev  int32 // -1 = none
+	next  int32 // -1 = none (also free-list next when !inUse)
+	inUse bool
+}
+
+type columnBlockCachePayload struct {
 	dict    *columnBlockCachedDict
 	granule *columnBlockCachedGranule
-	bytes   int64
-	prev    *columnBlockCacheEntry
-	next    *columnBlockCacheEntry
 }
 
 type columnBlockCacheShard struct {
-	mu        sync.Mutex
-	entries   map[columnBlockCacheKey]*columnBlockCacheEntry
-	head      *columnBlockCacheEntry // MRU
-	tail      *columnBlockCacheEntry // LRU
-	usedBytes int64
+	mu            sync.Mutex
+	entries       map[columnBlockCompactKey]int32 // noscan map (0 pointers)
+	slots         []columnBlockCacheSlot          // noscan arena (0 pointers)
+	payloads      []columnBlockCachePayload       // parallel payload pointers (cleared on evict/free)
+	head          int32                           // MRU slot index, or -1
+	tail          int32                           // LRU slot index, or -1
+	freeHead      int32                           // free-list head slot index, or -1
+	usedBytes     int64
+	dictHits      uint64
+	dictMisses    uint64
+	granuleHits   uint64
+	granuleMisses uint64
+	_             [64]byte // prevent false sharing between adjacent shards
 }
 
-func (s *columnBlockCacheShard) pushFrontLocked(e *columnBlockCacheEntry) {
-	e.prev = nil
-	e.next = s.head
-	if s.head != nil {
-		s.head.prev = e
-	} else {
-		s.tail = e
+func (s *columnBlockCacheShard) allocSlotLocked() int32 {
+	if s.freeHead != columnBlockCacheNoIdx {
+		idx := s.freeHead
+		s.freeHead = s.slots[idx].next
+		s.slots[idx] = columnBlockCacheSlot{
+			prev:  columnBlockCacheNoIdx,
+			next:  columnBlockCacheNoIdx,
+			inUse: true,
+		}
+		return idx
 	}
-	s.head = e
+	idx := int32(len(s.slots))
+	s.slots = append(s.slots, columnBlockCacheSlot{
+		prev:  columnBlockCacheNoIdx,
+		next:  columnBlockCacheNoIdx,
+		inUse: true,
+	})
+	s.payloads = append(s.payloads, columnBlockCachePayload{})
+	return idx
 }
 
-func (s *columnBlockCacheShard) removeLocked(e *columnBlockCacheEntry) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		s.head = e.next
+func (s *columnBlockCacheShard) freeSlotLocked(idx int32) {
+	s.payloads[idx] = columnBlockCachePayload{}
+	s.slots[idx] = columnBlockCacheSlot{
+		prev:  columnBlockCacheNoIdx,
+		next:  s.freeHead,
+		inUse: false,
 	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		s.tail = e.prev
-	}
-	e.prev = nil
-	e.next = nil
+	s.freeHead = idx
 }
 
-func (s *columnBlockCacheShard) moveToFrontLocked(e *columnBlockCacheEntry) {
-	if s.head == e {
+func (s *columnBlockCacheShard) pushFrontLocked(idx int32) {
+	s.slots[idx].prev = columnBlockCacheNoIdx
+	s.slots[idx].next = s.head
+	if s.head != columnBlockCacheNoIdx {
+		s.slots[s.head].prev = idx
+	} else {
+		s.tail = idx
+	}
+	s.head = idx
+}
+
+func (s *columnBlockCacheShard) removeLocked(idx int32) {
+	prev := s.slots[idx].prev
+	next := s.slots[idx].next
+	if prev != columnBlockCacheNoIdx {
+		s.slots[prev].next = next
+	} else {
+		s.head = next
+	}
+	if next != columnBlockCacheNoIdx {
+		s.slots[next].prev = prev
+	} else {
+		s.tail = prev
+	}
+	s.slots[idx].prev = columnBlockCacheNoIdx
+	s.slots[idx].next = columnBlockCacheNoIdx
+}
+
+func (s *columnBlockCacheShard) moveToFrontLocked(idx int32) {
+	if s.head == idx {
 		return
 	}
-	s.removeLocked(e)
-	s.pushFrontLocked(e)
+	s.removeLocked(idx)
+	s.pushFrontLocked(idx)
 }
 
 type columnBlockCacheStats struct {
@@ -534,14 +870,16 @@ type columnBlockCache struct {
 	shardMask uint64
 	maxBytes  int64
 
+	roots       columnBlockStringInterner
+	namespaces  columnBlockStringInterner
+	cols        columnBlockStringInterner
+	pruneMu     sync.RWMutex
+	pruneNeeded atomic.Bool
+
 	usedBytes        atomic.Int64
 	evictHand        atomic.Uint64
 	closed           atomic.Bool
-	hits             atomic.Uint64
-	misses           atomic.Uint64
-	dictHits         atomic.Uint64
 	dictMisses       atomic.Uint64
-	granuleHits      atomic.Uint64
 	granuleMisses    atomic.Uint64
 	evictions        atomic.Uint64
 	invalidations    atomic.Uint64
@@ -594,7 +932,10 @@ func newColumnBlockCache(maxBytes int64) *columnBlockCache {
 	shardCount := columnBlockCacheShardCount(maxBytes)
 	shards := make([]columnBlockCacheShard, shardCount)
 	for i := range shards {
-		shards[i].entries = make(map[columnBlockCacheKey]*columnBlockCacheEntry)
+		shards[i].entries = make(map[columnBlockCompactKey]int32)
+		shards[i].head = columnBlockCacheNoIdx
+		shards[i].tail = columnBlockCacheNoIdx
+		shards[i].freeHead = columnBlockCacheNoIdx
 	}
 	return &columnBlockCache{
 		shards:    shards,
@@ -628,24 +969,61 @@ func (c *columnBlockCache) enabled() bool {
 	return c != nil && c.maxBytes > 0 && !c.closed.Load()
 }
 
-func (c *columnBlockCache) shardIndex(key columnBlockCacheKey) int {
+func (c *columnBlockCache) internPartKey(part columnBlockPartKey) columnBlockCompactPartKey {
+	return columnBlockCompactPartKey{
+		rootID:           c.roots.intern(part.rootDir),
+		namespaceID:      c.namespaces.intern(part.namespace),
+		fileID:           part.fileID,
+		verifiedChecksum: part.verifiedChecksum,
+		offset:           part.offset,
+		length:           part.length,
+	}
+}
+
+func (c *columnBlockCache) lookupPartKey(part columnBlockPartKey) (columnBlockCompactPartKey, bool) {
+	rootID, ok := c.roots.lookup(part.rootDir)
+	if !ok {
+		return columnBlockCompactPartKey{}, false
+	}
+	nsID, ok := c.namespaces.lookup(part.namespace)
+	if !ok {
+		return columnBlockCompactPartKey{}, false
+	}
+	return columnBlockCompactPartKey{
+		rootID:           rootID,
+		namespaceID:      nsID,
+		fileID:           part.fileID,
+		verifiedChecksum: part.verifiedChecksum,
+		offset:           part.offset,
+		length:           part.length,
+	}, true
+}
+
+func (c *columnBlockCache) internCol(colName string) uint32 {
+	return c.cols.intern(colName)
+}
+
+func (c *columnBlockCache) shardIndexCompact(key columnBlockCompactKey) int {
 	if len(c.shards) == 1 {
 		return 0
 	}
-	return int(hashColumnBlockCacheKey(key) & c.shardMask)
+	return int(hashColumnBlockCompactKey(key) & c.shardMask)
 }
 
-func (c *columnBlockCache) lookupDict(key columnBlockCacheKey) (*columnBlockCachedDict, bool) {
+func (c *columnBlockCache) lookupDictCompact(key columnBlockCompactKey, recordHit bool) (*columnBlockCachedDict, bool) {
 	if !c.enabled() {
 		return nil, false
 	}
-	shard := &c.shards[c.shardIndex(key)]
+	shard := &c.shards[c.shardIndexCompact(key)]
 	shard.mu.Lock()
-	e := shard.entries[key]
+	idx, ok := shard.entries[key]
 	var dict *columnBlockCachedDict
-	if e != nil {
-		shard.moveToFrontLocked(e)
-		dict = e.dict
+	if ok {
+		shard.moveToFrontLocked(idx)
+		dict = shard.payloads[idx].dict
+		if dict != nil && recordHit {
+			shard.dictHits++
+		}
 	}
 	shard.mu.Unlock()
 	if dict == nil {
@@ -654,38 +1032,55 @@ func (c *columnBlockCache) lookupDict(key columnBlockCacheKey) (*columnBlockCach
 	return dict, true
 }
 
-func (c *columnBlockCache) lookupGranule(key columnBlockCacheKey) (*columnBlockCachedGranule, bool) {
-	if !c.enabled() {
+func (c *columnBlockCache) getGranuleCompact(key columnBlockCompactKey) (*columnBlockCachedGranule, bool) {
+	if !c.enabled() || key.granuleIdx < 0 {
 		return nil, false
 	}
-	shard := &c.shards[c.shardIndex(key)]
+	shard := &c.shards[c.shardIndexCompact(key)]
 	shard.mu.Lock()
-	e := shard.entries[key]
-	var granule *columnBlockCachedGranule
-	if e != nil {
-		shard.moveToFrontLocked(e)
-		granule = e.granule
+	idx, ok := shard.entries[key]
+	if ok {
+		shard.moveToFrontLocked(idx)
+		granule := shard.payloads[idx].granule
+		if granule != nil {
+			shard.granuleHits++
+			shard.mu.Unlock()
+			return granule, true
+		}
 	}
+	shard.granuleMisses++
 	shard.mu.Unlock()
-	if granule == nil {
-		return nil, false
-	}
-	return granule, true
+	return nil, false
 }
 
 func (c *columnBlockCache) getDict(part columnBlockPartKey, colName string, mode uint8) (*columnBlockCachedDict, bool) {
 	if !c.enabled() || mode == 0 {
 		return nil, false
 	}
-	key := columnBlockCacheKey{
-		part:     part,
-		colName:  colName,
+	compactPart, ok := c.lookupPartKey(part)
+	if !ok {
+		c.dictMisses.Add(1)
+		return nil, false
+	}
+	colID, ok := c.cols.lookup(colName)
+	if !ok {
+		c.dictMisses.Add(1)
+		return nil, false
+	}
+	return c.getDictCompact(compactPart, colID, mode)
+}
+
+func (c *columnBlockCache) getDictCompact(compactPart columnBlockCompactPartKey, colID uint32, mode uint8) (*columnBlockCachedDict, bool) {
+	if !c.enabled() || mode == 0 {
+		return nil, false
+	}
+	key := columnBlockCompactKey{
+		part:     compactPart,
+		colID:    colID,
 		kind:     columnBlockCacheKindDict,
 		dictMode: mode,
 	}
-	if dict, ok := c.lookupDict(key); ok {
-		c.hits.Add(1)
-		c.dictHits.Add(1)
+	if dict, ok := c.lookupDictCompact(key, true); ok {
 		return dict, true
 	}
 	// If only ValuesByCode or only Forward was requested, reuse an already-cached
@@ -693,13 +1088,10 @@ func (c *columnBlockCache) getDict(part columnBlockPartKey, colName string, mode
 	if mode == columnBlockDictModeValuesByCode || mode == columnBlockDictModeForward {
 		supersetKey := key
 		supersetKey.dictMode = columnBlockDictModeValuesByCode | columnBlockDictModeForward
-		if dict, ok := c.lookupDict(supersetKey); ok {
-			c.hits.Add(1)
-			c.dictHits.Add(1)
+		if dict, ok := c.lookupDictCompact(supersetKey, true); ok {
 			return dict, true
 		}
 	}
-	c.misses.Add(1)
 	c.dictMisses.Add(1)
 	return nil, false
 }
@@ -711,63 +1103,103 @@ func (c *columnBlockCache) lookupDictFlatForUpgrade(part columnBlockPartKey, col
 	if !c.enabled() {
 		return nil, false
 	}
-	key := columnBlockCacheKey{
-		part:     part,
-		colName:  colName,
+	compactPart, ok := c.lookupPartKey(part)
+	if !ok {
+		return nil, false
+	}
+	colID, ok := c.cols.lookup(colName)
+	if !ok {
+		return nil, false
+	}
+	return c.lookupDictFlatForUpgradeCompact(compactPart, colID)
+}
+
+func (c *columnBlockCache) lookupDictFlatForUpgradeCompact(compactPart columnBlockCompactPartKey, colID uint32) (*columnBlockCachedDict, bool) {
+	if !c.enabled() {
+		return nil, false
+	}
+	key := columnBlockCompactKey{
+		part:     compactPart,
+		colID:    colID,
 		kind:     columnBlockCacheKindDict,
 		dictMode: columnBlockDictModeValuesByCode,
 	}
-	return c.lookupDict(key)
+	return c.lookupDictCompact(key, false)
 }
 
 func (c *columnBlockCache) putDict(part columnBlockPartKey, colName string, mode uint8, dict *columnBlockCachedDict) bool {
 	if !c.enabled() || dict == nil || mode == 0 {
 		return false
 	}
-	key := columnBlockCacheKey{
-		part:     part,
-		colName:  colName,
+	c.pruneMu.RLock()
+	ok := c.putDictCompact(c.internPartKey(part), c.internCol(colName), mode, dict)
+	c.pruneMu.RUnlock()
+	c.maybePruneUnusedInterners()
+	return ok
+}
+
+func (c *columnBlockCache) putDictCompact(compactPart columnBlockCompactPartKey, colID uint32, mode uint8, dict *columnBlockCachedDict) bool {
+	if !c.enabled() || dict == nil || mode == 0 {
+		return false
+	}
+	key := columnBlockCompactKey{
+		part:     compactPart,
+		colID:    colID,
 		kind:     columnBlockCacheKindDict,
 		dictMode: mode,
 	}
-	return c.putEntry(key, dict, nil, dict.approxBytes)
+	return c.putEntryCompact(key, dict, nil, dict.approxBytes)
 }
 
 func (c *columnBlockCache) getGranule(part columnBlockPartKey, colName string, granuleIdx int32) (*columnBlockCachedGranule, bool) {
 	if !c.enabled() || granuleIdx < 0 {
 		return nil, false
 	}
-	key := columnBlockCacheKey{
-		part:       part,
-		colName:    colName,
+	compactPart, ok := c.lookupPartKey(part)
+	if !ok {
+		c.granuleMisses.Add(1)
+		return nil, false
+	}
+	colID, ok := c.cols.lookup(colName)
+	if !ok {
+		c.granuleMisses.Add(1)
+		return nil, false
+	}
+	key := columnBlockCompactKey{
+		part:       compactPart,
+		colID:      colID,
 		kind:       columnBlockCacheKindGranule,
 		granuleIdx: granuleIdx,
 	}
-	if granule, ok := c.lookupGranule(key); ok {
-		c.hits.Add(1)
-		c.granuleHits.Add(1)
-		return granule, true
-	}
-	c.misses.Add(1)
-	c.granuleMisses.Add(1)
-	return nil, false
+	return c.getGranuleCompact(key)
 }
 
 func (c *columnBlockCache) putGranule(part columnBlockPartKey, colName string, granuleIdx int32, granule *columnBlockCachedGranule) bool {
 	if !c.enabled() || granule == nil || granuleIdx < 0 {
 		return false
 	}
-	key := columnBlockCacheKey{
-		part:       part,
-		colName:    colName,
+	c.pruneMu.RLock()
+	key := columnBlockCompactKey{
+		part:       c.internPartKey(part),
+		colID:      c.internCol(colName),
 		kind:       columnBlockCacheKindGranule,
 		granuleIdx: granuleIdx,
 	}
-	return c.putEntry(key, nil, granule, granule.approxBytes)
+	ok := c.putGranuleCompact(key, granule)
+	c.pruneMu.RUnlock()
+	c.maybePruneUnusedInterners()
+	return ok
 }
 
-func (c *columnBlockCache) putEntry(
-	key columnBlockCacheKey,
+func (c *columnBlockCache) putGranuleCompact(key columnBlockCompactKey, granule *columnBlockCachedGranule) bool {
+	if !c.enabled() || granule == nil || key.granuleIdx < 0 {
+		return false
+	}
+	return c.putEntryCompact(key, nil, granule, granule.approxBytes)
+}
+
+func (c *columnBlockCache) putEntryCompact(
+	key columnBlockCompactKey,
 	dict *columnBlockCachedDict,
 	granule *columnBlockCachedGranule,
 	entryBytes int64,
@@ -780,7 +1212,7 @@ func (c *columnBlockCache) putEntry(
 		return false
 	}
 
-	targetIdx := c.shardIndex(key)
+	targetIdx := c.shardIndexCompact(key)
 	target := &c.shards[targetIdx]
 
 	// Fast path: key already exists and fits within its existing byte slot.
@@ -789,23 +1221,24 @@ func (c *columnBlockCache) putEntry(
 		target.mu.Unlock()
 		return false
 	}
-	if existing := target.entries[key]; existing != nil {
-		if entryBytes <= existing.bytes {
-			delta := entryBytes - existing.bytes
-			existing.dict = dict
-			existing.granule = granule
-			existing.bytes = entryBytes
+	if idx, exists := target.entries[key]; exists {
+		oldBytes := target.slots[idx].bytes
+		if entryBytes <= oldBytes {
+			delta := entryBytes - oldBytes
+			target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
+			target.slots[idx].bytes = entryBytes
 			target.usedBytes += delta
 			c.usedBytes.Add(delta)
-			target.moveToFrontLocked(existing)
+			target.moveToFrontLocked(idx)
 			target.mu.Unlock()
 			return true
 		}
 		// Remove old smaller entry before reserving space for the larger one.
-		target.removeLocked(existing)
+		target.removeLocked(idx)
 		delete(target.entries, key)
-		target.usedBytes -= existing.bytes
-		c.usedBytes.Add(-existing.bytes)
+		target.freeSlotLocked(idx)
+		target.usedBytes -= oldBytes
+		c.usedBytes.Add(-oldBytes)
 	}
 	target.mu.Unlock()
 
@@ -819,27 +1252,24 @@ func (c *columnBlockCache) putEntry(
 		c.usedBytes.Add(-entryBytes)
 		return false
 	}
-	if existing := target.entries[key]; existing != nil {
+	if idx, exists := target.entries[key]; exists {
 		// Another goroutine inserted the same key concurrently.
-		oldBytes := existing.bytes
-		existing.dict = dict
-		existing.granule = granule
-		existing.bytes = entryBytes
+		oldBytes := target.slots[idx].bytes
+		target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
+		target.slots[idx].bytes = entryBytes
 		target.usedBytes += entryBytes - oldBytes
 		// entryBytes was already added by reserveBytes; release oldBytes.
 		c.usedBytes.Add(-oldBytes)
-		target.moveToFrontLocked(existing)
+		target.moveToFrontLocked(idx)
 		target.mu.Unlock()
 		return true
 	}
-	e := &columnBlockCacheEntry{
-		key:     key,
-		dict:    dict,
-		granule: granule,
-		bytes:   entryBytes,
-	}
-	target.pushFrontLocked(e)
-	target.entries[key] = e
+	idx := target.allocSlotLocked()
+	target.slots[idx].key = key
+	target.slots[idx].bytes = entryBytes
+	target.payloads[idx] = columnBlockCachePayload{dict: dict, granule: granule}
+	target.pushFrontLocked(idx)
+	target.entries[key] = idx
 	target.usedBytes += entryBytes
 	target.mu.Unlock()
 	return true
@@ -887,12 +1317,15 @@ func (c *columnBlockCache) evictBytes(targetBytes int64, preferredShard int) int
 		shard.mu.Lock()
 		var shardFreed int64
 		var shardEvicts uint64
-		for shard.tail != nil && totalFreed+shardFreed < targetBytes {
-			victim := shard.tail
-			shard.removeLocked(victim)
-			delete(shard.entries, victim.key)
-			shard.usedBytes -= victim.bytes
-			shardFreed += victim.bytes
+		for shard.tail != columnBlockCacheNoIdx && totalFreed+shardFreed < targetBytes {
+			victimIdx := shard.tail
+			victimKey := shard.slots[victimIdx].key
+			victimBytes := shard.slots[victimIdx].bytes
+			shard.removeLocked(victimIdx)
+			delete(shard.entries, victimKey)
+			shard.freeSlotLocked(victimIdx)
+			shard.usedBytes -= victimBytes
+			shardFreed += victimBytes
 			shardEvicts++
 		}
 		shard.mu.Unlock()
@@ -902,16 +1335,68 @@ func (c *columnBlockCache) evictBytes(targetBytes int64, preferredShard int) int
 			totalFreed += shardFreed
 		}
 	}
+	if totalFreed > 0 && (c.roots.count.Load() > columnBlockCacheInternPruneThresh ||
+		c.namespaces.count.Load() > columnBlockCacheInternPruneThresh ||
+		c.cols.count.Load() > columnBlockCacheInternPruneThresh) {
+		c.pruneNeeded.Store(true)
+	}
 	return totalFreed
+}
+
+// maybePruneUnusedInterners opportunistically prunes unreferenced interned
+// metadata strings once no goroutine holds in-flight interned IDs for a
+// pending insertion.
+func (c *columnBlockCache) maybePruneUnusedInterners() {
+	if c == nil || !c.pruneNeeded.Load() {
+		return
+	}
+	if !c.pruneMu.TryLock() {
+		return
+	}
+	c.pruneNeeded.Store(false)
+	c.pruneUnusedInterners()
+	c.pruneMu.Unlock()
+}
+
+// pruneUnusedInterners removes interned metadata strings that are no longer
+// referenced by any active cache entry across all shards. Monotonic IDs ensure
+// newly interned strings never alias any historical ID.
+func (c *columnBlockCache) pruneUnusedInterners() {
+	if c == nil {
+		return
+	}
+	activeRoots := make(map[uint32]struct{})
+	activeNamespaces := make(map[uint32]struct{})
+	activeCols := make(map[uint32]struct{})
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.mu.Lock()
+		for k := range shard.entries {
+			activeRoots[k.part.rootID] = struct{}{}
+			activeNamespaces[k.part.namespaceID] = struct{}{}
+			activeCols[k.colID] = struct{}{}
+		}
+		shard.mu.Unlock()
+	}
+	c.roots.prune(activeRoots)
+	c.namespaces.prune(activeNamespaces)
+	c.cols.prune(activeCols)
 }
 
 func (c *columnBlockCache) InvalidateSegment(rootDir, namespace string, fileID uint32) int {
 	if c == nil || rootDir == "" || namespace == "" || fileID == 0 {
 		return 0
 	}
-	cleanRoot := filepath.Clean(rootDir)
-	return c.invalidateMatching(func(k columnBlockCacheKey) bool {
-		return k.part.rootDir == cleanRoot && k.part.namespace == namespace && k.part.fileID == fileID
+	rootID, ok := c.roots.lookup(filepath.Clean(rootDir))
+	if !ok {
+		return 0
+	}
+	nsID, ok := c.namespaces.lookup(namespace)
+	if !ok {
+		return 0
+	}
+	return c.invalidateMatching(func(k columnBlockCompactKey) bool {
+		return k.part.rootID == rootID && k.part.namespaceID == nsID && k.part.fileID == fileID
 	})
 }
 
@@ -919,10 +1404,28 @@ func (c *columnBlockCache) InvalidateNamespace(rootDir, namespace string) int {
 	if c == nil || rootDir == "" || namespace == "" {
 		return 0
 	}
-	cleanRoot := filepath.Clean(rootDir)
-	return c.invalidateMatching(func(k columnBlockCacheKey) bool {
-		return k.part.rootDir == cleanRoot && k.part.namespace == namespace
+	rootID, ok := c.roots.lookup(filepath.Clean(rootDir))
+	if !ok {
+		return 0
+	}
+	nsID, ok := c.namespaces.lookup(namespace)
+	if !ok {
+		return 0
+	}
+	nsStillUsed := false
+	removed := c.invalidateMatching(func(k columnBlockCompactKey) bool {
+		if k.part.rootID == rootID && k.part.namespaceID == nsID {
+			return true
+		}
+		if k.part.namespaceID == nsID {
+			nsStillUsed = true
+		}
+		return false
 	})
+	if !nsStillUsed {
+		c.namespaces.delete(namespace, nsID)
+	}
+	return removed
 }
 
 func (c *columnBlockCache) InvalidateRoot(rootDir string) int {
@@ -930,24 +1433,32 @@ func (c *columnBlockCache) InvalidateRoot(rootDir string) int {
 		return 0
 	}
 	cleanRoot := filepath.Clean(rootDir)
-	return c.invalidateMatching(func(k columnBlockCacheKey) bool {
-		return k.part.rootDir == cleanRoot
+	rootID, ok := c.roots.lookup(cleanRoot)
+	if !ok {
+		return 0
+	}
+	removed := c.invalidateMatching(func(k columnBlockCompactKey) bool {
+		return k.part.rootID == rootID
 	})
+	c.roots.delete(cleanRoot, rootID)
+	return removed
 }
 
-func (c *columnBlockCache) invalidateMatching(match func(columnBlockCacheKey) bool) int {
+func (c *columnBlockCache) invalidateMatching(match func(columnBlockCompactKey) bool) int {
 	totalRemoved := 0
 	for i := range c.shards {
 		shard := &c.shards[i]
 		shard.mu.Lock()
 		var freed int64
 		removed := 0
-		for k, e := range shard.entries {
+		for k, idx := range shard.entries {
 			if match(k) {
-				shard.removeLocked(e)
+				entryBytes := shard.slots[idx].bytes
+				shard.removeLocked(idx)
 				delete(shard.entries, k)
-				shard.usedBytes -= e.bytes
-				freed += e.bytes
+				shard.freeSlotLocked(idx)
+				shard.usedBytes -= entryBytes
+				freed += entryBytes
 				removed++
 			}
 		}
@@ -973,8 +1484,11 @@ func (c *columnBlockCache) Clear() {
 		freed := shard.usedBytes
 		removed := len(shard.entries)
 		clear(shard.entries)
-		shard.head = nil
-		shard.tail = nil
+		shard.slots = nil
+		shard.payloads = nil
+		shard.head = columnBlockCacheNoIdx
+		shard.tail = columnBlockCacheNoIdx
+		shard.freeHead = columnBlockCacheNoIdx
 		shard.usedBytes = 0
 		shard.mu.Unlock()
 		if freed > 0 {
@@ -984,6 +1498,9 @@ func (c *columnBlockCache) Clear() {
 			c.invalidations.Add(uint64(removed))
 		}
 	}
+	c.roots.clear()
+	c.namespaces.clear()
+	c.cols.clear()
 }
 
 func (c *columnBlockCache) Close() {
@@ -999,19 +1516,26 @@ func (c *columnBlockCache) Stats() columnBlockCacheStats {
 		return columnBlockCacheStats{}
 	}
 	active := 0
+	var dictHits, dictMisses, granuleHits, granuleMisses uint64
 	for i := range c.shards {
 		shard := &c.shards[i]
 		shard.mu.Lock()
 		active += len(shard.entries)
+		dictHits += shard.dictHits
+		dictMisses += shard.dictMisses
+		granuleHits += shard.granuleHits
+		granuleMisses += shard.granuleMisses
 		shard.mu.Unlock()
 	}
+	dictMisses += c.dictMisses.Load()
+	granuleMisses += c.granuleMisses.Load()
 	return columnBlockCacheStats{
-		Hits:             c.hits.Load(),
-		Misses:           c.misses.Load(),
-		DictHits:         c.dictHits.Load(),
-		DictMisses:       c.dictMisses.Load(),
-		GranuleHits:      c.granuleHits.Load(),
-		GranuleMisses:    c.granuleMisses.Load(),
+		Hits:             dictHits + granuleHits,
+		Misses:           dictMisses + granuleMisses,
+		DictHits:         dictHits,
+		DictMisses:       dictMisses,
+		GranuleHits:      granuleHits,
+		GranuleMisses:    granuleMisses,
 		Evictions:        c.evictions.Load(),
 		Invalidations:    c.invalidations.Load(),
 		RejectedOversize: c.rejectedOversize.Load(),
