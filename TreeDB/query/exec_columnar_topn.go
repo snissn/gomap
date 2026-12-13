@@ -244,16 +244,7 @@ func (cp *CompiledPlan) tryPlanColumnarLateTopN(meta collections.CollectionMeta)
 						key = f.Name
 					}
 					if key == fieldPath || f.Name == phase1Cols[p1Slot] {
-						switch f.ValueType {
-						case collections.ColumnStoreValueInt64,
-							collections.ColumnStoreValueInt32,
-							collections.ColumnStoreValueInt16,
-							collections.ColumnStoreValueInt8,
-							collections.ColumnStoreValueUint32,
-							collections.ColumnStoreValueUint16,
-							collections.ColumnStoreValueUint8:
-							isIntZoneCol = true
-						}
+						isIntZoneCol = collections.ColumnarZoneOrderSupportsField(f)
 						break
 					}
 				}

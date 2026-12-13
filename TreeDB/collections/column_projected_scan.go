@@ -156,6 +156,12 @@ func ColumnarProjectedScanSupportsType(vt ColumnStoreValueType) bool {
 	return projectedColumnKindForValueType(vt) != ProjectedColumnUnknown
 }
 
+// ColumnarZoneOrderSupportsField reports whether a declared typed-storage field
+// supports integer min/max zone-map part ordering and dynamic Top-K pruning.
+func ColumnarZoneOrderSupportsField(f TypedStorageField) bool {
+	return columnMetadataAggSupportsIntStats(f.ValueType)
+}
+
 // ScanProjectedColumnsParallel scans only the requested declared typed columns
 // directly from typedcolumn parts in parallel without reading primary row
 // documents. It returns ErrColumnQueryPlanUnsupported fail-closed whenever the
@@ -785,26 +791,107 @@ func applyPartTaskZoneStats(task *projectedScanPartTask, img typedcolumn.ColumnP
 	return true
 }
 
-func applyPartTaskZoneMap(task *projectedScanPartTask, img typedcolumn.ColumnPartImage, zm *typedcolumn.PartZoneMap, colName string) bool {
-	if zm == nil {
-		return false
+type projectedPartZoneSummary struct {
+	hasRange bool
+	allNull  bool
+	hasNull  bool
+	minVal   int64
+	maxVal   int64
+	granules int
+}
+
+type projectedPartNullableZoneCacheKey struct {
+	partKey columnPartHeaderCacheKey
+	colName string
+}
+
+var projectedPartNullableZoneCache = struct {
+	mu      sync.RWMutex
+	entries map[projectedPartNullableZoneCacheKey]projectedPartZoneSummary
+}{
+	entries: make(map[projectedPartNullableZoneCacheKey]projectedPartZoneSummary, 256),
+}
+
+const maxProjectedPartNullableZoneCacheEntries = 4096
+
+func lookupProjectedPartNullableZoneSummary(key projectedPartNullableZoneCacheKey) (projectedPartZoneSummary, bool) {
+	projectedPartNullableZoneCache.mu.RLock()
+	v, ok := projectedPartNullableZoneCache.entries[key]
+	projectedPartNullableZoneCache.mu.RUnlock()
+	return v, ok
+}
+
+func storeProjectedPartNullableZoneSummary(key projectedPartNullableZoneCacheKey, v projectedPartZoneSummary) {
+	projectedPartNullableZoneCache.mu.Lock()
+	if len(projectedPartNullableZoneCache.entries) >= maxProjectedPartNullableZoneCacheEntries {
+		clear(projectedPartNullableZoneCache.entries)
 	}
-	czm, ok := zm.Columns[colName]
-	if !ok || czm.Kind != typedcolumn.ZoneMapKindInt64 {
-		return false
+	projectedPartNullableZoneCache.entries[key] = v
+	projectedPartNullableZoneCache.mu.Unlock()
+}
+
+func extractNullableInt64ZoneSummaryFromColumnPart(cp *typedcolumn.ColumnPart, img typedcolumn.ColumnPartImage, colName string) (projectedPartZoneSummary, bool) {
+	if cp == nil {
+		return projectedPartZoneSummary{}, false
 	}
+	col, ok := cp.Columns[colName]
+	if !ok || len(col.Blocks) == 0 || col.Definition.StatsDisabled {
+		return projectedPartZoneSummary{}, false
+	}
+	allNonNullHave := true
+	hasAnyMinMax := false
+	var minV, maxV int64
+	totalRows := 0
+	nullOrMissing := 0
+	for _, blk := range col.Blocks {
+		g := blk.Granule
+		totalRows += g.Rows
+		// Both explicit NULLs (NullCount) and omitted/missing values
+		// (DefaultCount) sort as NULL/Missing in CompareForSort, so both
+		// must be tracked to keep NULLS FIRST/LAST pruning exact.
+		blockNullOrMissing := g.NullCount + g.DefaultCount
+		nullOrMissing += blockNullOrMissing
+		if !g.HasMinMax {
+			if blockNullOrMissing < g.Rows {
+				allNonNullHave = false
+			}
+			continue
+		}
+		if !hasAnyMinMax {
+			minV = g.Min
+			maxV = g.Max
+			hasAnyMinMax = true
+		} else {
+			if g.Min < minV {
+				minV = g.Min
+			}
+			if g.Max > maxV {
+				maxV = g.Max
+			}
+		}
+	}
+	granules := len(cp.Descriptor.Granules)
+	if granules == 0 {
+		granules = columnPartImageGranuleCount(img)
+	}
+	return projectedPartZoneSummary{
+		hasRange: allNonNullHave && hasAnyMinMax,
+		allNull:  totalRows == 0 || nullOrMissing >= totalRows,
+		hasNull:  nullOrMissing > 0,
+		minVal:   minV,
+		maxVal:   maxV,
+		granules: granules,
+	}, true
+}
+
+func applyPartTaskZoneSummary(task *projectedScanPartTask, s projectedPartZoneSummary) {
 	task.hasZoneStats = true
-	task.zoneHasRange = czm.HasMinMax
-	task.zoneAllNull = czm.RowCount == 0 || czm.NullCount >= czm.RowCount
-	task.zoneHasNull = czm.NullCount > 0
-	task.zoneMin = czm.Min.Int64
-	task.zoneMax = czm.Max.Int64
-	if len(zm.Granules) > 0 {
-		task.zoneGranules = len(zm.Granules)
-	} else {
-		task.zoneGranules = columnPartImageGranuleCount(img)
-	}
-	return true
+	task.zoneHasRange = s.hasRange
+	task.zoneAllNull = s.allNull
+	task.zoneHasNull = s.hasNull
+	task.zoneMin = s.minVal
+	task.zoneMax = s.maxVal
+	task.zoneGranules = s.granules
 }
 
 func canPruneProjectedPartTaskByTopK(task projectedScanPartTask, topKBound *ColumnTopKBound, nullsLast bool) bool {
@@ -874,7 +961,8 @@ func populateAndOrderProjectedPartTasksByZone(
 					if snap.hasIntStats && applyPartTaskZoneStats(&tasks[i], snap.imageHeader, snap.partStats, colName) {
 						continue
 					}
-					if zm, zmHit := globalColumnPartHeaderCache.getBaseZoneMap(key); zmHit && applyPartTaskZoneMap(&tasks[i], snap.imageHeader, zm, colName) {
+					if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit {
+						applyPartTaskZoneSummary(&tasks[i], s)
 						continue
 					}
 				}
@@ -909,7 +997,8 @@ func populateAndOrderProjectedPartTasksByZone(
 						if snap.hasIntStats && applyPartTaskZoneStats(&tasks[taskIdx], snap.imageHeader, snap.partStats, colName) {
 							return rawScratch, nil
 						}
-						if zm, zmHit := globalColumnPartHeaderCache.getBaseZoneMap(key); zmHit && applyPartTaskZoneMap(&tasks[taskIdx], snap.imageHeader, zm, colName) {
+						if s, sHit := lookupProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}); sHit {
+							applyPartTaskZoneSummary(&tasks[taskIdx], s)
 							return rawScratch, nil
 						}
 					}
@@ -939,8 +1028,9 @@ func populateAndOrderProjectedPartTasksByZone(
 				}
 			}
 
-			// Fallback for nullable integer columns whose min/max/null counts
-			// live in block granule headers rather than ColumnStats.Int64.
+			// Fallback for nullable integer columns whose min/max, NullCount,
+			// and DefaultCount (missing rows) live in block granule headers
+			// rather than ColumnStats.Int64.
 			if len(image.Bytes) == 0 {
 				var parseErr error
 				image, parseErr = typedcolumn.ParseColumnPartImage(raw)
@@ -956,12 +1046,12 @@ func populateAndOrderProjectedPartTasksByZone(
 			if cpErr != nil {
 				return rawScratch, fmt.Errorf("collections: columnar zone map decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, cpErr)
 			}
-			zmVal := typedcolumn.BuildPartZoneMapFromColumnPart(cp)
-			zm := &zmVal
-			if headerCacheable && hasK {
-				globalColumnPartHeaderCache.putBaseZoneMap(key, zm)
+			if s, ok := extractNullableInt64ZoneSummaryFromColumnPart(cp, image, colName); ok {
+				if headerCacheable && hasK {
+					storeProjectedPartNullableZoneSummary(projectedPartNullableZoneCacheKey{partKey: key, colName: colName}, s)
+				}
+				applyPartTaskZoneSummary(&tasks[taskIdx], s)
 			}
-			applyPartTaskZoneMap(&tasks[taskIdx], image, zm, colName)
 			return rawScratch, nil
 		}
 

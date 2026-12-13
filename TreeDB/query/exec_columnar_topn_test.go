@@ -757,14 +757,6 @@ func TestColumnarLateTopN_DynamicZonePruneAndSemantics(t *testing.T) {
 	mgr, cleanup := i3ColTopNOpenDB(t)
 	defer cleanup()
 
-	cols := []collections.ColumnStoreColumn{
-		{Name: "event_time", Path: "event_time", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-		{Name: "tie_key", Path: "tie_key", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-		{Name: "ts_nullable", Path: "ts_nullable", ValueType: collections.ColumnStoreValueInt64, Nullable: true, Owner: collections.TypedStorageOwnerColumnPart},
-		{Name: "url", Path: "url", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-		{Name: "payload", Path: "payload", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-	}
-
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "zone_row"}); err != nil {
 		t.Fatalf("CreateCollection zone_row: %v", err)
 	}
@@ -773,15 +765,25 @@ func TestColumnarLateTopN_DynamicZonePruneAndSemantics(t *testing.T) {
 		t.Fatalf("OpenCollection zone_row: %v", err)
 	}
 
-	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
-		DocumentFormat:      collections.DocumentFormatJSON,
-		Columns:             cols,
-		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
-		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
-		OmitPrimaryKeyIndex: true,
-	})
-	if err != nil {
-		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"omit_primary_key_index": true,
+			"columns": [
+				{"name": "event_time", "path": "event_time", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "tie_key", "path": "tie_key", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "ts_nullable", "path": "ts_nullable", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "url", "path": "url", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "payload", "path": "payload", "value_type": "string", "dictionary": false, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "zone_col", Options: colOpts}); err != nil {
 		t.Fatalf("CreateCollection zone_col: %v", err)
@@ -1073,6 +1075,118 @@ func TestColumnarLateTopN_DynamicZonePruneAndSemantics(t *testing.T) {
 	}
 }
 
+func TestColumnarLateTopN_NullableMissingFieldPreservedUnderNullsFirst(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := i3ColTopNOpenDB(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "miss_row"}); err != nil {
+		t.Fatalf("CreateCollection miss_row: %v", err)
+	}
+	rowCol, err := mgr.OpenCollection("miss_row")
+	if err != nil {
+		t.Fatalf("OpenCollection miss_row: %v", err)
+	}
+
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"omit_primary_key_index": true,
+			"columns": [
+				{"name": "nts", "path": "nts", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "payload", "path": "payload", "value_type": "string", "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		t.Fatalf("unmarshal colOpts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "miss_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection miss_col: %v", err)
+	}
+	colCol, err := mgr.OpenCollection("miss_col")
+	if err != nil {
+		t.Fatalf("OpenCollection miss_col: %v", err)
+	}
+
+	// Part 0: [1] (all present, low non-null value)
+	p0IDs := [][]byte{[]byte("id-0")}
+	p0Docs := [][]byte{[]byte(`{"nts":1,"payload":"present-1"}`)}
+	// Part 1: [Missing, 100] (omitted nts field recorded in Granule.DefaultCount, plus high non-null value)
+	p1IDs := [][]byte{[]byte("id-1"), []byte("id-2")}
+	p1Docs := [][]byte{[]byte(`{"payload":"missing-winner"}`), []byte(`{"nts":100,"payload":"present-100"}`)}
+	// Part 2: [200] (present, high value — should still be pruned by TopKBound under both NULLS FIRST and NULLS LAST)
+	p2IDs := [][]byte{[]byte("id-3")}
+	p2Docs := [][]byte{[]byte(`{"nts":200,"payload":"present-200"}`)}
+
+	for _, batch := range []struct {
+		ids  [][]byte
+		docs [][]byte
+	}{
+		{p0IDs, p0Docs},
+		{p1IDs, p1Docs},
+		{p2IDs, p2Docs},
+	} {
+		if _, err := rowCol.InsertBatch(batch.ids, batch.docs); err != nil {
+			t.Fatalf("InsertBatch miss_row: %v", err)
+		}
+		if _, err := colCol.InsertBatch(batch.ids, batch.docs); err != nil {
+			t.Fatalf("InsertBatch miss_col: %v", err)
+		}
+	}
+
+	postProj := []query.NamedExpr{
+		{Name: "nts", Expr: query.Field("nts")},
+		{Name: "payload", Expr: query.Field("payload")},
+	}
+	qOpts := query.QueryOptions{
+		NullSemantics: query.NullSemanticsSQL,
+		Workers:       2,
+		OmitRowID:     false,
+	}
+
+	for _, tc := range []struct {
+		name      string
+		desc      bool
+		nullsLast bool
+	}{
+		{name: "ASC_NULLS_FIRST", desc: false, nullsLast: false},
+		{name: "ASC_NULLS_LAST", desc: false, nullsLast: true},
+		{name: "DESC_NULLS_FIRST", desc: true, nullsLast: false},
+		{name: "DESC_NULLS_LAST", desc: true, nullsLast: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := query.QueryPlan{
+				PostProject: postProj,
+				OrderBy:     []query.OrderBySpec{{Field: "nts", Desc: tc.desc, NullsLast: tc.nullsLast}},
+				Limit:       1,
+			}
+			rowCP, err := query.Compile(rowCol, mgr, plan, qOpts)
+			if err != nil {
+				t.Fatalf("compile row: %v", err)
+			}
+			want, err := rowCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec row: %v", err)
+			}
+
+			colCP, err := query.Compile(colCol, mgr, plan, qOpts)
+			if err != nil {
+				t.Fatalf("compile col: %v", err)
+			}
+			got, err := colCP.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec col: %v", err)
+			}
+			i3ColTopNAssertRowsEqual(t, tc.name, got.Rows, want.Rows, true)
+		})
+	}
+}
+
 func BenchmarkColumnarLateTopN_DynamicZonePrune(b *testing.B) {
 	ctx := context.Background()
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(treedb.Options{Dir: b.TempDir()})
@@ -1085,20 +1199,23 @@ func BenchmarkColumnarLateTopN_DynamicZonePrune(b *testing.B) {
 	})
 	mgr := collections.NewCollectionManager(d)
 
-	cols := []collections.ColumnStoreColumn{
-		{Name: "event_time", Path: "event_time", ValueType: collections.ColumnStoreValueInt64, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-		{Name: "url", Path: "url", ValueType: collections.ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-		{Name: "payload", Path: "payload", ValueType: collections.ColumnStoreValueString, Dictionary: false, Nullable: false, Owner: collections.TypedStorageOwnerColumnPart},
-	}
-	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
-		DocumentFormat:      collections.DocumentFormatJSON,
-		Columns:             cols,
-		RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
-		ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
-		OmitPrimaryKeyIndex: true,
-	})
-	if err != nil {
-		b.Fatalf("NewColumnCollectionOptions: %v", err)
+	var colOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"omit_primary_key_index": true,
+			"columns": [
+				{"name": "event_time", "path": "event_time", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "url", "path": "url", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"},
+				{"name": "payload", "path": "payload", "value_type": "string", "dictionary": false, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		b.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "bench_topn_zone", Options: colOpts}); err != nil {
 		b.Fatalf("CreateCollection: %v", err)
