@@ -36,13 +36,13 @@ func TestOneShotReadAllocationBudget(t *testing.T) {
 		{"GetVersionedAppend", func() error { _, _, err := d.GetVersionedAppend(key, dst); return err }, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			epoch := d.snapshotAcquireEpoch.Load()
+			epoch := d.snapshotAcquireEpochTotal()
 			allocs := testing.AllocsPerRun(100, func() {
 				if err := tc.read(); err != nil {
 					t.Fatal(err)
 				}
 			})
-			if acquired := d.snapshotAcquireEpoch.Load() - epoch; acquired != 202 {
+			if acquired := d.snapshotAcquireEpochTotal() - epoch; acquired != 202 {
 				t.Fatalf("capture epoch advanced %d, want 202 (101 capture/release pairs)", acquired)
 			}
 			if d.MinPinnedSnapshotCommitSeq() != math.MaxUint64 {

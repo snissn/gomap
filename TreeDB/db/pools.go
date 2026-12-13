@@ -446,7 +446,7 @@ func (p *SnapshotPool) putRead(s *Snapshot, oneShot bool) {
 		}
 		// The private one-shot pool never caches an alternate-root reader,
 		// historical rebind, or iterator. Its entries keep these fields empty.
-		if s.primaryRebindRoot != (primaryStateRootV5{}) || s.primaryRebindErr != nil {
+		if s.primaryRebindRoot.arena != nil || s.primaryRebindRoot.dataCommit != 0 || s.primaryRebindRoot.certificate != nil || s.primaryRebindErr != nil {
 			s.primaryRebindRoot = primaryStateRootV5{}
 			s.primaryRebindErr = nil
 		}

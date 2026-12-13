@@ -109,16 +109,20 @@ func (s *Snapshot) resetReadStripes() {
 }
 
 func (s *Snapshot) markReadStripesClosed() {
-	if s.readState.Load()&snapshotReadClosedBit == 0 {
-		s.readState.Or(snapshotReadClosedBit)
-	}
+	_ = s.markReadStripesClosedAndCheckZero()
+}
+
+func (s *Snapshot) markReadStripesClosedAndCheckZero() bool {
+	old := s.readState.Or(snapshotReadClosedBit)
+	allZero := old&snapshotReadCountMask == 0
 	if stripes := s.readStripes.Load(); stripes != nil {
 		for i := range stripes {
-			if stripes[i].state.Load()&snapshotReadClosedBit == 0 {
-				stripes[i].state.Or(snapshotReadClosedBit)
+			if stripes[i].state.Or(snapshotReadClosedBit)&^snapshotReadClosedBit != 0 {
+				allZero = false
 			}
 		}
 	}
+	return allZero
 }
 
 func (s *Snapshot) allReadStripesClosedAndZero() bool {

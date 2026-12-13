@@ -22,7 +22,7 @@ func (db *DB) hasConcurrentReadContentionForFlushApply() bool {
 	if db == nil || db.flushAdmission.Policy != FlushAdmissionPolicyAuto {
 		return false
 	}
-	curEpoch := db.snapshotAcquireEpoch.Load()
+	curEpoch := db.snapshotAcquireEpochTotal()
 	now := time.Now().UnixNano()
 	prevEpoch := db.flushReadContentionLastEpoch.Swap(curEpoch)
 	prevSample := db.flushReadContentionLastSampleNano.Swap(now)

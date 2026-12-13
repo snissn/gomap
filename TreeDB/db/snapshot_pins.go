@@ -36,7 +36,7 @@ func (db *DB) minPinnedCommitSeq(readersOnly bool) uint64 {
 		if db.snapshotAcquireInFlight() > 0 {
 			return 0
 		}
-		acquireEpoch := db.snapshotAcquireEpoch.Load()
+		acquireEpoch := db.snapshotAcquireEpochTotal()
 
 		// idxMu is a Mutex rather than an RWMutex, so this read-only walk must take
 		// the exclusive generation-list lock.
@@ -57,7 +57,7 @@ func (db *DB) minPinnedCommitSeq(readersOnly bool) uint64 {
 		if db.snapshotAcquireInFlight() > 0 {
 			return 0
 		}
-		if db.snapshotAcquireEpoch.Load() == acquireEpoch {
+		if db.snapshotAcquireEpochTotal() == acquireEpoch {
 			return min
 		}
 		runtime.Gosched()
@@ -84,7 +84,7 @@ func (db *DB) minPinnedSnapshotCommitSeqForDurablePublish(visibleRetentionFloor 
 	}
 	min := visibleRetentionFloor
 	db.snapshotAcquirePhaseMu.Lock()
-	epochBefore := db.snapshotAcquireEpoch.Load()
+	epochBefore := db.snapshotAcquireEpochTotal()
 	if !db.snapshotAcquireZeroEpochValid || epochBefore != db.snapshotAcquireLastZeroEpoch {
 		inFlight0 := db.snapshotAcquirePhaseInFlight(0)
 		inFlight1 := db.snapshotAcquirePhaseInFlight(1)
@@ -98,7 +98,7 @@ func (db *DB) minPinnedSnapshotCommitSeqForDurablePublish(visibleRetentionFloor 
 				min = floor
 			}
 		}
-		if inFlight0 == 0 && inFlight1 == 0 && db.snapshotAcquireEpoch.Load() == epochBefore {
+		if inFlight0 == 0 && inFlight1 == 0 && db.snapshotAcquireEpochTotal() == epochBefore {
 			db.snapshotAcquireLastZeroEpoch = epochBefore
 			db.snapshotAcquireZeroEpochValid = true
 		} else {

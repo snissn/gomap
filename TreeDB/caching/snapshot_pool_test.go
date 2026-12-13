@@ -193,3 +193,93 @@ func TestAcquireSnapshot_CachedPathConcurrentAcquireCloseWithWrites(t *testing.T
 	default:
 	}
 }
+
+func TestAcquireBackendSnapshotFastPath_InvalidatesOnWriteAndRecoversAfterCheckpoint(t *testing.T) {
+	cached, backend := newCachedSnapshotTestDB(t)
+	defer func() {
+		_ = cached.Close()
+		_ = backend.Close()
+	}()
+
+	key := []byte("fast-path-invalidation-key")
+	if err := cached.Set(key, []byte("v1")); err != nil {
+		t.Fatalf("Set v1: %v", err)
+	}
+	if err := cached.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+
+	// Warm and hit the lock-free fast-path cache twice on the same clean view.
+	for i := 0; i < 2; i++ {
+		snap := cached.AcquireSnapshot()
+		if snap == nil {
+			t.Fatalf("round %d: AcquireSnapshot=nil", i)
+		}
+		if snap.view != nil {
+			_ = snap.Close()
+			t.Fatalf("round %d: expected backend fast path (view==nil)", i)
+		}
+		got, err := snap.GetAppend(key, nil)
+		if err != nil {
+			_ = snap.Close()
+			t.Fatalf("round %d: GetAppend: %v", i, err)
+		}
+		if !bytes.Equal(got, []byte("v1")) {
+			_ = snap.Close()
+			t.Fatalf("round %d: got=%q want v1", i, got)
+		}
+		if err := snap.Close(); err != nil {
+			t.Fatalf("round %d: Close: %v", i, err)
+		}
+	}
+
+	// Writing a newer value must immediately bypass the backend fast path.
+	if err := cached.Set(key, []byte("v2")); err != nil {
+		t.Fatalf("Set v2: %v", err)
+	}
+	if fast := cached.AcquireBackendSnapshotFastPath(); fast != nil {
+		_ = fast.Close()
+		t.Fatal("AcquireBackendSnapshotFastPath succeeded with dirty mutable memtable")
+	}
+	snap := cached.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot after write=nil")
+	}
+	got, err := snap.GetAppend(key, nil)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("GetAppend after write: %v", err)
+	}
+	if !bytes.Equal(got, []byte("v2")) {
+		_ = snap.Close()
+		t.Fatalf("got=%q want v2", got)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("Close after write: %v", err)
+	}
+
+	// After Checkpoint, the new clean view must take the backend fast path again.
+	if err := cached.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+	snap2 := cached.AcquireSnapshot()
+	if snap2 == nil {
+		t.Fatal("AcquireSnapshot after Checkpoint 2=nil")
+	}
+	if snap2.view != nil {
+		_ = snap2.Close()
+		t.Fatal("expected backend fast path after Checkpoint 2")
+	}
+	got2, err := snap2.GetAppend(key, nil)
+	if err != nil {
+		_ = snap2.Close()
+		t.Fatalf("GetAppend after Checkpoint 2: %v", err)
+	}
+	if !bytes.Equal(got2, []byte("v2")) {
+		_ = snap2.Close()
+		t.Fatalf("got2=%q want v2", got2)
+	}
+	if err := snap2.Close(); err != nil {
+		t.Fatalf("Close after Checkpoint 2: %v", err)
+	}
+}
