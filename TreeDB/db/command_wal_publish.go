@@ -412,18 +412,28 @@ var errDurableRootFallbackDidNotConverge = errors.New("command WAL checkpoint fa
 // index. Both slots then retain the already-durable current closure; independent
 // readers and prepared members keep their own old resources pinned through GC.
 func (db *DB) refreshDurableRootFallback() error {
+	return db.refreshDurableRootFallbackWithOwner(nil)
+}
+
+func (db *DB) refreshDurableRootFallbackWithOwner(owner *transactionowner.Owner) error {
 	if db == nil {
 		return ErrClosed
+	}
+	if db.nativeSemanticActive.Load() && owner != db.privateCOWOwner {
+		return nil
 	}
 	// Keep the predicate and same-LSN publication in the raw-publish domain.
 	// The public cached owner holds its operation gate as well, but backend
 	// command-WAL publishers do not use that gate. Holding this existing
 	// backend serialization prevents an intervening command frame from making
 	// the sampled AppliedCommandLSN stale before the fallback is refreshed.
-	unlockCommandWALPublish := db.lockCommandWALRawPublishWithTeardown()
-	if !db.commandWAL {
-		// The command-WAL guard is a no-op in this profile. The inner current-
-		// root publisher still requires original teardown custody.
+	var unlockCommandWALPublish func()
+	if db.commandWAL && owner == nil {
+		unlockCommandWALPublish = db.lockCommandWALRawPublishWithTeardown()
+	} else {
+		// The command-WAL raw-publish guard is either inactive in this profile
+		// or the authenticated private COW owner already holds its writer fence.
+		// The inner current-root publisher still requires original teardown custody.
 		db.teardownMu.RLock()
 		unlockCommandWALPublish = db.teardownMu.RUnlock
 	}
@@ -467,7 +477,7 @@ func (db *DB) refreshDurableRootFallback() error {
 	// Call the inner publisher while retaining the raw-publish guard above;
 	// PublishCommandWALAppliedLSN would otherwise reacquire it. This remains a
 	// same-root, same-LSN metadata publication and cannot append a WAL frame.
-	if err := db.publishCurrentCommandWALRootsTeardownPinned(state.AppliedCommandLSN, nil, true); err != nil {
+	if err := db.publishCommandWALRootsWithMode(0, 0, state.AppliedCommandLSN, nil, true, true, true, false, owner); err != nil {
 		return err
 	}
 	db.writeMu.RLock()

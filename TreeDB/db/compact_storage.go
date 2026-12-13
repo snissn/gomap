@@ -701,6 +701,20 @@ func compactStorageRanLeafGenerationPack(stats *CompactStorageStats) bool {
 // root, recoverable-slot/parent, and independent reader protections still apply.
 // No checkpoint or root publication is needed merely to retire those read pins.
 func (db *DB) SettleCompactStorageAfterReadBasisRefresh(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats) error {
+	return db.settleCompactStorageAfterReadBasisRefreshWithOwner(ctx, opts, stats, nil)
+}
+
+// SettleCompactStorageAfterReadBasisRefreshForPrivateCOW is the owner-authenticated
+// settle path for standalone COW compaction so durable meta-slot convergence and
+// deleted outer-leaf pin release remain authorized when native semantic state is active.
+func (db *DB) SettleCompactStorageAfterReadBasisRefreshForPrivateCOW(owner *transactionowner.Owner, ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats) error {
+	if db == nil || owner == nil || owner != db.privateCOWOwner {
+		return ErrNativeSemanticUnsupported
+	}
+	return db.settleCompactStorageAfterReadBasisRefreshWithOwner(ctx, opts, stats, owner)
+}
+
+func (db *DB) settleCompactStorageAfterReadBasisRefreshWithOwner(ctx context.Context, opts CompactStorageOptions, stats *CompactStorageStats, owner *transactionowner.Owner) error {
 	if stats == nil {
 		return nil
 	}
@@ -718,11 +732,15 @@ func (db *DB) SettleCompactStorageAfterReadBasisRefresh(ctx context.Context, opt
 	priorGenerationsDeleted := stats.LeafGenerationGC.GenerationsDeleted
 	priorGenerationsEligible := stats.LeafGenerationGC.GenerationsEligible
 	if err := db.runCompactStoragePhase(stats, "leaf-generation-gc-after-read-basis-refresh", func() error {
-		if _, err := db.refreshDurableRootSlotsForDeletedOuterLeafFiles(nil); err != nil {
+		if _, err := db.refreshDurableRootSlotsForDeletedOuterLeafFiles(owner); err != nil {
 			return err
 		}
 		roots, systems := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
-		gc, err := db.LeafGenerationGC(ctx, LeafGenerationGCOptions{ProtectedRootIDs: roots, ProtectedSystemRootIDs: systems})
+		gc, err := db.leafGenerationGCWithOwner(ctx, LeafGenerationGCOptions{
+			ProtectedRootIDs:       roots,
+			ProtectedSystemRootIDs: systems,
+			ConvergeFallback:       owner != nil,
+		}, owner)
 		gc.BytesDeleted += priorBytesDeleted
 		gc.BytesEligible += priorBytesEligible
 		gc.FilesDeleted += priorFilesDeleted

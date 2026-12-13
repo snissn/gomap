@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
+	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -139,6 +140,10 @@ func manifestHasDeletedLeafGenerationRecord(manifest *leafGenerationManifest) bo
 }
 
 func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions) (LeafGenerationGCStats, error) {
+	return db.leafGenerationGCWithOwner(ctx, opts, nil)
+}
+
+func (db *DB) leafGenerationGCWithOwner(ctx context.Context, opts LeafGenerationGCOptions, owner *transactionowner.Owner) (LeafGenerationGCStats, error) {
 	if db == nil {
 		return LeafGenerationGCStats{}, fmt.Errorf("missing db")
 	}
@@ -156,7 +161,7 @@ func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions
 	defer db.maintenanceMu.Unlock()
 
 	outcome, err := db.leafGenerationGCWithOutcome(ctx, opts, false)
-	if err != nil || opts.DryRun || !opts.ConvergeFallback || db.nativeSemanticActive.Load() {
+	if err != nil || opts.DryRun || !opts.ConvergeFallback || (db.nativeSemanticActive.Load() && owner != db.privateCOWOwner) {
 		return outcome.stats, err
 	}
 	stats := outcome.stats
@@ -167,7 +172,7 @@ func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions
 		// (matching CompactStorage's lock order) so Close cannot tear down the
 		// publication runtime between passes and recovery remains valid on
 		// either slot.
-		if err := db.refreshDurableRootFallback(); err != nil {
+		if err := db.refreshDurableRootFallbackWithOwner(owner); err != nil {
 			return stats, err
 		}
 		if err := ctx.Err(); err != nil {
@@ -180,7 +185,7 @@ func (db *DB) LeafGenerationGC(ctx context.Context, opts LeafGenerationGCOptions
 		}
 	}
 	if outcome.hasUnprunedDeleted && !db.closing.Load() {
-		refreshed, err := db.refreshDurableRootSlotsForDeletedOuterLeafFiles(nil)
+		refreshed, err := db.refreshDurableRootSlotsForDeletedOuterLeafFiles(owner)
 		if err != nil {
 			return stats, err
 		}
@@ -614,6 +619,12 @@ func (db *DB) leafGenerationGCApplyScan(basis leafGenerationGCScanBasis, liveGen
 			if _, err := db.valueLogManager.RemoveSegmentIfUnpinned(fileID); err != nil && !errors.Is(err, valuelog.ErrFileNotFound) {
 				return outcome, err
 			}
+		}
+		// Await any bounded in-flight deletion workers that already admitted
+		// unpinned zombie segments so pruneDeletedLeafGenerationRecords sees
+		// the completed unlink on disk.
+		if err := db.valueLogManager.RemoveUnpinnedZombies(); err != nil {
+			return outcome, err
 		}
 		db.evictLeafPageReadCacheFileIDs(decision.zombieFileIDs)
 	}
