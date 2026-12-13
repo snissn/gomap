@@ -285,7 +285,7 @@ func closeCanonicalStableIterators(iters []iterator.UnsafeIterator) error {
 
 func allCanonicalUnitsAppendOnly(units []flushUnit) bool {
 	for i := range units {
-		if _, ok := units[i].mem.(*memtable.AppendOnly); !ok {
+		if ao, ok := units[i].mem.(*memtable.AppendOnly); !ok || ao == nil {
 			return false
 		}
 	}
@@ -1598,7 +1598,13 @@ func appendCanonicalFlushRunChunkToBackendBatch(backendBatch batch.Interface, op
 	if backendBatch == nil {
 		return errors.New("cachingdb: missing backend batch")
 	}
+	if len(ops) == 0 {
+		return nil
+	}
 	if native, ok := backendBatch.(*backenddb.Batch); ok {
+		if native == nil {
+			return errors.New("cachingdb: missing backend batch")
+		}
 		return native.SetOps(ops)
 	}
 	sv, _ := backendBatch.(backendBatchSetViewer)
