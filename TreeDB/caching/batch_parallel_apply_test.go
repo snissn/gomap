@@ -472,3 +472,304 @@ func TestBatchParallelApply_ConcurrentOverlappingBatchesAtomic(t *testing.T) {
 		}
 	}
 }
+
+func TestSmallFlatIndexedBatch_ShardCountsModesSortedAndUnsorted(t *testing.T) {
+	shardCounts := []int{1, 2, 16, 32}
+	modes := []string{"append_only", "hash_sorted", "btree", "skiplist", "adaptive"}
+	for _, shards := range shardCounts {
+		for _, mode := range modes {
+			t.Run(fmt.Sprintf("shards=%d/mode=%s", shards, mode), func(t *testing.T) {
+				db, err := Open(t.TempDir(), NewMockBackend(), Options{
+					DisableWAL:     true,
+					AllowUnsafe:    true,
+					FlushThreshold: 256 << 20,
+					MemtableMode:   mode,
+					MemtableShards: shards,
+				})
+				if err != nil {
+					t.Fatalf("Open(shards=%d, mode=%s): %v", shards, mode, err)
+				}
+				defer func() { _ = db.Close() }()
+
+				const count = 100
+				expected := make(map[string]string, count*2)
+
+				// 1. Sorted small batch (streamEligible == true, variable-length keys).
+				bSeq := db.NewBatchWithSize(count)
+				for i := 0; i < count; i++ {
+					k := fmt.Sprintf("seq/prefix-%02d/key-%05d-%s", i%11, i, string(bytes.Repeat([]byte("k"), i%9)))
+					v := fmt.Sprintf("seq-val-%05d-%s", i, string(bytes.Repeat([]byte("v"), (i%17)+1)))
+					if err := bSeq.Set([]byte(k), []byte(v)); err != nil {
+						t.Fatalf("seq Set(%d): %v", i, err)
+					}
+					expected[k] = v
+				}
+				if err := bSeq.Write(); err != nil {
+					t.Fatalf("seq Write: %v", err)
+				}
+				_ = bSeq.Close()
+
+				// 2. Sorted SetView small batch (forces value copier path when !allowBatchArenaBorrow).
+				viewKeys := make([][]byte, 64)
+				viewVals := make([][]byte, 64)
+				bView := db.NewBatchWithSize(len(viewKeys))
+				for i := range viewKeys {
+					viewKeys[i] = []byte(fmt.Sprintf("view/k-%04d-%d", i, i%7))
+					viewVals[i] = []byte(fmt.Sprintf("view-val-%04d", i))
+					if err := bView.SetView(viewKeys[i], viewVals[i]); err != nil {
+						t.Fatalf("SetView(%d): %v", i, err)
+					}
+					expected[string(viewKeys[i])] = string(viewVals[i])
+				}
+				if err := bView.Write(); err != nil {
+					t.Fatalf("SetView Write: %v", err)
+				}
+				_ = bView.Close()
+				for i := range viewVals {
+					viewVals[i][0] = 'Z'
+				}
+
+				// 3. Unsorted small batch (streamEligible == false) with overwrites and deletes.
+				rng := rand.New(rand.NewSource(99))
+				perm := rng.Perm(count)
+				bRand := db.NewBatchWithSize(count)
+				for _, idx := range perm {
+					k := fmt.Sprintf("seq/prefix-%02d/key-%05d-%s", idx%11, idx, string(bytes.Repeat([]byte("k"), idx%9)))
+					if idx%4 == 0 {
+						if err := bRand.Delete([]byte(k)); err != nil {
+							t.Fatalf("rand Delete(%d): %v", idx, err)
+						}
+						delete(expected, k)
+					} else {
+						v := fmt.Sprintf("rand-val-%05d", idx)
+						if err := bRand.Set([]byte(k), []byte(v)); err != nil {
+							t.Fatalf("rand Set(%d): %v", idx, err)
+						}
+						expected[k] = v
+					}
+				}
+				if err := bRand.Write(); err != nil {
+					t.Fatalf("rand Write: %v", err)
+				}
+				_ = bRand.Close()
+
+				// Verify point reads for all expected and deleted keys.
+				for i := 0; i < count; i++ {
+					k := fmt.Sprintf("seq/prefix-%02d/key-%05d-%s", i%11, i, string(bytes.Repeat([]byte("k"), i%9)))
+					got, err := db.Get([]byte(k))
+					if err != nil {
+						t.Fatalf("Get(%q): %v", k, err)
+					}
+					want, ok := expected[k]
+					if !ok {
+						if got != nil {
+							t.Fatalf("Get(%q)=%q want deleted", k, got)
+						}
+					} else if string(got) != want {
+						t.Fatalf("Get(%q)=%q want %q", k, got, want)
+					}
+				}
+				for i := range viewKeys {
+					k := string(viewKeys[i])
+					got, err := db.Get(viewKeys[i])
+					if err != nil {
+						t.Fatalf("Get view(%q): %v", k, err)
+					}
+					if string(got) != expected[k] {
+						t.Fatalf("Get view(%q)=%q want %q", k, got, expected[k])
+					}
+				}
+
+				// Verify full range scan (exercises shard.rng min/max bounds).
+				it, err := db.Iterator(nil, nil)
+				if err != nil {
+					t.Fatalf("Iterator: %v", err)
+				}
+				seen := 0
+				for ; it.Valid(); it.Next() {
+					k := string(it.Key())
+					v := string(it.Value())
+					want, ok := expected[k]
+					if !ok {
+						t.Fatalf("Iterator saw unexpected key %q=%q", k, v)
+					}
+					if v != want {
+						t.Fatalf("Iterator key %q=%q want %q", k, v, want)
+					}
+					seen++
+				}
+				if err := it.Error(); err != nil {
+					t.Fatalf("Iterator error: %v", err)
+				}
+				_ = it.Close()
+				if seen != len(expected) {
+					t.Fatalf("Iterator saw %d keys, want %d", seen, len(expected))
+				}
+			})
+		}
+	}
+}
+
+func TestSmallFlatIndexedBatch_ConcurrentOverlappingBatchesAtomic(t *testing.T) {
+	db, err := Open(t.TempDir(), NewMockBackend(), Options{
+		DisableWAL:     true,
+		AllowUnsafe:    true,
+		FlushThreshold: 256 << 20,
+		MemtableMode:   "append_only",
+		MemtableShards: 16,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const keyCount = 100
+	keys := make([][]byte, keyCount)
+	for i := 0; i < keyCount; i++ {
+		keys[i] = []byte(fmt.Sprintf("small-overlap-%03d-%s", i, string(bytes.Repeat([]byte("x"), i%7))))
+	}
+
+	for round := 0; round < 20; round++ {
+		ba := db.NewBatchWithSize(keyCount)
+		bb := db.NewBatchWithSize(keyCount)
+		if round%2 == 0 {
+			// Sorted overlapping small batches.
+			for i := 0; i < keyCount; i++ {
+				if err := ba.Set(keys[i], []byte("a")); err != nil {
+					t.Fatalf("round %d ba.Set: %v", round, err)
+				}
+				if err := bb.Set(keys[i], []byte("b")); err != nil {
+					t.Fatalf("round %d bb.Set: %v", round, err)
+				}
+			}
+		} else {
+			// Unsorted overlapping small batches (reverse order vs forward order).
+			for i := keyCount - 1; i >= 0; i-- {
+				if err := ba.Set(keys[i], []byte("a")); err != nil {
+					t.Fatalf("round %d ba.Set: %v", round, err)
+				}
+			}
+			for i := 0; i < keyCount; i++ {
+				if err := bb.Set(keys[i], []byte("b")); err != nil {
+					t.Fatalf("round %d bb.Set: %v", round, err)
+				}
+			}
+		}
+
+		start := make(chan struct{})
+		errCh := make(chan error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- ba.Write()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			errCh <- bb.Write()
+		}()
+		close(start)
+		wg.Wait()
+		close(errCh)
+		_ = ba.Close()
+		_ = bb.Close()
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("round %d Write: %v", round, err)
+			}
+		}
+
+		var countA, countB int
+		for i := 0; i < keyCount; i++ {
+			got, err := db.Get(keys[i])
+			if err != nil {
+				t.Fatalf("round %d Get(%d): %v", round, i, err)
+			}
+			switch string(got) {
+			case "a":
+				countA++
+			case "b":
+				countB++
+			default:
+				t.Fatalf("round %d key %d unexpected value %q", round, i, got)
+			}
+		}
+		if countA != keyCount && countB != keyCount {
+			t.Fatalf("round %d torn state: a=%d b=%d", round, countA, countB)
+		}
+	}
+}
+
+func BenchmarkSmallBatchWrite_100Entries_16Shards(b *testing.B) {
+	const batchSize = 100
+	seqKeys := make([][]byte, batchSize)
+	vals := make([][]byte, batchSize)
+	for i := 0; i < batchSize; i++ {
+		seqKeys[i] = []byte(fmt.Sprintf("bench/small/varlen-%04d-%s", i, string(bytes.Repeat([]byte("k"), i%9))))
+		vals[i] = bytes.Repeat([]byte{byte('a' + i%26)}, 64)
+	}
+	rng := rand.New(rand.NewSource(7))
+	perm := rng.Perm(batchSize)
+	randKeys := make([][]byte, batchSize)
+	for i, idx := range perm {
+		randKeys[i] = seqKeys[idx]
+	}
+
+	cases := []struct {
+		name  string
+		keys  [][]byte
+		reuse bool
+	}{
+		{name: "Seq_FreshBatch", keys: seqKeys, reuse: false},
+		{name: "Seq_ResetBatch", keys: seqKeys, reuse: true},
+		{name: "Rand_FreshBatch", keys: randKeys, reuse: false},
+		{name: "Rand_ResetBatch", keys: randKeys, reuse: true},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			db, err := Open(b.TempDir(), NewMockBackend(), Options{
+				DisableWAL:     true,
+				AllowUnsafe:    true,
+				FlushThreshold: 1 << 30,
+				MemtableMode:   "append_only",
+				MemtableShards: 16,
+			})
+			if err != nil {
+				b.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = db.Close() }()
+
+			var reused *Batch
+			if tc.reuse {
+				reused = db.NewBatchWithSize(batchSize)
+				defer func() { _ = reused.Close() }()
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				var wb *Batch
+				if tc.reuse {
+					wb = reused
+					wb.Reset()
+				} else {
+					wb = db.NewBatchWithSize(batchSize)
+				}
+				for j := 0; j < batchSize; j++ {
+					if err := wb.Set(tc.keys[j], vals[j]); err != nil {
+						b.Fatalf("Set: %v", err)
+					}
+				}
+				if err := wb.Write(); err != nil {
+					b.Fatalf("Write: %v", err)
+				}
+				if !tc.reuse {
+					_ = wb.Close()
+				}
+			}
+		})
+	}
+}

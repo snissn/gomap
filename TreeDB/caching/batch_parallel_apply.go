@@ -19,6 +19,19 @@ const (
 	batchParallelStackShardCap        = 64
 )
 
+type indexedBatchApplier interface {
+	ApplyIndexedBatch(
+		entries []batch.Entry,
+		idxs []int,
+		hashes []uint64,
+		hasHashes bool,
+		trustedSorted bool,
+		borrowValues bool,
+		copyValue func([]byte) []byte,
+		storeInlinePtrValues bool,
+	) (borrowed bool)
+}
+
 type batchShardApplyResult struct {
 	retainMainMem            memtable.Table
 	retainStableViewValueMem memtable.Table
@@ -725,4 +738,267 @@ func (b *Batch) applyShardEntriesGroups(
 		}
 	}
 	return nil
+}
+
+// tryApplySmallFlatIndexedBatch applies any small batch (1..128 entries across
+// 1..64 shards, sorted or unsorted) using a single-pass O(N) stack-backed
+// counting sort into flatIdxs, locking all active shards once in strictly
+// ascending order and applying each shard directly without heap-allocating
+// per-shard entry slices.
+func (b *Batch) tryApplySmallFlatIndexedBatch(
+	shardCounts []int,
+	shardIdxs []int,
+	shardHashes []uint64,
+	allFullKeyHashes bool,
+	allowBatchArenaBorrow bool,
+	allowStableViewValueBorrow bool,
+	retainMainMems *[]memtable.Table,
+	retainStableViewValueMems *[]memtable.Table,
+) (bool, error) {
+	if b == nil || b.db == nil || len(b.entries) == 0 || len(b.entries) > batchSelectedSortedShardMaxEntries ||
+		len(shardCounts) > batchParallelStackShardCap || len(shardIdxs) < len(b.entries) {
+		return false, nil
+	}
+
+	var starts [batchParallelStackShardCap]int
+	var cursors [batchParallelStackShardCap]int
+	var activeStack [batchParallelStackShardCap]int
+	var flatIdxs [batchSelectedSortedShardMaxEntries]int
+
+	activeShards := activeStack[:0]
+	offset := 0
+	for s, count := range shardCounts {
+		if count <= 0 {
+			continue
+		}
+		starts[s] = offset
+		cursors[s] = offset
+		offset += count
+		activeShards = append(activeShards, s)
+	}
+	if offset > len(flatIdxs) {
+		return false, nil
+	}
+	if len(activeShards) == 0 {
+		return true, nil
+	}
+	for i := range b.entries {
+		s := shardIdxs[i]
+		if s < 0 || s >= len(shardCounts) {
+			return false, nil
+		}
+		pos := cursors[s]
+		flatIdxs[pos] = i
+		cursors[s] = pos + 1
+	}
+
+	// Lock all touched shards once in strictly ascending index order so the batch
+	// publishes atomically across shards against concurrent point writes and
+	// point reads.
+	for _, shardIdx := range activeShards {
+		b.db.mutableShards[shardIdx].mu.Lock()
+	}
+	locked := true
+	unlockAll := func() {
+		if !locked {
+			return
+		}
+		for i := len(activeShards) - 1; i >= 0; i-- {
+			b.db.mutableShards[activeShards[i]].mu.Unlock()
+		}
+		locked = false
+	}
+	defer unlockAll()
+
+	useStream := b.streamEligible
+	const storeInlinePtrValues = false
+	for _, shardIdx := range activeShards {
+		idxs := flatIdxs[starts[shardIdx]:cursors[shardIdx]]
+		if len(idxs) == 0 {
+			continue
+		}
+		shard := &b.db.mutableShards[shardIdx]
+		reserveMemtableEntries(b.db, shard.mem, len(idxs))
+		useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
+		useSteal = allowBatchArenaBorrow && useSteal
+		if stealSuppressedDeferred && allowBatchArenaBorrow {
+			batchArenaStealSuppressedDeferredTotal.Add(1)
+			batchArenaStealSuppressedDeferredEntriesTotal.Add(uint64(len(idxs)))
+		}
+		if useSteal && cachedBatchWriteNeedsBatchArenaRetention(shard.mem) {
+			*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+		}
+
+		appliedFast := false
+		if !useSteal {
+			if applier, ok := shard.mem.(indexedBatchApplier); ok {
+				switch {
+				case allowStableViewValueBorrow:
+					if borrowed := applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, true, nil, storeInlinePtrValues); borrowed {
+						*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
+					}
+				case !allowBatchArenaBorrow:
+					applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, false, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues)
+				default:
+					if borrowed := applier.ApplyIndexedBatch(b.entries, idxs, shardHashes, allFullKeyHashes, useStream, allowBatchArenaBorrow, nil, storeInlinePtrValues); borrowed {
+						*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+					}
+				}
+				appliedFast = true
+			} else if useStream {
+				first := b.entries[idxs[0]].Key
+				switch {
+				case allowStableViewValueBorrow:
+					if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier); ok {
+						if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, true, storeInlinePtrValues, nil); borrowed {
+							*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
+						}
+						appliedFast = true
+					}
+				case !allowBatchArenaBorrow:
+					if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchValueCopier); ok {
+						applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
+						appliedFast = true
+					}
+				default:
+					if applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier); ok {
+						if borrowed := applier.ApplyCopySelectedSortedBatchTrusted(b.entries, shardIdxs, shardIdx, len(idxs), first, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
+							*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+						}
+						appliedFast = true
+					}
+				}
+				if !appliedFast {
+					var stackEntries [batchSelectedSortedShardMaxEntries]batch.Entry
+					var shardEntries []batch.Entry
+					if len(idxs) == len(b.entries) {
+						shardEntries = b.entries
+					} else {
+						shardEntries = stackEntries[:len(idxs)]
+						for j, idx := range idxs {
+							shardEntries[j] = b.entries[idx]
+						}
+					}
+					if allowStableViewValueBorrow {
+						if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
+							if borrowed := applier.ApplyCopySortedBatchTrusted(shardEntries, true, storeInlinePtrValues, nil); borrowed {
+								*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
+							}
+							appliedFast = true
+						}
+					}
+					if !appliedFast && !allowBatchArenaBorrow {
+						if applier, ok := shard.mem.(memtable.CopySortedBatchValueCopier); ok {
+							applier.ApplyCopySortedBatchWithValueCopierTrusted(shardEntries, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
+							appliedFast = true
+						}
+					}
+					if !appliedFast {
+						if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
+							if borrowed := applier.ApplyCopySortedBatchTrusted(shardEntries, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
+								*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+							}
+							appliedFast = true
+						}
+					}
+				}
+			}
+			if appliedFast {
+				if useStream {
+					first := b.entries[idxs[0]].Key
+					shard.rng.add(first)
+					if len(idxs) > 1 {
+						shard.rng.add(b.entries[idxs[len(idxs)-1]].Key)
+					}
+				} else {
+					for _, idx := range idxs {
+						shard.rng.add(b.entries[idx].Key)
+					}
+				}
+			}
+		}
+
+		if !appliedFast {
+			_, isValueBorrower := shard.mem.(memtable.ValueBorrower)
+			allowValueBorrow := allowBatchArenaBorrow
+			canBorrowStable := !allowValueBorrow && allowStableViewValueBorrow && !useSteal
+			if canBorrowStable {
+				allowValueBorrow = true
+			}
+			canBorrowMain := allowBatchArenaBorrow && !useSteal
+			borrowedMainArena := false
+			borrowedStableViewValue := false
+			for _, entryIdx := range idxs {
+				op := b.entries[entryIdx]
+				var keyHash uint64
+				hasHash := allFullKeyHashes && entryIdx < len(shardHashes)
+				if hasHash {
+					keyHash = shardHashes[entryIdx]
+				}
+				if op.Type == batch.OpDelete {
+					if err := memtableBatchDeleteWithHash(shard.mem, useSteal, op.Key, op.Revision, keyHash, hasHash); err != nil {
+						if borrowedMainArena {
+							*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+						}
+						if borrowedStableViewValue {
+							*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
+						}
+						newBytes := shard.mem.Size()
+						b.db.noteMutableShardWrittenLocked(shard)
+						b.db.mutableBytes.Add(newBytes - shard.bytes)
+						shard.bytes = newBytes
+						return true, err
+					}
+				} else {
+					if isValueBorrower && !op.IsPtr && len(op.Value) > 0 {
+						if canBorrowStable {
+							borrowedStableViewValue = true
+						}
+						if canBorrowMain {
+							borrowedMainArena = true
+						}
+					}
+					memtableBatchSetWithHash(shard.mem, useSteal, allowValueBorrow, storeInlinePtrValues, op, keyHash, hasHash)
+				}
+				if !useStream {
+					shard.rng.add(op.Key)
+				}
+			}
+			if borrowedMainArena {
+				*retainMainMems = appendUniqueMemtable(*retainMainMems, shard.mem)
+			}
+			if borrowedStableViewValue {
+				*retainStableViewValueMems = appendUniqueMemtable(*retainStableViewValueMems, shard.mem)
+			}
+			if useStream {
+				first := b.entries[idxs[0]].Key
+				shard.rng.add(first)
+				if len(idxs) > 1 {
+					shard.rng.add(b.entries[idxs[len(idxs)-1]].Key)
+				}
+			}
+		}
+
+		newBytes := shard.mem.Size()
+		delta := newBytes - shard.bytes
+		shard.bytes = newBytes
+		b.db.noteMutableShardWrittenLocked(shard)
+		b.db.mutableBytes.Add(delta)
+	}
+
+	unlockAll()
+
+	if b.db.memtableAdaptive && b.db.memtableAdaptiveObserve.Load() {
+		if useStream {
+			for _, shardIdx := range activeShards {
+				idxs := flatIdxs[starts[shardIdx]:cursors[shardIdx]]
+				if len(idxs) > 0 {
+					b.db.noteWriteSortedRun(b.entries[idxs[0]].Key, b.entries[idxs[len(idxs)-1]].Key, len(idxs))
+				}
+			}
+		} else {
+			b.db.noteWriteKeysBatch(b.entries)
+		}
+	}
+	return true, nil
 }
