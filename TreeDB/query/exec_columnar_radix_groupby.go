@@ -538,14 +538,14 @@ func radixNextSeed(seed uint64, depth int) uint64 {
 // Packed binary tuple encode/decode helpers
 // ---------------------------------------------------------------------------
 
-func appendNullMask(dst []byte, mask uint64, maskBytes int) []byte {
+func writeNullMask(dst []byte, mask uint64, maskBytes int) {
 	switch maskBytes {
 	case 1:
-		return append(dst, byte(mask))
+		dst[0] = byte(mask)
 	case 4:
-		return binary.LittleEndian.AppendUint32(dst, uint32(mask))
+		binary.LittleEndian.PutUint32(dst, uint32(mask))
 	default:
-		return binary.LittleEndian.AppendUint64(dst, mask)
+		binary.LittleEndian.PutUint64(dst, mask)
 	}
 }
 
@@ -664,6 +664,28 @@ func (w *radixPhase1Worker) flushPart(partIdx int, store *radixSpillStore) error
 	return err
 }
 
+// reserveBuf returns a slice extended by need bytes for partition partIdx and
+// the write offset n. If appending need bytes would overflow the pre-allocated
+// slab slot, it flushes the existing buffered tuples first to avoid heap
+// allocation and memmove of the full staging buffer.
+func (w *radixPhase1Worker) reserveBuf(partIdx, need int, store *radixSpillStore) ([]byte, int, error) {
+	b := w.bufs[partIdx]
+	n := len(b)
+	if n+need <= cap(b) {
+		return b[:n+need], n, nil
+	}
+	if n > 0 {
+		if err := w.flushPart(partIdx, store); err != nil {
+			return nil, 0, err
+		}
+		b = w.bufs[partIdx]
+		if need <= cap(b) {
+			return b[:need], 0, nil
+		}
+	}
+	return make([]byte, need), 0, nil
+}
+
 func (w *radixPhase1Worker) flushAll(store *radixSpillStore) error {
 	for p := range w.bufs {
 		if err := w.flushPart(p, store); err != nil {
@@ -694,11 +716,6 @@ func (w *radixPhase1Worker) release() {
 // ---------------------------------------------------------------------------
 // Phase 2 compact zero-pointer typed open-addressed hash table
 // ---------------------------------------------------------------------------
-
-type radixBucket struct {
-	entryIdx uint32 // 0 = empty, else index+1
-	tag      uint32 // upper 32 bits of hash for fast mismatch rejection
-}
 
 type radixEntryI64 struct {
 	key    int64
@@ -741,14 +758,22 @@ type radixAggState struct {
 }
 
 const (
-	radixBucketBytes       = 8
+	radixBucketBytes       = 6 // 2 bytes slotMeta (epoch<<8 | h2) + 4 bytes slots (entryIdx)
 	radixAggStateBytes     = 24
 	radixEntryI64Bytes     = 16
 	radixEntryPairBytes    = 24
 	radixEntryStrBytes     = 16
 	radixEntryI64StrBytes  = 24
 	radixEntryPairStrBytes = 32
+	radixMaxInitBuckets    = 1 << 22 // 4M buckets (24 MiB) max uncapped pre-size
 )
+
+func radixH2(h uint64) uint8 {
+	// Bits 40..47 are disjoint from both the top partition-selection bits
+	// (up to top 10 bits for <= 1024 partitions) and the low bucket-index bits
+	// (up to bottom 32 bits), preserving all 8 bits of H2 entropy per partition.
+	return uint8(h >> 40)
+}
 
 type radixPartTable struct {
 	plan          *radixGroupByPlan
@@ -756,8 +781,11 @@ type radixPartTable struct {
 	semantics     NullSemantics
 	exactSumStr   bool
 	budgetBytes   int64
-	buckets       []radixBucket
+	slotMeta      []uint16 // packed (epoch<<8) | h2; 32 slots per 64B cache line
+	slots         []uint32 // entry index into ent* / counts / aggs
+	gen           uint8    // active epoch in [1, 255]; 0 triggers full-cap clear
 	count         int
+	growCount     int64
 	entI64        []radixEntryI64
 	entPair       []radixEntryI64Pair
 	entStr        []radixEntryStr
@@ -813,12 +841,14 @@ var radixPartTablePool sync.Pool
 func computeRadixInitBuckets(estRows, budgetBytes int64) int {
 	initBuckets := 64
 	if estRows > 32 {
-		target := estRows * 2
-		if target > 1<<18 {
-			target = 1 << 18
+		// At 60% load factor ((count+1)*10 <= buckets*6), need > estRows*10/6
+		// buckets so growBuckets runs 0 times even at 100% distinctness.
+		target := (estRows*10+5)/6 + 1
+		if target > radixMaxInitBuckets {
+			target = radixMaxInitBuckets
 		}
 		p2 := 64
-		for int64(p2) < target && p2 < 1<<18 {
+		for int64(p2) < target && p2 < radixMaxInitBuckets {
 			p2 <<= 1
 		}
 		initBuckets = p2
@@ -851,13 +881,19 @@ func newRadixPartTable(
 		semantics:   semantics,
 		exactSumStr: exactSumStr,
 		budgetBytes: budgetBytes,
-		buckets:     make([]radixBucket, initBuckets),
+		slotMeta:    make([]uint16, initBuckets),
+		slots:       make([]uint32, initBuckets),
+		gen:         1,
 	}
 	if plan.valInputCount > 0 {
 		t.valBufScratch = make([]uint64, plan.valInputCount)
 	}
-	// Pre-size entry/agg slices modestly when budget permits to avoid initial growslice churn.
-	initEnt := min(initBuckets/2, 4096)
+	// Pre-size entry/agg/arena slices from estRows (bounded by budget) to avoid
+	// repeated growslice memmoves on the first partition a worker processes.
+	initEnt := min(initBuckets/2, 32768)
+	if estRows > 0 && int64(initEnt) > estRows {
+		initEnt = int(estRows)
+	}
 	if initEnt >= 64 && (budgetBytes <= 0 || int64(initBuckets)*radixBucketBytes+int64(initEnt)*plan.entryBytesEstimate() <= budgetBytes) {
 		switch plan.shape {
 		case radixShapeInt64:
@@ -870,6 +906,12 @@ func newRadixPartTable(
 			t.entI64Str = make([]radixEntryI64Str, 0, initEnt)
 		case radixShapeInt64Int64String:
 			t.entI64I64Str = make([]radixEntryI64I64Str, 0, initEnt)
+		}
+		if plan.hasStrKey {
+			arenaCap := min(initEnt*16, 512<<10)
+			if budgetBytes <= 0 || t.memBytes()+int64(arenaCap) <= budgetBytes {
+				t.strArena = make([]byte, 0, arenaCap)
+			}
 		}
 		if plan.countStarOnly {
 			t.counts = make([]int64, 0, initEnt)
@@ -942,7 +984,8 @@ func releaseRadixPartTable(t *radixPartTable) {
 	if t == nil {
 		return
 	}
-	totalCap := int64(cap(t.buckets))*radixBucketBytes +
+	totalCap := int64(cap(t.slotMeta))*2 +
+		int64(cap(t.slots))*4 +
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
 		int64(cap(t.strArena)) +
@@ -967,26 +1010,40 @@ func releaseRadixPartTable(t *radixPartTable) {
 	radixPartTablePool.Put(t)
 }
 
+func (t *radixPartTable) advanceEpoch(wantBuckets int) {
+	t.gen++
+	if t.gen == 0 {
+		// Wraparound (once every 255 partitions): clear the full backing array
+		// so resizing up to any length <= cap(t.slotMeta) never observes stale epochs.
+		clear(t.slotMeta[:cap(t.slotMeta)])
+		t.gen = 1
+	}
+	t.slotMeta = t.slotMeta[:wantBuckets]
+	t.slots = t.slots[:wantBuckets]
+}
+
 func (t *radixPartTable) resetForNextPartition(seed uint64, estRows, budgetBytes int64) {
 	t.seed = seed
 	t.budgetBytes = budgetBytes
 	wantBuckets := computeRadixInitBuckets(estRows, budgetBytes)
-	if wantBuckets <= cap(t.buckets) {
-		t.buckets = t.buckets[:wantBuckets]
-		clear(t.buckets)
+	bucketCap := min(cap(t.slotMeta), cap(t.slots))
+	if wantBuckets <= bucketCap {
+		t.advanceEpoch(wantBuckets)
 	} else {
 		if budgetBytes > 0 {
-			avail := budgetBytes - (t.memBytes() - int64(cap(t.buckets))*radixBucketBytes)
+			curBucketMem := int64(cap(t.slotMeta))*2 + int64(cap(t.slots))*4
+			avail := budgetBytes - (t.memBytes() - curBucketMem)
 			maxB := int(avail / radixBucketBytes)
 			for wantBuckets > maxB && wantBuckets > 16 {
 				wantBuckets >>= 1
 			}
 		}
-		if wantBuckets <= cap(t.buckets) {
-			t.buckets = t.buckets[:wantBuckets]
-			clear(t.buckets)
+		if wantBuckets <= bucketCap {
+			t.advanceEpoch(wantBuckets)
 		} else {
-			t.buckets = make([]radixBucket, wantBuckets)
+			t.slotMeta = make([]uint16, wantBuckets)
+			t.slots = make([]uint32, wantBuckets)
+			t.gen = 1
 		}
 	}
 	t.count = 0
@@ -1001,7 +1058,8 @@ func (t *radixPartTable) resetForNextPartition(seed uint64, estRows, budgetBytes
 }
 
 func (t *radixPartTable) memBytes() int64 {
-	n := int64(cap(t.buckets))*radixBucketBytes +
+	n := int64(cap(t.slotMeta))*2 +
+		int64(cap(t.slots))*4 +
 		int64(cap(t.counts))*8 +
 		int64(cap(t.aggs))*radixAggStateBytes +
 		int64(cap(t.strArena))
@@ -1028,41 +1086,45 @@ func (t *radixPartTable) checkBudget(extra int64) error {
 }
 
 func (t *radixPartTable) growBuckets() error {
-	newCap := len(t.buckets) * 2
+	newCap := len(t.slotMeta) * 2
 	if newCap < 16 {
 		newCap = 16
 	}
 	// Check total memory including the doubled bucket table.
 	if t.budgetBytes > 0 {
-		projected := t.memBytes() - int64(cap(t.buckets))*radixBucketBytes + int64(newCap)*radixBucketBytes
+		curBucketMem := int64(cap(t.slotMeta))*2 + int64(cap(t.slots))*4
+		projected := t.memBytes() - curBucketMem + int64(newCap)*radixBucketBytes
 		if projected > t.budgetBytes {
 			return errRadixPartitionTooLarge
 		}
 	}
-	nb := make([]radixBucket, newCap)
+	t.growCount++
+	newMeta := make([]uint16, newCap)
+	newSlots := make([]uint32, newCap)
+	const curGenHi uint16 = 1 << 8
 	mask := uint64(newCap - 1)
 	switch t.plan.shape {
 	case radixShapeInt64:
 		for i := range t.entI64 {
 			e := &t.entI64[i]
 			h := radixHashInt64(e.key, e.isNull != 0, t.seed)
-			tag := uint32(h >> 32)
 			slot := h & mask
-			for nb[slot].entryIdx != 0 {
+			for newMeta[slot]&0xFF00 == curGenHi {
 				slot = (slot + 1) & mask
 			}
-			nb[slot] = radixBucket{entryIdx: uint32(i + 1), tag: tag}
+			newMeta[slot] = curGenHi | uint16(radixH2(h))
+			newSlots[slot] = uint32(i)
 		}
 	case radixShapeInt64Pair:
 		for i := range t.entPair {
 			e := &t.entPair[i]
 			h := radixHashInt64Pair(e.k0, e.k1, e.nullMask, t.seed)
-			tag := uint32(h >> 32)
 			slot := h & mask
-			for nb[slot].entryIdx != 0 {
+			for newMeta[slot]&0xFF00 == curGenHi {
 				slot = (slot + 1) & mask
 			}
-			nb[slot] = radixBucket{entryIdx: uint32(i + 1), tag: tag}
+			newMeta[slot] = curGenHi | uint16(radixH2(h))
+			newSlots[slot] = uint32(i)
 		}
 	case radixShapeString:
 		for i := range t.entStr {
@@ -1072,12 +1134,12 @@ func (t *radixPartTable) growBuckets() error {
 				s = t.strArena[e.off : e.off+uint64(e.length)]
 			}
 			h := radixHashString(s, e.isNull != 0, t.seed)
-			tag := uint32(h >> 32)
 			slot := h & mask
-			for nb[slot].entryIdx != 0 {
+			for newMeta[slot]&0xFF00 == curGenHi {
 				slot = (slot + 1) & mask
 			}
-			nb[slot] = radixBucket{entryIdx: uint32(i + 1), tag: tag}
+			newMeta[slot] = curGenHi | uint16(radixH2(h))
+			newSlots[slot] = uint32(i)
 		}
 	case radixShapeInt64String:
 		for i := range t.entI64Str {
@@ -1087,12 +1149,12 @@ func (t *radixPartTable) growBuckets() error {
 				s = t.strArena[e.off : e.off+uint64(e.length)]
 			}
 			h := radixHashInt64String(e.k0, s, e.nullMask, t.seed)
-			tag := uint32(h >> 32)
 			slot := h & mask
-			for nb[slot].entryIdx != 0 {
+			for newMeta[slot]&0xFF00 == curGenHi {
 				slot = (slot + 1) & mask
 			}
-			nb[slot] = radixBucket{entryIdx: uint32(i + 1), tag: tag}
+			newMeta[slot] = curGenHi | uint16(radixH2(h))
+			newSlots[slot] = uint32(i)
 		}
 	case radixShapeInt64Int64String:
 		for i := range t.entI64I64Str {
@@ -1102,15 +1164,17 @@ func (t *radixPartTable) growBuckets() error {
 				s = t.strArena[e.off : e.off+uint64(e.length)]
 			}
 			h := radixHashInt64Int64String(e.k0, e.k1, s, e.nullMask, t.seed)
-			tag := uint32(h >> 32)
 			slot := h & mask
-			for nb[slot].entryIdx != 0 {
+			for newMeta[slot]&0xFF00 == curGenHi {
 				slot = (slot + 1) & mask
 			}
-			nb[slot] = radixBucket{entryIdx: uint32(i + 1), tag: tag}
+			newMeta[slot] = curGenHi | uint16(radixH2(h))
+			newSlots[slot] = uint32(i)
 		}
 	}
-	t.buckets = nb
+	t.slotMeta = newMeta
+	t.slots = newSlots
+	t.gen = 1
 	return nil
 }
 
@@ -1197,29 +1261,37 @@ func (t *radixPartTable) appendNewAggSlots() {
 
 func (t *radixPartTable) findOrInsertI64(k int64, isNull uint8) (int, error) {
 	h := radixHashInt64(k, isNull != 0, t.seed)
-	tag := uint32(h >> 32)
-	mask := uint64(len(t.buckets) - 1)
+	curGenHi := uint16(t.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := t.slotMeta
+	slots := t.slots
+	mask := uint64(len(meta) - 1)
 	slot := h & mask
 	for {
-		b := t.buckets[slot]
-		if b.entryIdx == 0 {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
 			break
 		}
-		if b.tag == tag {
-			e := &t.entI64[b.entryIdx-1]
+		if m == wantMeta {
+			idx := slots[slot]
+			e := &t.entI64[idx]
 			if e.key == k && e.isNull == isNull {
-				return int(b.entryIdx - 1), nil
+				return int(idx), nil
 			}
 		}
 		slot = (slot + 1) & mask
 	}
-	if (t.count+1)*10 > len(t.buckets)*6 {
+	if (t.count+1)*10 > len(meta)*6 {
 		if err := t.growBuckets(); err != nil {
 			return -1, err
 		}
-		mask = uint64(len(t.buckets) - 1)
+		curGenHi = uint16(t.gen) << 8
+		wantMeta = curGenHi | uint16(radixH2(h))
+		meta = t.slotMeta
+		slots = t.slots
+		mask = uint64(len(meta) - 1)
 		slot = h & mask
-		for t.buckets[slot].entryIdx != 0 {
+		for meta[slot]&0xFF00 == curGenHi {
 			slot = (slot + 1) & mask
 		}
 	}
@@ -1230,35 +1302,44 @@ func (t *radixPartTable) findOrInsertI64(k int64, isNull uint8) (int, error) {
 	t.count++
 	t.entI64 = append(t.entI64, radixEntryI64{key: k, isNull: isNull})
 	t.appendNewAggSlots()
-	t.buckets[slot] = radixBucket{entryIdx: uint32(idx + 1), tag: tag}
+	meta[slot] = wantMeta
+	slots[slot] = uint32(idx)
 	return idx, nil
 }
 
 func (t *radixPartTable) findOrInsertPair(k0, k1 int64, nullMask uint8) (int, error) {
 	h := radixHashInt64Pair(k0, k1, nullMask, t.seed)
-	tag := uint32(h >> 32)
-	mask := uint64(len(t.buckets) - 1)
+	curGenHi := uint16(t.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := t.slotMeta
+	slots := t.slots
+	mask := uint64(len(meta) - 1)
 	slot := h & mask
 	for {
-		b := t.buckets[slot]
-		if b.entryIdx == 0 {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
 			break
 		}
-		if b.tag == tag {
-			e := &t.entPair[b.entryIdx-1]
+		if m == wantMeta {
+			idx := slots[slot]
+			e := &t.entPair[idx]
 			if e.k0 == k0 && e.k1 == k1 && e.nullMask == nullMask {
-				return int(b.entryIdx - 1), nil
+				return int(idx), nil
 			}
 		}
 		slot = (slot + 1) & mask
 	}
-	if (t.count+1)*10 > len(t.buckets)*6 {
+	if (t.count+1)*10 > len(meta)*6 {
 		if err := t.growBuckets(); err != nil {
 			return -1, err
 		}
-		mask = uint64(len(t.buckets) - 1)
+		curGenHi = uint16(t.gen) << 8
+		wantMeta = curGenHi | uint16(radixH2(h))
+		meta = t.slotMeta
+		slots = t.slots
+		mask = uint64(len(meta) - 1)
 		slot = h & mask
-		for t.buckets[slot].entryIdx != 0 {
+		for meta[slot]&0xFF00 == curGenHi {
 			slot = (slot + 1) & mask
 		}
 	}
@@ -1269,35 +1350,44 @@ func (t *radixPartTable) findOrInsertPair(k0, k1 int64, nullMask uint8) (int, er
 	t.count++
 	t.entPair = append(t.entPair, radixEntryI64Pair{k0: k0, k1: k1, nullMask: nullMask})
 	t.appendNewAggSlots()
-	t.buckets[slot] = radixBucket{entryIdx: uint32(idx + 1), tag: tag}
+	meta[slot] = wantMeta
+	slots[slot] = uint32(idx)
 	return idx, nil
 }
 
 func (t *radixPartTable) findOrInsertStr(s []byte, isNull uint8) (int, error) {
 	h := radixHashString(s, isNull != 0, t.seed)
-	tag := uint32(h >> 32)
-	mask := uint64(len(t.buckets) - 1)
+	curGenHi := uint16(t.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := t.slotMeta
+	slots := t.slots
+	mask := uint64(len(meta) - 1)
 	slot := h & mask
 	for {
-		b := t.buckets[slot]
-		if b.entryIdx == 0 {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
 			break
 		}
-		if b.tag == tag {
-			e := &t.entStr[b.entryIdx-1]
+		if m == wantMeta {
+			idx := slots[slot]
+			e := &t.entStr[idx]
 			if e.isNull == isNull && (isNull != 0 || (int(e.length) == len(s) && bytes.Equal(t.strArena[e.off:e.off+uint64(e.length)], s))) {
-				return int(b.entryIdx - 1), nil
+				return int(idx), nil
 			}
 		}
 		slot = (slot + 1) & mask
 	}
-	if (t.count+1)*10 > len(t.buckets)*6 {
+	if (t.count+1)*10 > len(meta)*6 {
 		if err := t.growBuckets(); err != nil {
 			return -1, err
 		}
-		mask = uint64(len(t.buckets) - 1)
+		curGenHi = uint16(t.gen) << 8
+		wantMeta = curGenHi | uint16(radixH2(h))
+		meta = t.slotMeta
+		slots = t.slots
+		mask = uint64(len(meta) - 1)
 		slot = h & mask
-		for t.buckets[slot].entryIdx != 0 {
+		for meta[slot]&0xFF00 == curGenHi {
 			slot = (slot + 1) & mask
 		}
 	}
@@ -1319,35 +1409,44 @@ func (t *radixPartTable) findOrInsertStr(s []byte, isNull uint8) (int, error) {
 	}
 	t.entStr = append(t.entStr, radixEntryStr{off: off, length: length, isNull: isNull})
 	t.appendNewAggSlots()
-	t.buckets[slot] = radixBucket{entryIdx: uint32(idx + 1), tag: tag}
+	meta[slot] = wantMeta
+	slots[slot] = uint32(idx)
 	return idx, nil
 }
 
 func (t *radixPartTable) findOrInsertI64Str(k0 int64, s []byte, nullMask uint8) (int, error) {
 	h := radixHashInt64String(k0, s, nullMask, t.seed)
-	tag := uint32(h >> 32)
-	mask := uint64(len(t.buckets) - 1)
+	curGenHi := uint16(t.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := t.slotMeta
+	slots := t.slots
+	mask := uint64(len(meta) - 1)
 	slot := h & mask
 	for {
-		b := t.buckets[slot]
-		if b.entryIdx == 0 {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
 			break
 		}
-		if b.tag == tag {
-			e := &t.entI64Str[b.entryIdx-1]
+		if m == wantMeta {
+			idx := slots[slot]
+			e := &t.entI64Str[idx]
 			if e.k0 == k0 && e.nullMask == nullMask && (nullMask&2 != 0 || (int(e.length) == len(s) && bytes.Equal(t.strArena[e.off:e.off+uint64(e.length)], s))) {
-				return int(b.entryIdx - 1), nil
+				return int(idx), nil
 			}
 		}
 		slot = (slot + 1) & mask
 	}
-	if (t.count+1)*10 > len(t.buckets)*6 {
+	if (t.count+1)*10 > len(meta)*6 {
 		if err := t.growBuckets(); err != nil {
 			return -1, err
 		}
-		mask = uint64(len(t.buckets) - 1)
+		curGenHi = uint16(t.gen) << 8
+		wantMeta = curGenHi | uint16(radixH2(h))
+		meta = t.slotMeta
+		slots = t.slots
+		mask = uint64(len(meta) - 1)
 		slot = h & mask
-		for t.buckets[slot].entryIdx != 0 {
+		for meta[slot]&0xFF00 == curGenHi {
 			slot = (slot + 1) & mask
 		}
 	}
@@ -1369,35 +1468,44 @@ func (t *radixPartTable) findOrInsertI64Str(k0 int64, s []byte, nullMask uint8) 
 	}
 	t.entI64Str = append(t.entI64Str, radixEntryI64Str{k0: k0, off: off, length: length, nullMask: nullMask})
 	t.appendNewAggSlots()
-	t.buckets[slot] = radixBucket{entryIdx: uint32(idx + 1), tag: tag}
+	meta[slot] = wantMeta
+	slots[slot] = uint32(idx)
 	return idx, nil
 }
 
 func (t *radixPartTable) findOrInsertI64I64Str(k0, k1 int64, s []byte, nullMask uint8) (int, error) {
 	h := radixHashInt64Int64String(k0, k1, s, nullMask, t.seed)
-	tag := uint32(h >> 32)
-	mask := uint64(len(t.buckets) - 1)
+	curGenHi := uint16(t.gen) << 8
+	wantMeta := curGenHi | uint16(radixH2(h))
+	meta := t.slotMeta
+	slots := t.slots
+	mask := uint64(len(meta) - 1)
 	slot := h & mask
 	for {
-		b := t.buckets[slot]
-		if b.entryIdx == 0 {
+		m := meta[slot]
+		if m&0xFF00 != curGenHi {
 			break
 		}
-		if b.tag == tag {
-			e := &t.entI64I64Str[b.entryIdx-1]
+		if m == wantMeta {
+			idx := slots[slot]
+			e := &t.entI64I64Str[idx]
 			if e.k0 == k0 && e.k1 == k1 && e.nullMask == nullMask && (nullMask&4 != 0 || (int(e.length) == len(s) && bytes.Equal(t.strArena[e.off:e.off+uint64(e.length)], s))) {
-				return int(b.entryIdx - 1), nil
+				return int(idx), nil
 			}
 		}
 		slot = (slot + 1) & mask
 	}
-	if (t.count+1)*10 > len(t.buckets)*6 {
+	if (t.count+1)*10 > len(meta)*6 {
 		if err := t.growBuckets(); err != nil {
 			return -1, err
 		}
-		mask = uint64(len(t.buckets) - 1)
+		curGenHi = uint16(t.gen) << 8
+		wantMeta = curGenHi | uint16(radixH2(h))
+		meta = t.slotMeta
+		slots = t.slots
+		mask = uint64(len(meta) - 1)
 		slot = h & mask
-		for t.buckets[slot].entryIdx != 0 {
+		for meta[slot]&0xFF00 == curGenHi {
 			slot = (slot + 1) & mask
 		}
 	}
@@ -1419,7 +1527,8 @@ func (t *radixPartTable) findOrInsertI64I64Str(k0, k1 int64, s []byte, nullMask 
 	}
 	t.entI64I64Str = append(t.entI64I64Str, radixEntryI64I64Str{k0: k0, k1: k1, off: off, length: length, nullMask: nullMask})
 	t.appendNewAggSlots()
-	t.buckets[slot] = radixBucket{entryIdx: uint32(idx + 1), tag: tag}
+	meta[slot] = wantMeta
+	slots[slot] = uint32(idx)
 	return idx, nil
 }
 
@@ -2620,6 +2729,8 @@ func (c *radixPhase2Collector) harvestTable(
 	default: // radixOutAll
 		local := make([][]Value, 0, min(n, 1024))
 		var localMem int64
+		var valSlab []Value
+		slabPos := 0
 		for i := 0; i < n; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -2637,7 +2748,17 @@ func (c *radixPhase2Collector) harvestTable(
 					continue
 				}
 			}
-			row := tbl.materializeEntryOwned(i)
+			if slabPos+numCols > len(valSlab) {
+				rem := n - i
+				if rem > 256 {
+					rem = 256
+				}
+				valSlab = make([]Value, rem*numCols)
+				slabPos = 0
+			}
+			row := valSlab[slabPos : slabPos+numCols : slabPos+numCols]
+			slabPos += numCols
+			tbl.fillTuple(i, row, true)
 			localMem += tupleOwnedBytes(row)
 			if c.maxMem > 0 && localMem > c.maxMem {
 				return ErrMemoryLimitExceeded
@@ -2959,28 +3080,31 @@ func accumulateRowIntoAggStates(
 	}
 }
 
-func appendPreAggStrStates(b []byte, isNull byte, aggs []radixAggSpec, states []radixAggState, sb []byte, ss string, useStr bool) []byte {
-	b = append(b, isNull)
+func writePreAggStrStates(dst []byte, isNull byte, aggs []radixAggSpec, states []radixAggState, sb []byte, ss string, useStr bool) {
+	dst[0] = isNull
+	off := 1
 	for ai, spec := range aggs {
 		st := states[ai]
-		b = binary.LittleEndian.AppendUint64(b, uint64(st.count))
+		binary.LittleEndian.PutUint64(dst[off:], uint64(st.count))
+		off += 8
 		if spec.wireBytes >= 16 {
-			b = binary.LittleEndian.AppendUint64(b, uint64(st.i64))
+			binary.LittleEndian.PutUint64(dst[off:], uint64(st.i64))
+			off += 8
 		}
 		if spec.wireBytes == 24 {
-			b = binary.LittleEndian.AppendUint64(b, uint64(st.hi))
+			binary.LittleEndian.PutUint64(dst[off:], uint64(st.hi))
+			off += 8
 		}
 	}
 	if isNull != 0 {
-		b = binary.LittleEndian.AppendUint32(b, 0)
+		binary.LittleEndian.PutUint32(dst[off:], 0)
 	} else if useStr {
-		b = binary.LittleEndian.AppendUint32(b, uint32(len(ss)))
-		b = append(b, ss...)
+		binary.LittleEndian.PutUint32(dst[off:], uint32(len(ss)))
+		copy(dst[off+4:], ss)
 	} else {
-		b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-		b = append(b, sb...)
+		binary.LittleEndian.PutUint32(dst[off:], uint32(len(sb)))
+		copy(dst[off+4:], sb)
 	}
-	return b
 }
 
 // prepareExtractLUT precomputes extract(field FROM dict[code]) once per part
@@ -3129,14 +3253,21 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							h = xxh3.HashString(ss)
 						}
 						partIdx := int(h >> shift)
-						b := append(w.bufs[partIdx], 0)
-						b = binary.LittleEndian.AppendUint64(b, uint64(cnt))
+						strLen := len(sb)
 						if useStr {
-							b = binary.LittleEndian.AppendUint32(b, uint32(len(ss)))
-							b = append(b, ss...)
-						} else {
-							b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-							b = append(b, sb...)
+							strLen = len(ss)
+						}
+						b, n, err := w.reserveBuf(partIdx, 13+strLen, store)
+						if err != nil {
+							return err
+						}
+						b[n] = 0
+						binary.LittleEndian.PutUint64(b[n+1:], uint64(cnt))
+						binary.LittleEndian.PutUint32(b[n+9:], uint32(strLen))
+						if useStr {
+							copy(b[n+13:], ss)
+						} else if strLen > 0 {
+							copy(b[n+13:], sb)
 						}
 						w.bufs[partIdx] = b
 						w.counts[partIdx]++
@@ -3227,14 +3358,21 @@ func (cp *CompiledPlan) partitionBatchRadix(
 							h = xxh3.HashString(ss)
 						}
 						partIdx := int(h >> shift)
-						b := append(w.bufs[partIdx], 0)
-						b = binary.LittleEndian.AppendUint64(b, uint64(cnt))
+						strLen := len(sb)
 						if useStr {
-							b = binary.LittleEndian.AppendUint32(b, uint32(len(ss)))
-							b = append(b, ss...)
-						} else {
-							b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-							b = append(b, sb...)
+							strLen = len(ss)
+						}
+						b, n, err := w.reserveBuf(partIdx, 13+strLen, store)
+						if err != nil {
+							return err
+						}
+						b[n] = 0
+						binary.LittleEndian.PutUint64(b[n+1:], uint64(cnt))
+						binary.LittleEndian.PutUint32(b[n+9:], uint32(strLen))
+						if useStr {
+							copy(b[n+13:], ss)
+						} else if strLen > 0 {
+							copy(b[n+13:], sb)
 						}
 						w.bufs[partIdx] = b
 						w.counts[partIdx]++
@@ -3248,9 +3386,13 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				if nullCnt > 0 {
 					h := radixHashString(nil, true, 0)
 					partIdx := int(h >> shift)
-					b := append(w.bufs[partIdx], 1)
-					b = binary.LittleEndian.AppendUint64(b, uint64(nullCnt))
-					b = binary.LittleEndian.AppendUint32(b, 0)
+					b, n, err := w.reserveBuf(partIdx, 13, store)
+					if err != nil {
+						return err
+					}
+					b[n] = 1
+					binary.LittleEndian.PutUint64(b[n+1:], uint64(nullCnt))
+					binary.LittleEndian.PutUint32(b[n+9:], 0)
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
 					if len(b) >= bufLimit {
@@ -3424,7 +3566,15 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					}
 					partIdx := int(h >> shift)
 					base := int(uc) * numAggs
-					b := appendPreAggStrStates(w.bufs[partIdx], 0, aggs, dictAggs[base:base+numAggs], sb, ss, useStr)
+					strLen := len(sb)
+					if useStr {
+						strLen = len(ss)
+					}
+					b, n, err := w.reserveBuf(partIdx, plan.fixedBytes+strLen, store)
+					if err != nil {
+						return err
+					}
+					writePreAggStrStates(b[n:], 0, aggs, dictAggs[base:base+numAggs], sb, ss, useStr)
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
 					if len(b) >= bufLimit {
@@ -3436,7 +3586,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				if nullSeen {
 					h := radixHashString(nil, true, 0)
 					partIdx := int(h >> shift)
-					b := appendPreAggStrStates(w.bufs[partIdx], 1, aggs, nullAggs, nil, "", false)
+					b, n, err := w.reserveBuf(partIdx, plan.fixedBytes, store)
+					if err != nil {
+						return err
+					}
+					writePreAggStrStates(b[n:], 1, aggs, nullAggs, nil, "", false)
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
 					if len(b) >= bufLimit {
@@ -3528,13 +3682,20 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						h = xxh3.HashString(ss)
 					}
 					partIdx := int(h >> shift)
-					b := append(w.bufs[partIdx], 0)
+					strLen := len(sb)
 					if useStr {
-						b = binary.LittleEndian.AppendUint32(b, uint32(len(ss)))
-						b = append(b, ss...)
-					} else {
-						b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-						b = append(b, sb...)
+						strLen = len(ss)
+					}
+					b, n, err := w.reserveBuf(partIdx, 5+strLen, store)
+					if err != nil {
+						return err
+					}
+					b[n] = 0
+					binary.LittleEndian.PutUint32(b[n+1:], uint32(strLen))
+					if useStr {
+						copy(b[n+5:], ss)
+					} else if strLen > 0 {
+						copy(b[n+5:], sb)
 					}
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
@@ -3547,8 +3708,12 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				if nullSeen {
 					h := radixHashString(nil, true, 0)
 					partIdx := int(h >> shift)
-					b := append(w.bufs[partIdx], 1)
-					b = binary.LittleEndian.AppendUint32(b, 0)
+					b, n, err := w.reserveBuf(partIdx, 5, store)
+					if err != nil {
+						return err
+					}
+					b[n] = 1
+					binary.LittleEndian.PutUint32(b[n+1:], 0)
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
 					if len(b) >= bufLimit {
@@ -3576,37 +3741,108 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	}
 
 	// Fast inner loops for the hottest non-null dense shapes with direct slab writes.
-	if !filtered && batch.Visible == nil && plan.shape == radixShapeInt64 && plan.countStarOnly && !plan.intKeys[0].isExtract {
+	if !filtered && batch.Visible == nil && plan.shape == radixShapeInt64 && !plan.intKeys[0].isExtract && plan.nullMaskBytes == 1 {
 		kc := &batch.Columns[plan.intKeys[0].colSlot]
 		if kc.Valid == nil && kc.Missing == nil {
-			vals := kc.Int64s
-			for r, k0 := range vals {
-				if r&4095 == 0 {
-					if err := ctx.Err(); err != nil {
+			if plan.countStarOnly {
+				vals := kc.Int64s
+				for r, k0 := range vals {
+					if r&4095 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+					}
+					h := radixHashInt64(k0, false, 0)
+					partIdx := int(h >> shift)
+					b, n, err := w.reserveBuf(partIdx, 9, store)
+					if err != nil {
 						return err
 					}
-				}
-				h := radixHashInt64(k0, false, 0)
-				partIdx := int(h >> shift)
-				b := w.bufs[partIdx]
-				n := len(b)
-				if n+9 <= cap(b) {
-					b = b[:n+9]
 					b[n] = 0
 					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
-				} else {
-					b = append(b, 0)
-					b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-				}
-				w.bufs[partIdx] = b
-				w.counts[partIdx]++
-				if len(b) >= bufLimit {
-					if err := w.flushPart(partIdx, store); err != nil {
-						return err
+					w.bufs[partIdx] = b
+					w.counts[partIdx]++
+					if len(b) >= bufLimit {
+						if err := w.flushPart(partIdx, store); err != nil {
+							return err
+						}
 					}
 				}
+				return nil
 			}
-			return nil
+			if plan.valInputCount == 1 {
+				allDense := true
+				v0Slot := -1
+				v0Float := false
+				for _, inp := range plan.aggInputs {
+					ac := &batch.Columns[inp.colSlot]
+					if ac.Valid != nil || ac.Missing != nil {
+						allDense = false
+						break
+					}
+					if inp.needVal {
+						v0Slot = inp.colSlot
+						v0Float = inp.isFloat
+					}
+				}
+				if allDense && v0Slot >= 0 {
+					k0s := kc.Int64s
+					if !v0Float {
+						v0s := batch.Columns[v0Slot].Int64s
+						for r := 0; r < batch.Rows; r++ {
+							if r&4095 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							k0 := k0s[r]
+							h := radixHashInt64(k0, false, 0)
+							partIdx := int(h >> shift)
+							b, n, err := w.reserveBuf(partIdx, 17, store)
+							if err != nil {
+								return err
+							}
+							b[n] = 0
+							binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+							binary.LittleEndian.PutUint64(b[n+9:], uint64(v0s[r]))
+							w.bufs[partIdx] = b
+							w.counts[partIdx]++
+							if len(b) >= bufLimit {
+								if err := w.flushPart(partIdx, store); err != nil {
+									return err
+								}
+							}
+						}
+					} else {
+						v0s := batch.Columns[v0Slot].Float64s
+						for r := 0; r < batch.Rows; r++ {
+							if r&4095 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							k0 := k0s[r]
+							h := radixHashInt64(k0, false, 0)
+							partIdx := int(h >> shift)
+							b, n, err := w.reserveBuf(partIdx, 17, store)
+							if err != nil {
+								return err
+							}
+							b[n] = 0
+							binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+							binary.LittleEndian.PutUint64(b[n+9:], math.Float64bits(v0s[r]))
+							w.bufs[partIdx] = b
+							w.counts[partIdx]++
+							if len(b) >= bufLimit {
+								if err := w.flushPart(partIdx, store); err != nil {
+									return err
+								}
+							}
+						}
+					}
+					return nil
+				}
+			}
 		}
 	}
 
@@ -3636,18 +3872,13 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				k1 := k1s[r]
 				h := radixHashInt64Pair(k0, k1, 0, 0)
 				partIdx := int(h >> shift)
-				b := w.bufs[partIdx]
-				n := len(b)
-				if n+17 <= cap(b) {
-					b = b[:n+17]
-					b[n] = 0
-					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
-					binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
-				} else {
-					b = append(b, 0)
-					b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-					b = binary.LittleEndian.AppendUint64(b, uint64(k1))
+				b, n, err := w.reserveBuf(partIdx, 17, store)
+				if err != nil {
+					return err
 				}
+				b[n] = 0
+				binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+				binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
 				w.bufs[partIdx] = b
 				w.counts[partIdx]++
 				if len(b) >= bufLimit {
@@ -3657,6 +3888,79 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 			}
 			return nil
+		}
+		if allDense && plan.valInputCount == 1 {
+			v0Slot := -1
+			v0Float := false
+			for _, inp := range plan.aggInputs {
+				if inp.needVal {
+					v0Slot = inp.colSlot
+					v0Float = inp.isFloat
+					break
+				}
+			}
+			if v0Slot >= 0 {
+				k0s := c0.Int64s
+				k1s := c1.Int64s
+				if !v0Float {
+					v0s := batch.Columns[v0Slot].Int64s
+					for r := 0; r < batch.Rows; r++ {
+						if r&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						k0 := k0s[r]
+						k1 := k1s[r]
+						h := radixHashInt64Pair(k0, k1, 0, 0)
+						partIdx := int(h >> shift)
+						b, n, err := w.reserveBuf(partIdx, 25, store)
+						if err != nil {
+							return err
+						}
+						b[n] = 0
+						binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+						binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
+						binary.LittleEndian.PutUint64(b[n+17:], uint64(v0s[r]))
+						w.bufs[partIdx] = b
+						w.counts[partIdx]++
+						if len(b) >= bufLimit {
+							if err := w.flushPart(partIdx, store); err != nil {
+								return err
+							}
+						}
+					}
+				} else {
+					v0s := batch.Columns[v0Slot].Float64s
+					for r := 0; r < batch.Rows; r++ {
+						if r&4095 == 0 {
+							if err := ctx.Err(); err != nil {
+								return err
+							}
+						}
+						k0 := k0s[r]
+						k1 := k1s[r]
+						h := radixHashInt64Pair(k0, k1, 0, 0)
+						partIdx := int(h >> shift)
+						b, n, err := w.reserveBuf(partIdx, 25, store)
+						if err != nil {
+							return err
+						}
+						b[n] = 0
+						binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+						binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
+						binary.LittleEndian.PutUint64(b[n+17:], math.Float64bits(v0s[r]))
+						w.bufs[partIdx] = b
+						w.counts[partIdx]++
+						if len(b) >= bufLimit {
+							if err := w.flushPart(partIdx, store); err != nil {
+								return err
+							}
+						}
+					}
+				}
+				return nil
+			}
 		}
 		if allDense && plan.valInputCount == 2 {
 			v0Slot, v1Slot := -1, -1
@@ -3690,22 +3994,15 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					k1 := k1s[r]
 					h := radixHashInt64Pair(k0, k1, 0, 0)
 					partIdx := int(h >> shift)
-					b := w.bufs[partIdx]
-					n := len(b)
-					if n+33 <= cap(b) {
-						b = b[:n+33]
-						b[n] = 0
-						binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
-						binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
-						binary.LittleEndian.PutUint64(b[n+17:], uint64(v0s[r]))
-						binary.LittleEndian.PutUint64(b[n+25:], uint64(v1s[r]))
-					} else {
-						b = append(b, 0)
-						b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-						b = binary.LittleEndian.AppendUint64(b, uint64(k1))
-						b = binary.LittleEndian.AppendUint64(b, uint64(v0s[r]))
-						b = binary.LittleEndian.AppendUint64(b, uint64(v1s[r]))
+					b, n, err := w.reserveBuf(partIdx, 33, store)
+					if err != nil {
+						return err
 					}
+					b[n] = 0
+					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+					binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
+					binary.LittleEndian.PutUint64(b[n+17:], uint64(v0s[r]))
+					binary.LittleEndian.PutUint64(b[n+25:], uint64(v1s[r]))
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
 					if len(b) >= bufLimit {
@@ -3735,20 +4032,15 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					sb := dictBytes[uc]
 					h := radixHashInt64String(k0, sb, 0, 0)
 					partIdx := int(h >> shift)
-					b := w.bufs[partIdx]
-					n := len(b)
-					need := n + 13 + len(sb)
-					if need <= cap(b) {
-						b = b[:need]
-						b[n] = 0
-						binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
-						binary.LittleEndian.PutUint32(b[n+9:], uint32(len(sb)))
+					b, n, err := w.reserveBuf(partIdx, 13+len(sb), store)
+					if err != nil {
+						return err
+					}
+					b[n] = 0
+					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+					binary.LittleEndian.PutUint32(b[n+9:], uint32(len(sb)))
+					if len(sb) > 0 {
 						copy(b[n+13:], sb)
-					} else {
-						b = append(b, 0)
-						b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-						b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-						b = append(b, sb...)
 					}
 					w.bufs[partIdx] = b
 					w.counts[partIdx]++
@@ -3759,18 +4051,13 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 				h := radixHashInt64String(k0, nil, 2, 0)
 				partIdx := int(h >> shift)
-				b := w.bufs[partIdx]
-				n := len(b)
-				if n+13 <= cap(b) {
-					b = b[:n+13]
-					b[n] = 2
-					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
-					binary.LittleEndian.PutUint32(b[n+9:], 0)
-				} else {
-					b = append(b, 2)
-					b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-					b = binary.LittleEndian.AppendUint32(b, 0)
+				b, n, err := w.reserveBuf(partIdx, 13, store)
+				if err != nil {
+					return err
 				}
+				b[n] = 2
+				binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+				binary.LittleEndian.PutUint32(b[n+9:], 0)
 				w.bufs[partIdx] = b
 				w.counts[partIdx]++
 				if len(b) >= bufLimit {
@@ -3847,26 +4134,16 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				}
 				h := radixHashInt64Int64String(k0, k1, sb, keyMask, 0)
 				partIdx := int(h >> shift)
-				b := w.bufs[partIdx]
-				n := len(b)
-				need := n + 21 + len(sb)
-				if need <= cap(b) {
-					b = b[:need]
-					b[n] = keyMask
-					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
-					binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
-					binary.LittleEndian.PutUint32(b[n+17:], uint32(len(sb)))
-					if len(sb) > 0 {
-						copy(b[n+21:], sb)
-					}
-				} else {
-					b = append(b, keyMask)
-					b = binary.LittleEndian.AppendUint64(b, uint64(k0))
-					b = binary.LittleEndian.AppendUint64(b, uint64(k1))
-					b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-					if len(sb) > 0 {
-						b = append(b, sb...)
-					}
+				b, n, err := w.reserveBuf(partIdx, 21+len(sb), store)
+				if err != nil {
+					return err
+				}
+				b[n] = keyMask
+				binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
+				binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
+				binary.LittleEndian.PutUint32(b[n+17:], uint32(len(sb)))
+				if len(sb) > 0 {
+					copy(b[n+21:], sb)
 				}
 				w.bufs[partIdx] = b
 				w.counts[partIdx]++
@@ -4004,7 +4281,19 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		if plan.dictPreAggStrAggs {
 			clear(singleRowStates)
 			accumulateRowIntoAggStates(singleRowStates, plan.aggs, hAggs, r, sem)
-			b := appendPreAggStrStates(w.bufs[partIdx], byte(mask&1), plan.aggs, singleRowStates, sb, ss, useStr)
+			strLen := 0
+			if mask&1 == 0 {
+				if useStr {
+					strLen = len(ss)
+				} else {
+					strLen = len(sb)
+				}
+			}
+			b, n, err := w.reserveBuf(partIdx, plan.fixedBytes+strLen, store)
+			if err != nil {
+				return err
+			}
+			writePreAggStrStates(b[n:], byte(mask&1), plan.aggs, singleRowStates, sb, ss, useStr)
 			w.bufs[partIdx] = b
 			w.counts[partIdx]++
 			if len(b) >= bufLimit {
@@ -4013,15 +4302,26 @@ func (cp *CompiledPlan) partitionBatchRadix(
 			return nil
 		}
 		if plan.dictPreAggStrNoAgg {
-			b := append(w.bufs[partIdx], byte(mask&1))
-			if mask&1 != 0 {
-				b = binary.LittleEndian.AppendUint32(b, 0)
-			} else if useStr {
-				b = binary.LittleEndian.AppendUint32(b, uint32(len(ss)))
-				b = append(b, ss...)
-			} else {
-				b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-				b = append(b, sb...)
+			strLen := 0
+			if mask&1 == 0 {
+				if useStr {
+					strLen = len(ss)
+				} else {
+					strLen = len(sb)
+				}
+			}
+			b, n, err := w.reserveBuf(partIdx, 5+strLen, store)
+			if err != nil {
+				return err
+			}
+			b[n] = byte(mask & 1)
+			binary.LittleEndian.PutUint32(b[n+1:], uint32(strLen))
+			if strLen > 0 {
+				if useStr {
+					copy(b[n+5:], ss)
+				} else {
+					copy(b[n+5:], sb)
+				}
 			}
 			w.bufs[partIdx] = b
 			w.counts[partIdx]++
@@ -4040,15 +4340,33 @@ func (cp *CompiledPlan) partitionBatchRadix(
 			}
 		}
 
-		b := appendNullMask(w.bufs[partIdx], mask, maskBytes)
+		strLen := 0
+		strIsNull := plan.hasStrKey && (mask>>uint(plan.numIntKeys))&1 != 0
+		if plan.hasStrKey && !strIsNull {
+			if useStr {
+				strLen = len(ss)
+			} else {
+				strLen = len(sb)
+			}
+		}
+		b, n, err := w.reserveBuf(partIdx, plan.fixedBytes+strLen, store)
+		if err != nil {
+			return err
+		}
+		off := n
+		writeNullMask(b[off:], mask, maskBytes)
+		off += maskBytes
 		if plan.numIntKeys >= 1 {
-			b = binary.LittleEndian.AppendUint64(b, uint64(k0))
+			binary.LittleEndian.PutUint64(b[off:], uint64(k0))
+			off += 8
 		}
 		if plan.numIntKeys == 2 {
-			b = binary.LittleEndian.AppendUint64(b, uint64(k1))
+			binary.LittleEndian.PutUint64(b[off:], uint64(k1))
+			off += 8
 		}
 		if plan.dictPreAggStr {
-			b = binary.LittleEndian.AppendUint64(b, 1)
+			binary.LittleEndian.PutUint64(b[off:], 1)
+			off += 8
 		}
 		for j := range hAggs {
 			hi := &hAggs[j]
@@ -4056,24 +4374,23 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				continue
 			}
 			if mask&hi.nullBit != 0 {
-				b = binary.LittleEndian.AppendUint64(b, 0)
-				continue
-			}
-			if hi.isFloat {
-				b = binary.LittleEndian.AppendUint64(b, math.Float64bits(hi.float64s[r]))
+				binary.LittleEndian.PutUint64(b[off:], 0)
+			} else if hi.isFloat {
+				binary.LittleEndian.PutUint64(b[off:], math.Float64bits(hi.float64s[r]))
 			} else {
-				b = binary.LittleEndian.AppendUint64(b, uint64(hi.int64s[r]))
+				binary.LittleEndian.PutUint64(b[off:], uint64(hi.int64s[r]))
 			}
+			off += 8
 		}
 		if plan.hasStrKey {
-			if (mask>>uint(plan.numIntKeys))&1 != 0 {
-				b = binary.LittleEndian.AppendUint32(b, 0)
-			} else if useStr {
-				b = binary.LittleEndian.AppendUint32(b, uint32(len(ss)))
-				b = append(b, ss...)
-			} else {
-				b = binary.LittleEndian.AppendUint32(b, uint32(len(sb)))
-				b = append(b, sb...)
+			binary.LittleEndian.PutUint32(b[off:], uint32(strLen))
+			off += 4
+			if strLen > 0 {
+				if useStr {
+					copy(b[off:], ss)
+				} else {
+					copy(b[off:], sb)
+				}
 			}
 		}
 		w.bufs[partIdx] = b
@@ -4527,9 +4844,15 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 			subBudget = budget / 2
 		}
 		subShiftSeq := uint(4 * (radixMaxRecursiveDepth - (depth + 1)))
+		var subReusable *radixPartTable
+		defer func() {
+			if subReusable != nil {
+				releaseRadixPartTable(subReusable)
+			}
+		}()
 		for sp := 0; sp < subParts; sp++ {
 			subSeq := partSeq + (int64(sp) << subShiftSeq)
-			if err := aggregatePartition(wCtx, subStore, sp, subSeq, depth+1, nextSeed, subBudget, nil, chunkScratch, scratch); err != nil {
+			if err := aggregatePartition(wCtx, subStore, sp, subSeq, depth+1, nextSeed, subBudget, &subReusable, chunkScratch, scratch); err != nil {
 				return err
 			}
 		}
