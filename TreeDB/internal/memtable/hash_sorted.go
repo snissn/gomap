@@ -23,9 +23,12 @@ const (
 	// Heuristic for initial hash map sizing from configured memtable capacity.
 	// Hash-sorted entries carry map/table overhead beyond key/value payload,
 	// so use a conservative bytes-per-entry estimate to avoid over-allocation.
-	hashSortedEstimatedBytesPerEntry = 64
-	hashSortedMinInitialEntries      = 128
-	hashSortedMaxInitialEntries      = 1 << 20
+	hashSortedEstimatedBytesPerEntry  = 64
+	hashSortedMinInitialEntries       = 128
+	hashSortedMaxInitialEntries       = 1 << 20
+	hashArenaMinChunkCap              = 64 * 1024
+	hashArenaMaxChunkCap              = 4 << 20 // 4 MiB cap per chunk
+	hashArenaMaxRetainedFirstChunkCap = 256 * 1024
 )
 
 func hashEntryValueSize(flags byte, value []byte) int {
@@ -40,6 +43,7 @@ func hashEntryValueSize(flags byte, value []byte) int {
 
 type hashArena struct {
 	chunks  [][]byte
+	curIdx  int
 	cur     []byte
 	off     int
 	nextCap int
@@ -50,21 +54,97 @@ func (a *hashArena) alloc(n int) []byte {
 		return nil
 	}
 	if a.cur == nil || cap(a.cur)-a.off < n {
-		c := a.nextCap
-		if c < 64*1024 {
-			c = 64 * 1024
+		reused := false
+		for a.curIdx+1 < len(a.chunks) {
+			a.curIdx++
+			c := a.chunks[a.curIdx]
+			c = c[:cap(c)]
+			a.chunks[a.curIdx] = c
+			if cap(c) >= n {
+				a.cur = c
+				a.off = 0
+				reused = true
+				break
+			}
 		}
-		if c < n {
-			c = n
+		if !reused {
+			c := a.nextCap
+			if c < hashArenaMinChunkCap {
+				c = hashArenaMinChunkCap
+			}
+			if c > hashArenaMaxChunkCap {
+				c = hashArenaMaxChunkCap
+			}
+			if c < n {
+				c = n
+			}
+			a.cur = make([]byte, c)
+			a.chunks = append(a.chunks, a.cur)
+			a.curIdx = len(a.chunks) - 1
+			a.off = 0
+			next := c * 2
+			if next > hashArenaMaxChunkCap {
+				next = hashArenaMaxChunkCap
+			}
+			a.nextCap = next
 		}
-		a.cur = make([]byte, c)
-		a.chunks = append(a.chunks, a.cur)
-		a.off = 0
-		a.nextCap = c * 2
 	}
 	b := a.cur[a.off : a.off+n]
 	a.off += n
 	return b
+}
+
+func (a *hashArena) releaseAll() {
+	clear(a.chunks)
+	a.chunks = nil
+	a.curIdx = 0
+	a.cur = nil
+	a.off = 0
+	a.nextCap = 0
+}
+
+func (a *hashArena) resetWithLimit(maxBytes int) {
+	if maxBytes <= 0 || len(a.chunks) == 0 {
+		a.releaseAll()
+		return
+	}
+	keep := 0
+	total := 0
+	for _, c := range a.chunks {
+		cc := cap(c)
+		if cc <= 0 {
+			continue
+		}
+		if total+cc > maxBytes {
+			break
+		}
+		c = c[:cc]
+		a.chunks[keep] = c
+		keep++
+		total += cc
+	}
+	if keep == 0 {
+		a.releaseAll()
+		return
+	}
+	clear(a.chunks[keep:])
+	a.chunks = a.chunks[:keep]
+	a.curIdx = 0
+	a.cur = a.chunks[0]
+	a.off = 0
+	next := cap(a.chunks[keep-1]) * 2
+	if next > hashArenaMaxChunkCap {
+		next = hashArenaMaxChunkCap
+	}
+	a.nextCap = next
+}
+
+func (a *hashArena) retainedBytes() int64 {
+	var total int64
+	for _, c := range a.chunks {
+		total += int64(cap(c))
+	}
+	return total
 }
 
 func (a *hashArena) copyBytes(src []byte) []byte {
@@ -77,18 +157,20 @@ func (a *hashArena) copyBytes(src []byte) []byte {
 }
 
 type HashSorted struct {
-	mu          sync.RWMutex
-	items       map[string]uint32
-	entries     []hashEntry
-	sizeBytes   int64
-	maxKey      string
-	hasMaxKey   bool
-	sortedKeys  []string
-	sortedDel   []bool
-	sortedValid bool
-	frozen      bool
-	hasDeletes  bool
-	arena       hashArena
+	mu           sync.RWMutex
+	items        map[string]uint32
+	itemsCapHint int
+	itemsPeakLen int
+	entries      []hashEntry
+	sizeBytes    int64
+	maxKey       string
+	hasMaxKey    bool
+	sortedKeys   []string
+	sortedDel    []bool
+	sortedValid  bool
+	frozen       bool
+	hasDeletes   bool
+	arena        hashArena
 
 	// Incremental ordering:
 	// We record first-seen keys into pendingKeys and seal them into chunk slices.
@@ -132,10 +214,11 @@ func NewHashSortedWithCapacityAndIndexer(capacity int, indexer *HashSortedIndexe
 	}
 	initialEntries := hashSortedInitialEntries(capacity)
 	m := &HashSorted{
-		items:       make(map[string]uint32, initialEntries),
-		entries:     make([]hashEntry, 0, initialEntries),
-		sortedValid: true,
-		indexer:     indexer,
+		items:        make(map[string]uint32, initialEntries),
+		itemsCapHint: initialEntries,
+		entries:      make([]hashEntry, 0, initialEntries),
+		sortedValid:  true,
+		indexer:      indexer,
 	}
 	m.index.cond = sync.NewCond(&m.index.mu)
 	return m
@@ -157,18 +240,40 @@ func hashSortedInitialEntries(capacity int) int {
 
 func (a *hashArena) resetKeepFirstChunk() {
 	if len(a.chunks) == 0 {
-		a.cur = nil
-		a.off = 0
-		a.nextCap = 0
+		a.releaseAll()
 		return
 	}
 	first := a.chunks[0]
+	if cap(first) > hashArenaMaxRetainedFirstChunkCap {
+		a.releaseAll()
+		return
+	}
 	first = first[:cap(first)]
+	clear(a.chunks[1:])
 	a.chunks = a.chunks[:1]
 	a.chunks[0] = first
+	a.curIdx = 0
 	a.cur = first
 	a.off = 0
-	a.nextCap = cap(first) * 2
+	next := cap(first) * 2
+	if next > hashArenaMaxChunkCap {
+		next = hashArenaMaxChunkCap
+	}
+	a.nextCap = next
+}
+
+func (m *HashSorted) waitIndexerAndFinalize() {
+	m.mu.RLock()
+	finalizeDone := m.finalizeDone
+	target := m.nextSeq
+	m.mu.RUnlock()
+	if finalizeDone != nil {
+		<-finalizeDone
+		m.mu.RLock()
+		target = m.nextSeq
+		m.mu.RUnlock()
+	}
+	m.index.wait(target)
 }
 
 // Reset clears all entries while retaining internal allocations.
@@ -176,24 +281,17 @@ func (m *HashSorted) Reset() {
 	// Reset can be used to reuse the same memtable instance for full clears.
 	// Because incremental indexing is asynchronous, wait for in-flight chunks to
 	// finish before reusing the arena memory.
-	m.mu.RLock()
-	finalizeDone := m.finalizeDone
-	m.mu.RUnlock()
-	if finalizeDone != nil {
-		<-finalizeDone
-	}
-
-	target := m.nextSeq
-	m.index.wait(target)
+	m.waitIndexerAndFinalize()
 
 	m.mu.Lock()
-
-	clear(m.items)
-	for i := range m.entries {
-		m.entries[i] = hashEntry{}
+	if len(m.items) > m.itemsPeakLen {
+		m.itemsPeakLen = len(m.items)
 	}
+	clear(m.items)
+	clear(m.entries)
 	m.entries = m.entries[:0]
 	m.sizeBytes = 0
+	clear(m.sortedKeys)
 	m.sortedKeys = m.sortedKeys[:0]
 	m.sortedDel = m.sortedDel[:0]
 	m.sortedValid = true
@@ -201,6 +299,7 @@ func (m *HashSorted) Reset() {
 	m.hasDeletes = false
 	m.maxKey = ""
 	m.hasMaxKey = false
+	clear(m.pendingKeys)
 	m.pendingKeys = nil
 	m.pendingBytes = 0
 	m.pendingSorted = false
@@ -210,6 +309,149 @@ func (m *HashSorted) Reset() {
 	m.finalizeDone = nil
 	m.arena.resetKeepFirstChunk()
 	m.mu.Unlock()
+}
+
+// ResetWithCapacityLimit clears all entries after waiting for any pending
+// asynchronous indexer/finalizer work and bounds retained map, slice, and
+// arena capacity to the target byte budget. When capacity <= 0, all backing
+// storage is released.
+func (m *HashSorted) ResetWithCapacityLimit(capacity int) {
+	m.waitIndexerAndFinalize()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if len(m.items) > m.itemsPeakLen {
+		m.itemsPeakLen = len(m.items)
+	}
+
+	if capacity <= 0 {
+		m.items = make(map[string]uint32)
+		m.itemsCapHint = 0
+		m.itemsPeakLen = 0
+		clear(m.entries)
+		m.entries = nil
+		clear(m.sortedKeys)
+		m.sortedKeys = nil
+		m.sortedDel = nil
+		m.arena.releaseAll()
+	} else {
+		targetEntries := hashSortedInitialEntries(capacity)
+		maxRetainEntries := targetEntries * 2
+		if maxRetainEntries < hashSortedMinInitialEntries*2 {
+			maxRetainEntries = hashSortedMinInitialEntries * 2
+		}
+		if m.items == nil || m.itemsPeakLen > maxRetainEntries || m.itemsCapHint > maxRetainEntries {
+			m.items = make(map[string]uint32, targetEntries)
+			m.itemsCapHint = targetEntries
+		} else {
+			clear(m.items)
+			if m.itemsPeakLen > m.itemsCapHint {
+				m.itemsCapHint = m.itemsPeakLen
+			}
+		}
+		m.itemsPeakLen = 0
+
+		clear(m.entries)
+		if cap(m.entries) > maxRetainEntries {
+			m.entries = make([]hashEntry, 0, targetEntries)
+		} else {
+			m.entries = m.entries[:0]
+		}
+
+		clear(m.sortedKeys)
+		if cap(m.sortedKeys) > maxRetainEntries {
+			m.sortedKeys = nil
+		} else {
+			m.sortedKeys = m.sortedKeys[:0]
+		}
+
+		if cap(m.sortedDel) > maxRetainEntries {
+			m.sortedDel = nil
+		} else {
+			m.sortedDel = m.sortedDel[:0]
+		}
+
+		m.arena.resetWithLimit(capacity)
+	}
+
+	m.sizeBytes = 0
+	m.sortedValid = true
+	m.frozen = false
+	m.hasDeletes = false
+	m.maxKey = ""
+	m.hasMaxKey = false
+	clear(m.pendingKeys)
+	m.pendingKeys = nil
+	m.pendingBytes = 0
+	m.pendingSorted = false
+	m.nextSeq = 0
+	if capacity <= 0 {
+		m.index.resetDropDone()
+	} else {
+		m.index.reset()
+	}
+	m.finalizeOnce = sync.Once{}
+	m.finalizeDone = nil
+}
+
+// TrimQuiescent releases arena chunks and replaces oversized map/slice
+// backings when the table is empty and not frozen.
+func (m *HashSorted) TrimQuiescent() bool {
+	if m == nil {
+		return false
+	}
+	m.waitIndexerAndFinalize()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.items) != 0 || m.frozen {
+		return false
+	}
+	m.items = make(map[string]uint32)
+	m.itemsCapHint = 0
+	m.itemsPeakLen = 0
+	clear(m.entries)
+	m.entries = nil
+	clear(m.sortedKeys)
+	m.sortedKeys = nil
+	m.sortedDel = nil
+	clear(m.pendingKeys)
+	m.pendingKeys = nil
+	m.pendingBytes = 0
+	m.pendingSorted = false
+	m.sizeBytes = 0
+	m.sortedValid = true
+	m.hasDeletes = false
+	m.maxKey = ""
+	m.hasMaxKey = false
+	m.nextSeq = 0
+	m.index.resetDropDone()
+	m.finalizeOnce = sync.Once{}
+	m.finalizeDone = nil
+	m.arena.releaseAll()
+	return true
+}
+
+// ArenaRetainedBytes returns the total byte capacity of arena chunks retained
+// by this HashSorted table.
+func (m *HashSorted) ArenaRetainedBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.arena.retainedBytes()
+}
+
+// EntryCapacity returns the capacity of the internal entries slice.
+func (m *HashSorted) EntryCapacity() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cap(m.entries)
 }
 
 func (m *HashSorted) ApplyStealSortedBatch(entries []batchpkg.Entry, onKey func(key []byte)) {
@@ -1287,6 +1529,14 @@ func (idx *hashSortedIndex) reset() {
 	if idx.done != nil {
 		clear(idx.done)
 	}
+	idx.mu.Unlock()
+}
+
+func (idx *hashSortedIndex) resetDropDone() {
+	idx.mu.Lock()
+	idx.runs = nil
+	idx.doneTo = 0
+	idx.done = nil
 	idx.mu.Unlock()
 }
 
