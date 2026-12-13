@@ -3,9 +3,9 @@ package valuelog
 import "io"
 
 const (
-	readAheadWindowSlots        = 4
+	readAheadWindowSlots        = 24
 	readAheadWindowSlotBytes    = 128 << 10                                       // 128 KiB per slot
-	defaultReadAheadWindowBytes = readAheadWindowSlots * readAheadWindowSlotBytes // 512 KiB total
+	defaultReadAheadWindowBytes = readAheadWindowSlots * readAheadWindowSlotBytes // 3 MiB max total (grown lazily per used slot)
 )
 
 type readAheadWindowSlot struct {
@@ -17,12 +17,13 @@ type readAheadWindowSlot struct {
 }
 
 // ReadAheadWindow is a bounded, caller-owned multi-slot sequential read-ahead
-// buffer (4 x 128 KiB = 512 KiB contiguous backing) for unmapped value-log
-// ReadAt paths (such as scan iterators reading leaf_vlog segments when
-// CurrentWritableMmap=false). Maintaining 4 segment slots prevents thrashing
-// when a sorted B+Tree scan alternates across multiple leaf_vlog segments.
-// It supports both forward and reverse scans, is not concurrency-safe, and
-// must be Reset before reuse.
+// buffer (up to 24 x 128 KiB = 3 MiB contiguous backing, grown lazily per used
+// slot) for unmapped value-log ReadAt paths (such as scan iterators reading
+// leaf_vlog segments when CurrentWritableMmap=false). Maintaining up to 24
+// segment slots prevents LRU thrashing when a sorted B+Tree scan alternates
+// across parallel flush-apply leaf_vlog segments, while single-segment scans
+// allocate only 128 KiB. It supports both forward and reverse scans, is not
+// concurrency-safe, and must be Reset before reuse.
 type ReadAheadWindow struct {
 	slots  [readAheadWindowSlots]readAheadWindowSlot
 	active int
@@ -110,8 +111,10 @@ func (w *ReadAheadWindow) bind(fileID uint32, base io.ReaderAt) io.ReaderAt {
 			return w
 		}
 		if s.base == nil {
-			evict = i
-			evictTick = 0
+			if evictTick != 0 {
+				evict = i
+				evictTick = 0
+			}
 		} else if s.tick < evictTick {
 			evict = i
 			evictTick = s.tick
@@ -139,10 +142,19 @@ func (w *ReadAheadWindow) ReadAt(p []byte, off int64) (int, error) {
 		w.reads++
 		return slot.base.ReadAt(p, off)
 	}
-	if cap(w.buf) < defaultReadAheadWindowBytes {
-		w.buf = make([]byte, defaultReadAheadWindowBytes)
-	} else if len(w.buf) < defaultReadAheadWindowBytes {
-		w.buf = w.buf[:defaultReadAheadWindowBytes]
+	needCap := (w.active + 1) * readAheadWindowSlotBytes
+	if len(w.buf) < needCap {
+		if cap(w.buf) >= needCap {
+			w.buf = w.buf[:needCap]
+		} else {
+			nextCap := max(needCap, len(w.buf)*2)
+			if nextCap > defaultReadAheadWindowBytes {
+				nextCap = defaultReadAheadWindowBytes
+			}
+			nextBuf := make([]byte, nextCap)
+			copy(nextBuf, w.buf)
+			w.buf = nextBuf
+		}
 	}
 	slotOff := w.active * readAheadWindowSlotBytes
 	slotBuf := w.buf[slotOff : slotOff+readAheadWindowSlotBytes]

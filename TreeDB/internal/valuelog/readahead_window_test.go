@@ -2,6 +2,7 @@ package valuelog
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -187,5 +188,85 @@ func TestReadAheadWindow_MultiSegmentInterleavedNoThrash(t *testing.T) {
 	}
 	if win.Hits() < segs*perSegRec-6 {
 		t.Fatalf("interleaved 3-segment scan hits=%d, want >= %d", win.Hits(), segs*perSegRec-6)
+	}
+}
+
+// TestReadAheadWindow_18SegmentInterleavedNoThrash verifies that a sorted scan
+// alternating across 18 active unmapped leaf_vlog segments (e.g. under
+// flush_apply_concurrency=8 with CurrentWritableMmap=false) stays resident in
+// the 24-slot ReadAheadWindow without LRU thrashing, while single-segment scans
+// keep lazy allocation bounded to 1 slot (128 KiB).
+func TestReadAheadWindow_18SegmentInterleavedNoThrash(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		segs      = 18
+		perSegRec = 16
+	)
+	files := make([]*File, segs)
+	ptrs := make([][]page.ValuePtr, segs)
+	wants := make([][][]byte, segs)
+	for s := 0; s < segs; s++ {
+		path := filepath.Join(dir, fmt.Sprintf("value-l0-seg-%02d.log", s+1))
+		fileID, err := EncodeFileID(0, uint32(s+1))
+		if err != nil {
+			t.Fatalf("EncodeFileID(%d): %v", s, err)
+		}
+		w, err := NewWriter(path, fileID)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", s, err)
+		}
+		ptrs[s] = make([]page.ValuePtr, perSegRec)
+		wants[s] = make([][]byte, perSegRec)
+		for i := 0; i < perSegRec; i++ {
+			val := bytes.Repeat([]byte{byte('a' + ((s*perSegRec + i) % 26))}, 1500)
+			wants[s][i] = val
+			ptr, err := w.Append(0, nil, uint64(s*1000+i+1), val)
+			if err != nil {
+				_ = w.Close()
+				t.Fatalf("Append(%d,%d): %v", s, i, err)
+			}
+			ptrs[s][i] = ptr
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", s, err)
+		}
+		raw, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Open(%d): %v", s, err)
+		}
+		defer raw.Close()
+		vf := &File{ID: fileID, Path: path, File: raw}
+		vf.currentWritable.Store(true)
+		files[s] = vf
+	}
+
+	// Single-segment scan must allocate only 1 slot (128 KiB), not all 24 slots.
+	var singleWin ReadAheadWindow
+	dst := make([]byte, 0, 4096)
+	if _, _, err := files[0].ReadUnsafeToWithWindow(ptrs[0][0], true, dst[:0], &singleWin); err != nil {
+		t.Fatalf("single-segment read: %v", err)
+	}
+	if len(singleWin.buf) != readAheadWindowSlotBytes {
+		t.Fatalf("single-segment lazy backing=%d want %d", len(singleWin.buf), readAheadWindowSlotBytes)
+	}
+
+	// 18-segment strictly interleaved scan must keep all 18 segments warm.
+	var win ReadAheadWindow
+	for i := 0; i < perSegRec; i++ {
+		for s := 0; s < segs; s++ {
+			got, _, err := files[s].ReadUnsafeToWithWindow(ptrs[s][i], true, dst[:0], &win)
+			if err != nil {
+				t.Fatalf("interleaved ReadUnsafeToWithWindow(seg=%d, i=%d): %v", s, i, err)
+			}
+			if !bytes.Equal(got, wants[s][i]) {
+				t.Fatalf("interleaved mismatch(seg=%d, i=%d)", s, i)
+			}
+		}
+	}
+	if win.Reads() > 36 {
+		t.Fatalf("interleaved 18-segment scan issued %d ReadAt calls for %d records, want <= 36", win.Reads(), segs*perSegRec)
+	}
+	if win.Hits() < segs*perSegRec-36 {
+		t.Fatalf("interleaved 18-segment scan hits=%d, want >= %d", win.Hits(), segs*perSegRec-36)
 	}
 }
