@@ -171,6 +171,7 @@ func (t *Tree) initOwnedProjectionIterator(it *Iterator, start, end []byte, read
 		verifyAlways:   t.pager != nil && t.pager.VerifyOnRead(),
 		nodeKeyScratch: nodeKey, ownedStack: stack,
 		leafRefScratch: leaf[:0], boundedLeafReader: readLeaf,
+		leafEndBound: -1,
 	}
 	it.leafState.keyScratch = combinedKey[:0]
 	it.leafState.fixedScratch = true

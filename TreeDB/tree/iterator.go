@@ -37,6 +37,7 @@ type iteratorReusableBuffers struct {
 	stack              []CursorItem
 	prefetchPtrs       []page.ValuePtr
 	prefetchKeys       [][]byte
+	prefetchKeysArena  []byte
 	prefetchVals       [][]byte
 	prefetchKeyScratch []byte
 	ptrScratch         []byte
@@ -79,20 +80,24 @@ const (
 	iteratorLeafPrefixCompressedFlag uint16 = 0x8000
 	iteratorLeafColumnarFlag         uint16 = 0x4000
 	iteratorLeafPrefixV2Flag         uint16 = 0x2000
+	iteratorLeafPackedValuePtrFlag   uint16 = 0x1000
+	iteratorLeafEntryRevisionFlag    uint16 = 0x0040
 	iteratorLeafRestartInterval             = 16
 )
 
 type combinedLeafKeyState struct {
 	valid bool
 
-	pageID uint64
-	data   []byte
-	count  uint16
-
+	ref          page.ChildRef
+	data         []byte
+	count        uint16
+	valDirStart  int
 	flagsStart   int
 	prefixStart  int
 	headerEnd    int
 	keysBlobBase int
+	packedPtr    bool
+	keyInScratch bool
 
 	keyScratch   []byte
 	fixedScratch bool
@@ -108,15 +113,23 @@ func getUint16LE(b []byte) uint16 {
 	return uint16(b[0]) | uint16(b[1])<<8
 }
 
+func getUint16LEAt(b []byte, off int) uint16 {
+	_ = b[off+1]
+	return uint16(b[off]) | uint16(b[off+1])<<8
+}
+
 func (s *combinedLeafKeyState) resetPage() {
 	s.valid = false
-	s.pageID = 0
+	s.ref = page.ChildRef{}
 	s.data = nil
 	s.count = 0
+	s.valDirStart = 0
 	s.flagsStart = 0
 	s.prefixStart = 0
 	s.headerEnd = 0
 	s.keysBlobBase = 0
+	s.packedPtr = false
+	s.keyInScratch = false
 	s.key = nil
 	s.flags = 0
 	s.index = 0
@@ -125,8 +138,18 @@ func (s *combinedLeafKeyState) resetPage() {
 	s.keyEnd = 0
 }
 
-func (s *combinedLeafKeyState) init(pageID uint64, n *node.Node) (bool, error) {
-	if s.valid && s.pageID == pageID {
+func sameChildRef(a, b page.ChildRef) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	if a.Kind == page.ChildRefPage {
+		return a.Page == b.Page
+	}
+	return a.Log.FileID == b.Log.FileID && a.Log.Offset == b.Log.Offset && a.Log.SubIndex == b.Log.SubIndex
+}
+
+func (s *combinedLeafKeyState) init(ref page.ChildRef, n *node.Node) (bool, error) {
+	if s.valid && sameChildRef(s.ref, ref) {
 		return true, nil
 	}
 
@@ -151,6 +174,9 @@ func (s *combinedLeafKeyState) init(pageID uint64, n *node.Node) (bool, error) {
 	flagsStart := valDirStart + int(count)*node.DirectoryEntrySize
 	prefixStart := flagsStart + int(count)
 	headerEnd := prefixStart + int(count)*node.DirectoryEntrySize
+	if rawFlags&iteratorLeafEntryRevisionFlag != 0 {
+		headerEnd += int(count) * page.EntryRevisionSize
+	}
 	if headerEnd > len(data) {
 		return false, node.ErrCorruptedNode
 	}
@@ -161,20 +187,22 @@ func (s *combinedLeafKeyState) init(pageID uint64, n *node.Node) (bool, error) {
 		if firstKeyOff+2 > len(data) {
 			return false, node.ErrCorruptedNode
 		}
-		keysBlobBase = int(getUint16LE(data[firstKeyOff : firstKeyOff+2]))
+		keysBlobBase = int(getUint16LEAt(data, firstKeyOff))
 		if keysBlobBase < headerEnd || keysBlobBase > len(data) {
 			return false, node.ErrCorruptedNode
 		}
 	}
 
 	s.valid = true
-	s.pageID = pageID
+	s.ref = ref
 	s.data = data
 	s.count = count
+	s.valDirStart = valDirStart
 	s.flagsStart = flagsStart
 	s.prefixStart = prefixStart
 	s.headerEnd = headerEnd
 	s.keysBlobBase = keysBlobBase
+	s.packedPtr = rawFlags&iteratorLeafPackedValuePtrFlag != 0
 	return true, nil
 }
 
@@ -192,13 +220,51 @@ func (s *combinedLeafKeyState) ensureScratch(size int) []byte {
 	return s.keyScratch
 }
 
-func (s *combinedLeafKeyState) setKey(index uint16, key []byte, flags byte, keyStart int, keyEnd int) {
+func (s *combinedLeafKeyState) setKey(index uint16, key []byte, flags byte, keyStart int, keyEnd int, inScratch bool) {
 	s.index = index
 	s.key = key
 	s.flags = flags
 	s.keyValid = true
 	s.keyStart = keyStart
 	s.keyEnd = keyEnd
+	s.keyInScratch = inScratch
+}
+
+func (s *combinedLeafKeyState) inlineValueAt(index uint16) ([]byte, error) {
+	data := s.data
+	valStartOff := s.valDirStart + int(index)*2
+	valStart := int(getUint16LEAt(data, valStartOff))
+	valEnd := s.keysBlobBase
+	if index+1 < s.count {
+		valEnd = int(getUint16LEAt(data, valStartOff+2))
+	}
+	if valStart < s.headerEnd || valEnd < valStart || valEnd > s.keysBlobBase {
+		return nil, node.ErrCorruptedNode
+	}
+	return data[valStart:valEnd], nil
+}
+
+func (s *combinedLeafKeyState) pointerAt(index uint16) (page.ValuePtr, error) {
+	data := s.data
+	valStartOff := s.valDirStart + int(index)*2
+	valStart := int(getUint16LEAt(data, valStartOff))
+	valEnd := s.keysBlobBase
+	if index+1 < s.count {
+		valEnd = int(getUint16LEAt(data, valStartOff+2))
+	}
+	if valStart < s.headerEnd || valEnd < valStart || valEnd > s.keysBlobBase {
+		return page.ValuePtr{}, node.ErrCorruptedNode
+	}
+	if s.packedPtr {
+		if valEnd-valStart != page.PackedValuePtrSize {
+			return page.ValuePtr{}, node.ErrCorruptedNode
+		}
+		return page.DecodePackedValuePtr(data[valStart : valStart+page.PackedValuePtrSize]), nil
+	}
+	if valEnd-valStart != page.ValuePtrSize {
+		return page.ValuePtr{}, node.ErrCorruptedNode
+	}
+	return page.DecodeValuePtr(data[valStart : valStart+page.ValuePtrSize]), nil
 }
 
 func (s *combinedLeafKeyState) keyMetaAt(index uint16) (prefixLen int, keyStart int, keyEnd int, suffix []byte, flags byte, err error) {
@@ -208,44 +274,25 @@ func (s *combinedLeafKeyState) keyMetaAt(index uint16) (prefixLen int, keyStart 
 	data := s.data
 
 	keyOff := node.NodeHeaderSize + int(index)*2
-	if keyOff+2 > len(data) {
-		return 0, 0, 0, nil, 0, node.ErrCorruptedNode
-	}
-	keyStart = int(getUint16LE(data[keyOff : keyOff+2]))
+	keyStart = int(getUint16LEAt(data, keyOff))
 	keyEnd = len(data)
 	if index+1 < s.count {
-		nextKeyOff := keyOff + 2
-		if nextKeyOff+2 > len(data) {
-			return 0, 0, 0, nil, 0, node.ErrCorruptedNode
-		}
-		keyEnd = int(getUint16LE(data[nextKeyOff : nextKeyOff+2]))
+		keyEnd = int(getUint16LEAt(data, keyOff+2))
 	}
 	if keyStart < s.keysBlobBase || keyEnd < keyStart || keyEnd > len(data) {
 		return 0, 0, 0, nil, 0, node.ErrCorruptedNode
 	}
 
-	flagsOff := s.flagsStart + int(index)
-	if flagsOff >= len(data) {
-		return 0, 0, 0, nil, 0, node.ErrCorruptedNode
-	}
-	flags = data[flagsOff]
-
-	prefixOff := s.prefixStart + int(index)*2
-	if prefixOff+2 > len(data) {
-		return 0, 0, 0, nil, 0, node.ErrCorruptedNode
-	}
-	prefixLen = int(getUint16LE(data[prefixOff : prefixOff+2]))
-	if prefixLen < 0 || prefixLen > len(data) {
+	flags = data[s.flagsStart+int(index)]
+	prefixLen = int(getUint16LEAt(data, s.prefixStart+int(index)*2))
+	if prefixLen > len(data) {
 		return 0, 0, 0, nil, 0, node.ErrCorruptedNode
 	}
 	return prefixLen, keyStart, keyEnd, data[keyStart:keyEnd], flags, nil
 }
 
 func (s *combinedLeafKeyState) keyFlagsAt(index uint16) (key []byte, flags byte, err error) {
-	if !s.valid {
-		return nil, 0, node.ErrCorruptedNode
-	}
-	if index >= s.count {
+	if !s.valid || index >= s.count {
 		return nil, 0, node.ErrCorruptedNode
 	}
 	if s.keyValid {
@@ -260,62 +307,55 @@ func (s *combinedLeafKeyState) keyFlagsAt(index uint16) (key []byte, flags byte,
 }
 
 func (s *combinedLeafKeyState) advanceOne(index uint16) (key []byte, flags byte, err error) {
-	if !s.valid || !s.keyValid || index != s.index+1 || index >= s.count {
-		return nil, 0, node.ErrCorruptedNode
-	}
 	data := s.data
-	flagsOff := s.flagsStart + int(index)
-	if flagsOff >= len(data) {
-		return nil, 0, node.ErrCorruptedNode
-	}
-	flags = data[flagsOff]
-
-	prefixOff := s.prefixStart + int(index)*2
-	if prefixOff+2 > len(data) {
-		return nil, 0, node.ErrCorruptedNode
-	}
-	prefixLen := int(getUint16LE(data[prefixOff : prefixOff+2]))
-	if prefixLen < 0 || prefixLen > len(s.key) {
+	flags = data[s.flagsStart+int(index)]
+	prefixLen := int(getUint16LEAt(data, s.prefixStart+int(index)*2))
+	if prefixLen > len(s.key) {
 		return nil, 0, node.ErrCorruptedNode
 	}
 
 	keyStart := s.keyEnd
 	keyEnd := len(data)
 	if index+1 < s.count {
-		nextKeyOff := node.NodeHeaderSize + int(index+1)*2
-		if nextKeyOff+2 > len(data) {
-			return nil, 0, node.ErrCorruptedNode
-		}
-		keyEnd = int(getUint16LE(data[nextKeyOff : nextKeyOff+2]))
+		keyEnd = int(getUint16LEAt(data, node.NodeHeaderSize+int(index+1)*2))
 	}
 	if keyStart < s.keysBlobBase || keyEnd < keyStart || keyEnd > len(data) {
 		return nil, 0, node.ErrCorruptedNode
 	}
 	suffix := data[keyStart:keyEnd]
 
-	if index%iteratorLeafRestartInterval == 0 {
+	if index&(iteratorLeafRestartInterval-1) == 0 {
 		if prefixLen != 0 {
 			return nil, 0, node.ErrCorruptedNode
 		}
-		s.setKey(index, suffix, flags, keyStart, keyEnd)
+		s.setKey(index, suffix, flags, keyStart, keyEnd, false)
 		return suffix, flags, nil
 	}
 	if prefixLen == 0 {
-		s.setKey(index, suffix, flags, keyStart, keyEnd)
+		s.setKey(index, suffix, flags, keyStart, keyEnd, false)
 		return suffix, flags, nil
 	}
-	cur := s.ensureScratch(prefixLen + len(suffix))
-	if len(cur) != prefixLen+len(suffix) {
+	totalLen := prefixLen + len(suffix)
+	if s.keyInScratch && cap(s.keyScratch) >= totalLen {
+		cur := s.keyScratch[:totalLen]
+		copy(cur[prefixLen:], suffix)
+		s.keyScratch = cur
+		s.setKey(index, cur, flags, keyStart, keyEnd, true)
+		return cur, flags, nil
+	}
+	prevKey := s.key
+	cur := s.ensureScratch(totalLen)
+	if len(cur) != totalLen {
 		return nil, 0, node.ErrCorruptedNode
 	}
-	copy(cur, s.key[:prefixLen])
+	copy(cur, prevKey[:prefixLen])
 	copy(cur[prefixLen:], suffix)
-	s.setKey(index, cur, flags, keyStart, keyEnd)
+	s.setKey(index, cur, flags, keyStart, keyEnd, true)
 	return cur, flags, nil
 }
 
 func (s *combinedLeafKeyState) rebuildAt(index uint16) (key []byte, flags byte, err error) {
-	restart := index - (index % iteratorLeafRestartInterval)
+	restart := index - (index & (iteratorLeafRestartInterval - 1))
 	prefixLen, keyStart, keyEnd, suffix, flags, err := s.keyMetaAt(restart)
 	if err != nil {
 		return nil, 0, err
@@ -325,11 +365,12 @@ func (s *combinedLeafKeyState) rebuildAt(index uint16) (key []byte, flags byte, 
 	}
 	key = suffix
 	if restart == index {
-		s.setKey(index, key, flags, keyStart, keyEnd)
+		s.setKey(index, key, flags, keyStart, keyEnd, false)
 		return key, flags, nil
 	}
 
 	prev := key
+	prevInScratch := false
 	prevStart := keyStart
 	prevEnd := keyEnd
 	for i := restart + 1; i <= index; i++ {
@@ -343,22 +384,36 @@ func (s *combinedLeafKeyState) rebuildAt(index uint16) (key []byte, flags byte, 
 		if prefixLen == 0 {
 			key = suffix
 			prev = key
+			prevInScratch = false
 			prevStart = keyStart
 			prevEnd = keyEnd
 			continue
 		}
-		cur := s.ensureScratch(prefixLen + len(suffix))
-		if len(cur) != prefixLen+len(suffix) {
+		totalLen := prefixLen + len(suffix)
+		if prevInScratch && cap(s.keyScratch) >= totalLen {
+			cur := s.keyScratch[:totalLen]
+			copy(cur[prefixLen:], suffix)
+			s.keyScratch = cur
+			key = cur
+			prev = key
+			prevInScratch = true
+			prevStart = keyStart
+			prevEnd = keyEnd
+			continue
+		}
+		cur := s.ensureScratch(totalLen)
+		if len(cur) != totalLen {
 			return nil, 0, node.ErrCorruptedNode
 		}
 		copy(cur, prev[:prefixLen])
 		copy(cur[prefixLen:], suffix)
 		key = cur
 		prev = key
+		prevInScratch = true
 		prevStart = keyStart
 		prevEnd = keyEnd
 	}
-	s.setKey(index, key, flags, prevStart, prevEnd)
+	s.setKey(index, key, flags, prevStart, prevEnd, prevInScratch)
 	return key, flags, nil
 }
 
@@ -396,9 +451,12 @@ type Iterator struct {
 	prefetchStep       int
 	prefetchPtrs       []page.ValuePtr
 	prefetchKeys       [][]byte
+	prefetchKeysArena  []byte
 	prefetchVals       [][]byte
 	prefetchKeyScratch []byte
 	prefetchArmed      bool
+	leafEndBound       int
+	leafSamePageSteps  int
 	mode               IteratorMode
 	includeTombstones  bool
 	reverse            bool
@@ -447,20 +505,6 @@ func normalizeIteratorMode(mode IteratorMode) IteratorMode {
 	}
 }
 
-func (it *Iterator) captureReusableBuffers() iteratorReusableBuffers {
-	return iteratorReusableBuffers{
-		stack:              it.stack,
-		prefetchPtrs:       it.prefetchPtrs,
-		prefetchKeys:       it.prefetchKeys,
-		prefetchVals:       it.prefetchVals,
-		prefetchKeyScratch: it.prefetchKeyScratch,
-		ptrScratch:         it.ptrScratch,
-		leafRefScratch:     it.leafRefScratch,
-		nodeKeyScratch:     it.nodeKeyScratch,
-		keyScratch:         it.leafState.keyScratch,
-	}
-}
-
 func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 	buf := iteratorReusableBuffers{}
 	if cap(it.stack) > len(it.stackBuf) {
@@ -468,6 +512,7 @@ func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 	}
 	buf.prefetchPtrs = retainSliceCap(it.prefetchPtrs, iteratorPoolMaxPrefetchCap)
 	buf.prefetchKeys = retainSliceCap(it.prefetchKeys, iteratorPoolMaxPrefetchCap)
+	buf.prefetchKeysArena = retainSliceCap(it.prefetchKeysArena, iteratorPoolMaxScratchBytes)
 	buf.prefetchVals = retainSliceCap(it.prefetchVals, iteratorPoolMaxPrefetchCap)
 	buf.prefetchKeyScratch = retainSliceCap(it.prefetchKeyScratch, iteratorPoolMaxScratchBytes)
 	buf.ptrScratch = retainSliceCap(it.ptrScratch, iteratorPoolMaxScratchBytes)
@@ -481,10 +526,11 @@ func (it *Iterator) installReusableBuffers(buf iteratorReusableBuffers) {
 	if cap(buf.stack) > 0 {
 		it.stack = buf.stack[:0]
 	} else {
-		it.resetStack()
+		it.stack = it.stackBuf[:0]
 	}
 	it.prefetchPtrs = buf.prefetchPtrs[:0]
 	it.prefetchKeys = buf.prefetchKeys[:0]
+	it.prefetchKeysArena = buf.prefetchKeysArena[:0]
 	it.prefetchVals = buf.prefetchVals[:0]
 	it.prefetchKeyScratch = buf.prefetchKeyScratch[:0]
 	it.ptrScratch = buf.ptrScratch[:0]
@@ -495,23 +541,26 @@ func (it *Iterator) installReusableBuffers(buf iteratorReusableBuffers) {
 
 func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTombstones bool, reverse bool) *Iterator {
 	it := iteratorPool.Get().(*Iterator)
-	buf := it.captureReusableBuffers()
-	*it = Iterator{
-		tree:              t,
-		start:             start,
-		end:               end,
-		mode:              mode,
-		includeTombstones: includeTombstones,
-		reverse:           reverse,
-		emptyDomain:       start != nil && end != nil && compareTreeKey(start, end) >= 0,
-		verifyAlways:      t.pager != nil && t.pager.VerifyOnRead(),
-		vlogAppender:      t.vlogAppender,
-		vlogBatcher:       t.vlogBatcher,
-		vlogKeyReader:     t.vlogKeyReader,
-		vlogKeyAppender:   t.vlogKeyAppender,
-		vlogKeyBatcher:    t.vlogKeyBatcher,
+	it.tree = t
+	it.start = start
+	it.end = end
+	it.mode = mode
+	it.includeTombstones = includeTombstones
+	it.reverse = reverse
+	it.emptyDomain = start != nil && end != nil && compareTreeKey(start, end) >= 0
+	it.verifyAlways = t.pager != nil && t.pager.VerifyOnRead()
+	it.vlogAppender = t.vlogAppender
+	it.vlogBatcher = t.vlogBatcher
+	it.vlogKeyReader = t.vlogKeyReader
+	it.vlogKeyAppender = t.vlogKeyAppender
+	it.vlogKeyBatcher = t.vlogKeyBatcher
+	it.leafEndBound = -1
+	it.leafSamePageSteps = 0
+	if cap(it.stack) == 0 {
+		it.stack = it.stackBuf[:0]
+	} else {
+		it.stack = it.stack[:0]
 	}
-	it.installReusableBuffers(buf)
 	return it
 }
 
@@ -574,6 +623,8 @@ func (it *Iterator) seekRightMost() {
 	it.resetPointerPrefetch()
 	it.prefetchArmed = false
 	it.leafState.resetPage()
+	it.leafEndBound = -1
+	it.leafSamePageSteps = 0
 	it.valid = false
 	it.err = nil
 	currRef := page.PageChildRef(it.tree.rootPageID)
@@ -615,6 +666,8 @@ func (it *Iterator) seek(key []byte) {
 	it.resetPointerPrefetch()
 	it.prefetchArmed = false
 	it.leafState.resetPage()
+	it.leafEndBound = -1
+	it.leafSamePageSteps = 0
 	it.valid = false
 	it.err = nil
 	it.currKey = nil
@@ -702,6 +755,7 @@ func (it *Iterator) resetStack() {
 			it.reclaimNodeKeyScratch(&it.stack[i].Node)
 		}
 	}
+	clear(it.stack)
 	if it.owned {
 		it.stack = it.ownedStack[:0]
 	} else {
@@ -737,9 +791,16 @@ func (it *Iterator) loadCurrent() {
 
 		// Forward scans can stop as soon as the physical leaf key reaches the
 		// upper bound because all following keys are >= this key.
-		if !it.reverse && it.end != nil && compareTreeKey(keyView, it.end) >= 0 {
-			it.valid = false
-			return
+		if !it.reverse && it.end != nil {
+			if it.leafEndBound >= 0 {
+				if top.Index >= it.leafEndBound {
+					it.valid = false
+					return
+				}
+			} else if compareTreeKey(keyView, it.end) >= 0 {
+				it.valid = false
+				return
+			}
 		}
 
 		// By default tombstones are hidden from iteration. Internal maintenance
@@ -774,10 +835,7 @@ func (it *Iterator) getLeafKeyFlags(top *CursorItem) (key []byte, flags byte, er
 	if top.Node.Type() != page.PageTypeLeaf {
 		return nil, 0, node.ErrInvalidType
 	}
-	if top.Ref.Kind == page.ChildRefLeafLog {
-		return top.Node.GetLeafKeyFlagsView(uint16(top.Index))
-	}
-	isCombined, err := it.leafState.init(top.PageID, &top.Node)
+	isCombined, err := it.leafState.init(top.Ref, &top.Node)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -820,6 +878,9 @@ func (it *Iterator) stepForward() {
 				it.stack = append(it.stack, item)
 
 				if n.Type() == page.PageTypeLeaf {
+					it.leafState.resetPage()
+					it.leafEndBound = -1
+					it.leafSamePageSteps = 0
 					it.loadCurrent()
 					return
 				}
@@ -833,6 +894,10 @@ func (it *Iterator) stepForward() {
 				currRef = childRef
 			}
 		}
+		if !it.owned {
+			it.reclaimNodeKeyScratch(&it.stack[idx].Node)
+		}
+		it.stack[idx] = CursorItem{}
 		it.stack = it.stack[:idx]
 	}
 	it.valid = false
@@ -880,6 +945,9 @@ func (it *Iterator) stepBackward() {
 				}
 
 				if n.Type() == page.PageTypeLeaf {
+					it.leafState.resetPage()
+					it.leafEndBound = -1
+					it.leafSamePageSteps = 0
 					it.loadCurrent()
 					return
 				}
@@ -893,6 +961,10 @@ func (it *Iterator) stepBackward() {
 				currRef = childRef
 			}
 		}
+		if !it.owned {
+			it.reclaimNodeKeyScratch(&it.stack[idx].Node)
+		}
+		it.stack[idx] = CursorItem{}
 		it.stack = it.stack[:idx]
 	}
 	it.valid = false
@@ -902,15 +974,62 @@ func (it *Iterator) Next() {
 	if !it.valid {
 		panic("iterator invalid")
 	}
-	if len(it.stack) > 0 {
-		it.prefetchArmed = true
-		if it.reverse {
-			it.stack[len(it.stack)-1].Index--
-		} else {
-			it.stack[len(it.stack)-1].Index++
+	if len(it.stack) == 0 {
+		return
+	}
+	it.prefetchArmed = true
+	top := &it.stack[len(it.stack)-1]
+	if !it.reverse {
+		nextIdx := top.Index + 1
+		top.Index = nextIdx
+		if it.leafState.valid && it.leafState.keyValid && nextIdx < int(it.leafState.count) && uint16(nextIdx) == it.leafState.index+1 {
+			if it.end != nil {
+				if it.leafEndBound >= 0 {
+					if nextIdx >= it.leafEndBound {
+						it.valid = false
+						return
+					}
+				} else {
+					it.leafSamePageSteps++
+					if it.leafSamePageSteps == 4 && int(it.leafState.count)-nextIdx >= 8 {
+						if endIdx, _, err := top.Node.SearchLeaf(it.end); err == nil {
+							it.leafEndBound = int(endIdx)
+							if nextIdx >= it.leafEndBound {
+								it.valid = false
+								return
+							}
+						}
+					}
+				}
+			}
+			keyView, flags, err := it.leafState.advanceOne(uint16(nextIdx))
+			if err != nil {
+				it.err = err
+				it.valid = false
+				return
+			}
+			if it.end != nil && it.leafEndBound < 0 && compareTreeKey(keyView, it.end) >= 0 {
+				it.valid = false
+				return
+			}
+			if !it.includeTombstones && flags&node.FlagTombstone != 0 {
+				top.Index++
+				it.loadCurrent()
+				return
+			}
+			it.currKey = keyView
+			it.flags = flags
+			it.currPtr = page.ValuePtr{}
+			it.ptrOK = flags&node.FlagPointer == 0
+			it.currVal = nil
+			it.valOK = it.mode == IteratorModeKeysOnly
+			return
 		}
 		it.loadCurrent()
+		return
 	}
+	top.Index--
+	it.loadCurrent()
 }
 
 func (it *Iterator) Valid() bool {
@@ -935,44 +1054,18 @@ func (it *Iterator) UnsafeValue() []byte {
 	if it.mode == IteratorModeKeysOnly {
 		return nil
 	}
-	if it.flags&node.FlagPointer != 0 {
-		if it.mode == IteratorModePointerProjection {
-			if !it.ensurePointerLoaded() {
-				return nil
-			}
-			return nil
-		}
+	if it.flags&node.FlagPointer == 0 {
 		if it.valOK {
 			return it.currVal
 		}
-		if it.tryUsePrefetchedPointerValue() {
-			return it.currVal
-		}
-		if it.prefetchArmed {
-			if it.prefetchPointerRun() && it.tryUsePrefetchedPointerValue() {
-				return it.currVal
-			}
-			if it.err != nil || !it.valid {
-				return nil
-			}
-		}
-		if !it.ensurePointerLoaded() {
+		if it.flags&node.FlagTombstone != 0 {
+			it.currVal = nil
+			it.valOK = true
+			it.ptrOK = true
 			return nil
 		}
-		if it.vlogKeyAppender != nil {
-			val, err := it.vlogKeyAppender.ReadUnsafeAppendForKey(it.currPtr, it.currKey, it.ptrScratch[:0])
-			if err != nil {
-				it.err = err
-				it.valid = false
-				return nil
-			}
-			it.ptrScratch = val
-			it.currVal = it.ptrScratch
-			it.valOK = true
-			return it.currVal
-		}
-		if it.vlogKeyReader != nil {
-			val, err := it.vlogKeyReader.ReadUnsafeForKey(it.currPtr, it.currKey)
+		if it.leafState.valid && it.leafState.keyValid {
+			val, err := it.leafState.inlineValueAt(it.leafState.index)
 			if err != nil {
 				it.err = err
 				it.valid = false
@@ -980,21 +1073,51 @@ func (it *Iterator) UnsafeValue() []byte {
 			}
 			it.currVal = val
 			it.valOK = true
+			it.ptrOK = true
+			return val
+		}
+		if !it.ensureInlineValueLoaded() {
+			return nil
+		}
+		return it.currVal
+	}
+	if it.mode == IteratorModePointerProjection {
+		if !it.ensurePointerLoaded() {
+			return nil
+		}
+		return nil
+	}
+	if it.valOK {
+		return it.currVal
+	}
+	if it.tryUsePrefetchedPointerValue() {
+		return it.currVal
+	}
+	if it.prefetchArmed {
+		if it.prefetchPointerRun() && it.tryUsePrefetchedPointerValue() {
 			return it.currVal
 		}
-		if it.vlogAppender != nil {
-			val, err := it.vlogAppender.ReadUnsafeAppend(it.currPtr, it.ptrScratch[:0])
-			if err != nil {
-				it.err = err
-				it.valid = false
-				return nil
-			}
-			it.ptrScratch = val
-			it.currVal = it.ptrScratch
-			it.valOK = true
-			return it.currVal
+		if it.err != nil || !it.valid {
+			return nil
 		}
-		val, err := it.tree.vlogReader.ReadUnsafe(it.currPtr)
+	}
+	if !it.ensurePointerLoaded() {
+		return nil
+	}
+	if it.vlogKeyAppender != nil {
+		val, err := it.vlogKeyAppender.ReadUnsafeAppendForKey(it.currPtr, it.currKey, it.ptrScratch[:0])
+		if err != nil {
+			it.err = err
+			it.valid = false
+			return nil
+		}
+		it.ptrScratch = val
+		it.currVal = it.ptrScratch
+		it.valOK = true
+		return it.currVal
+	}
+	if it.vlogKeyReader != nil {
+		val, err := it.vlogKeyReader.ReadUnsafeForKey(it.currPtr, it.currKey)
 		if err != nil {
 			it.err = err
 			it.valid = false
@@ -1004,9 +1127,26 @@ func (it *Iterator) UnsafeValue() []byte {
 		it.valOK = true
 		return it.currVal
 	}
-	if !it.ensureInlineValueLoaded() {
+	if it.vlogAppender != nil {
+		val, err := it.vlogAppender.ReadUnsafeAppend(it.currPtr, it.ptrScratch[:0])
+		if err != nil {
+			it.err = err
+			it.valid = false
+			return nil
+		}
+		it.ptrScratch = val
+		it.currVal = it.ptrScratch
+		it.valOK = true
+		return it.currVal
+	}
+	val, err := it.tree.vlogReader.ReadUnsafe(it.currPtr)
+	if err != nil {
+		it.err = err
+		it.valid = false
 		return nil
 	}
+	it.currVal = val
+	it.valOK = true
 	return it.currVal
 }
 
@@ -1092,8 +1232,41 @@ func (it *Iterator) Close() error {
 	for i := range it.stack {
 		it.reclaimNodeKeyScratch(&it.stack[i].Node)
 	}
+	clear(it.stack)
 	buf := it.trimReusableBuffers()
-	*it = Iterator{}
+	it.owned = false
+	it.ownedStack = nil
+	it.boundedLeafReader = nil
+	it.tree = nil
+	it.leafState.resetPage()
+	it.leafState.fixedScratch = false
+	it.start = nil
+	it.end = nil
+	it.valid = false
+	it.err = nil
+	it.currKey = nil
+	it.currVal = nil
+	it.currPtr = page.ValuePtr{}
+	it.flags = 0
+	it.valOK = false
+	it.ptrOK = false
+	it.vlogAppender = nil
+	it.vlogBatcher = nil
+	it.vlogKeyReader = nil
+	it.vlogKeyAppender = nil
+	it.vlogKeyBatcher = nil
+	it.prefetchRef = page.ChildRef{}
+	it.prefetchStart = 0
+	it.prefetchLen = 0
+	it.prefetchStep = 0
+	it.prefetchArmed = false
+	it.leafEndBound = -1
+	it.leafSamePageSteps = 0
+	it.mode = 0
+	it.includeTombstones = false
+	it.reverse = false
+	it.emptyDomain = false
+	it.verifyAlways = false
 	it.installReusableBuffers(buf)
 	iteratorPool.Put(it)
 	return nil
@@ -1153,6 +1326,8 @@ func (it *Iterator) Seek(key []byte) {
 					it.resetPointerPrefetch()
 					it.prefetchArmed = false
 					it.leafState.resetPage()
+					it.leafEndBound = -1
+					it.leafSamePageSteps = 0
 					it.valid = false
 					it.currKey, it.currVal = nil, nil
 					it.currPtr = page.ValuePtr{}
@@ -1354,6 +1529,17 @@ func (it *Iterator) ensurePointerLoaded() bool {
 		return false
 	}
 	top := &it.stack[len(it.stack)-1]
+	if it.leafState.valid && it.leafState.keyValid && uint16(top.Index) == it.leafState.index {
+		ptr, err := it.leafState.pointerAt(uint16(top.Index))
+		if err != nil {
+			it.err = err
+			it.valid = false
+			return false
+		}
+		it.currPtr = ptr
+		it.ptrOK = true
+		return true
+	}
 	_, ptr, flags, err := top.Node.GetLeafValueView(uint16(top.Index))
 	if err != nil {
 		it.err = err
@@ -1382,7 +1568,25 @@ func (it *Iterator) ensureInlineValueLoaded() bool {
 		it.valid = false
 		return false
 	}
+	if it.flags&node.FlagTombstone != 0 {
+		it.currVal = nil
+		it.valOK = true
+		it.ptrOK = true
+		return true
+	}
 	top := &it.stack[len(it.stack)-1]
+	if it.leafState.valid && it.leafState.keyValid && uint16(top.Index) == it.leafState.index {
+		val, err := it.leafState.inlineValueAt(uint16(top.Index))
+		if err != nil {
+			it.err = err
+			it.valid = false
+			return false
+		}
+		it.currVal = val
+		it.valOK = true
+		it.ptrOK = true
+		return true
+	}
 	val, _, flags, err := top.Node.GetLeafValueView(uint16(top.Index))
 	if err != nil {
 		it.err = err
@@ -1407,6 +1611,7 @@ func (it *Iterator) resetPointerPrefetch() {
 	it.prefetchStep = 0
 	it.prefetchPtrs = it.prefetchPtrs[:0]
 	it.prefetchKeys = it.prefetchKeys[:0]
+	it.prefetchKeysArena = it.prefetchKeysArena[:0]
 	it.prefetchVals = it.prefetchVals[:0]
 }
 
@@ -1415,7 +1620,7 @@ func (it *Iterator) tryUsePrefetchedPointerValue() bool {
 		return false
 	}
 	top := &it.stack[len(it.stack)-1]
-	if it.prefetchRef != top.Ref {
+	if !sameChildRef(it.prefetchRef, top.Ref) {
 		return false
 	}
 	var pos int
@@ -1458,8 +1663,10 @@ func (it *Iterator) prefetchPointerRun() bool {
 	it.prefetchStep = step
 	it.prefetchPtrs = it.prefetchPtrs[:0]
 	it.prefetchKeys = it.prefetchKeys[:0]
+	it.prefetchKeysArena = it.prefetchKeysArena[:0]
 	needsKeys := it.vlogKeyBatcher != nil || it.vlogKeyAppender != nil || it.vlogKeyReader != nil
 	needsBoundsKey := (!it.reverse && it.end != nil) || (it.reverse && it.start != nil)
+	useLeafState := !needsKeys && !needsBoundsKey && it.leafState.valid && sameChildRef(it.leafState.ref, top.Ref)
 
 	// Reconstruct lookahead keys on an isolated Node view backed by
 	// it.prefetchKeyScratch so prefix-compressed key decoding never overwrites
@@ -1482,7 +1689,13 @@ func (it *Iterator) prefetchPointerRun() bool {
 			flags byte
 			err   error
 		)
-		if needsKeys || needsBoundsKey {
+		if useLeafState {
+			flags = it.leafState.data[it.leafState.flagsStart+idx]
+			if flags&node.FlagPointer == 0 || flags&node.FlagTombstone != 0 {
+				break
+			}
+			ptr, err = it.leafState.pointerAt(uint16(idx))
+		} else if needsKeys || needsBoundsKey {
 			key, _, ptr, flags, err = prefetchNode.GetLeafEntryView(uint16(idx))
 		} else {
 			_, ptr, flags, err = top.Node.GetLeafValueView(uint16(idx))
@@ -1504,7 +1717,7 @@ func (it *Iterator) prefetchPointerRun() bool {
 				break
 			}
 		}
-		if flags&node.FlagPointer == 0 || flags&node.FlagTombstone != 0 {
+		if !useLeafState && (flags&node.FlagPointer == 0 || flags&node.FlagTombstone != 0) {
 			break
 		}
 		if len(it.prefetchPtrs) == 0 {
@@ -1518,8 +1731,11 @@ func (it *Iterator) prefetchPointerRun() bool {
 		it.prefetchPtrs = append(it.prefetchPtrs, ptr)
 		if needsKeys {
 			// GetLeafEntryView may return a scratch-backed key for prefix-compressed
-			// leaves; copy so batched key-aware pointer reads see stable bytes.
-			it.prefetchKeys = append(it.prefetchKeys, append([]byte(nil), key...))
+			// leaves; copy into the reusable arena so batched key-aware pointer reads
+			// see stable bytes without per-key heap allocations.
+			startOff := len(it.prefetchKeysArena)
+			it.prefetchKeysArena = append(it.prefetchKeysArena, key...)
+			it.prefetchKeys = append(it.prefetchKeys, it.prefetchKeysArena[startOff:len(it.prefetchKeysArena):len(it.prefetchKeysArena)])
 		}
 	}
 	if needsKeys || needsBoundsKey {

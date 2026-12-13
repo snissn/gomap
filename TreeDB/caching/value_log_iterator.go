@@ -210,7 +210,7 @@ func (it *valueLogIterator) loadValue() {
 	it.cached = true
 	val, ptr, flags := it.iter.UnsafeEntry()
 	it.cachedValue = val
-	if it.iter.IsDeleted() || (it.read == nil && it.db == nil) {
+	if flags&node.FlagTombstone != 0 || (it.read == nil && it.db == nil) {
 		return
 	}
 	if flags&node.FlagPointer == 0 {
