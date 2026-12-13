@@ -1416,6 +1416,7 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 		}
 		wg.Wait()
 		var firstErr error
+		var recoveryErr error
 		for leaseIndex := range leases {
 			entry := &leases[leaseIndex]
 			decision := &decisions[entry.decision]
@@ -1426,6 +1427,8 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 				entry.leases = nil
 				if firstErr == nil {
 					firstErr = res.err
+				} else if recoveryErr == nil && !errors.Is(firstErr, ErrRecoveryRequired) && errors.Is(res.err, ErrRecoveryRequired) {
+					recoveryErr = res.err
 				}
 				continue
 			}
@@ -1436,6 +1439,9 @@ func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegment
 			}
 			entry.leases = nil
 			decision.Removed = res.removed
+		}
+		if recoveryErr != nil {
+			firstErr = errors.Join(firstErr, recoveryErr)
 		}
 		return decisions, firstErr
 	}
