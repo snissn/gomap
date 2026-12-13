@@ -1844,6 +1844,33 @@ func (t *radixPartTable) ensureEntryBudget(strAdd int) error {
 	return nil
 }
 
+func (t *radixPartTable) appendNewAggSlotsNoClear() {
+	if t.plan.countStarOnly {
+		t.counts = append(t.counts, 0)
+		return
+	}
+	nAggs := len(t.plan.aggs)
+	if nAggs == 0 {
+		return
+	}
+	oldLen := len(t.aggs)
+	newLen := oldLen + nAggs
+	if newLen <= cap(t.aggs) {
+		t.aggs = t.aggs[:newLen]
+		return
+	}
+	newCap := cap(t.aggs) * 2
+	if newCap < 64*nAggs {
+		newCap = 64 * nAggs
+	}
+	if newCap < newLen {
+		newCap = newLen
+	}
+	na := make([]radixAggState, newLen, newCap)
+	copy(na, t.aggs)
+	t.aggs = na
+}
+
 func (t *radixPartTable) appendNewAggSlots() {
 	if t.plan.countStarOnly {
 		t.counts = append(t.counts, 0)
@@ -1921,6 +1948,21 @@ func (t *radixPartTable) findOrInsertI64(k int64, isNull uint8) (int, error) {
 }
 
 func (t *radixPartTable) findOrInsertPair(k0, k1 int64, nullMask uint8) (int, error) {
+	idx, isNew, err := t.findOrInsertPairEx(k0, k1, nullMask)
+	if err != nil {
+		return -1, err
+	}
+	if isNew && !t.plan.countStarOnly && len(t.plan.aggs) > 0 {
+		base := idx * len(t.plan.aggs)
+		clear(t.aggs[base : base+len(t.plan.aggs)])
+	}
+	return idx, nil
+}
+
+// findOrInsertPairEx inserts or locates (k0, k1, nullMask) and reports whether
+// the entry is newly created. When isNew is true and !countStarOnly, the caller
+// must initialize all aggregate slots for idx (via initAggs or copy).
+func (t *radixPartTable) findOrInsertPairEx(k0, k1 int64, nullMask uint8) (int, bool, error) {
 	h := radixHashInt64Pair(k0, k1, nullMask, t.seed)
 	curGenHi := uint16(t.gen) << 8
 	wantMeta := curGenHi | uint16(radixH2(h))
@@ -1937,14 +1979,14 @@ func (t *radixPartTable) findOrInsertPair(k0, k1 int64, nullMask uint8) (int, er
 			idx := slots[slot]
 			e := &t.entPair[idx]
 			if e.k0 == k0 && e.k1 == k1 && e.nullMask == nullMask {
-				return int(idx), nil
+				return int(idx), false, nil
 			}
 		}
 		slot = (slot + 1) & mask
 	}
 	if (t.count+1)*10 > len(meta)*6 {
 		if err := t.growBuckets(); err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		curGenHi = uint16(t.gen) << 8
 		wantMeta = curGenHi | uint16(radixH2(h))
@@ -1957,15 +1999,15 @@ func (t *radixPartTable) findOrInsertPair(k0, k1 int64, nullMask uint8) (int, er
 		}
 	}
 	if err := t.ensureEntryBudget(0); err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	idx := t.count
 	t.count++
 	t.entPair = append(t.entPair, radixEntryI64Pair{k0: k0, k1: k1, nullMask: nullMask})
-	t.appendNewAggSlots()
+	t.appendNewAggSlotsNoClear()
 	meta[slot] = wantMeta
 	slots[slot] = uint32(idx)
-	return idx, nil
+	return idx, true, nil
 }
 
 func (t *radixPartTable) findOrInsertStr(s []byte, isNull uint8) (int, error) {
@@ -2143,6 +2185,63 @@ func (t *radixPartTable) findOrInsertI64I64Str(k0, k1 int64, s []byte, nullMask 
 	meta[slot] = wantMeta
 	slots[slot] = uint32(idx)
 	return idx, nil
+}
+
+// initAggs initializes every aggregate slot for a brand-new group entryIdx
+// without requiring the caller to pre-zero t.aggs[base:base+numAggs].
+func (t *radixPartTable) initAggs(entryIdx int, nullMask uint64, vals []uint64) {
+	numAggs := len(t.plan.aggs)
+	if numAggs == 0 {
+		return
+	}
+	base := entryIdx * numAggs
+	aggs := t.aggs[base : base+numAggs]
+	sem := t.semantics
+
+	for ai, spec := range t.plan.aggs {
+		if spec.op == AggCountStar {
+			aggs[ai] = radixAggState{count: 1}
+			continue
+		}
+		if nullMask&spec.nullBit != 0 {
+			aggs[ai] = radixAggState{}
+			continue
+		}
+		if spec.op == AggCount {
+			aggs[ai] = radixAggState{count: 1}
+			continue
+		}
+		raw := vals[spec.valPos]
+		if !spec.isFloat {
+			v := int64(raw)
+			switch spec.op {
+			case AggSum, AggAvg:
+				var hi int64
+				if v < 0 {
+					hi = -1
+				}
+				aggs[ai] = radixAggState{count: 1, i64: v, hi: hi}
+			case AggMin, AggMax:
+				aggs[ai] = radixAggState{count: 1, i64: v}
+			default:
+				aggs[ai] = radixAggState{}
+			}
+		} else {
+			f := math.Float64frombits(raw)
+			switch spec.op {
+			case AggSum, AggAvg:
+				if sem == NullSemanticsMongo || !math.IsNaN(f) {
+					aggs[ai] = radixAggState{count: 1, i64: int64(raw)}
+				} else {
+					aggs[ai] = radixAggState{}
+				}
+			case AggMin, AggMax:
+				aggs[ai] = radixAggState{count: 1, i64: int64(raw)}
+			default:
+				aggs[ai] = radixAggState{}
+			}
+		}
+	}
 }
 
 func (t *radixPartTable) updateAggs(entryIdx int, nullMask uint64, vals []uint64) {
@@ -2516,11 +2615,16 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 				k1 := int64(binary.LittleEndian.Uint64(chunk[pos+maskBytes+8:]))
 				readPreAggStates(chunk[pos+valStart:], p.aggs, states)
 				pos += preFixed
-				idx, err := t.findOrInsertPair(k0, k1, keyMask)
+				idx, isNew, err := t.findOrInsertPairEx(k0, k1, keyMask)
 				if err != nil {
 					return err
 				}
-				t.mergeAggStates(idx, states)
+				if isNew {
+					base := idx * len(p.aggs)
+					copy(t.aggs[base:base+len(p.aggs)], states)
+				} else {
+					t.mergeAggStates(idx, states)
+				}
 				continue
 			}
 			_ = chunk[pos+fixed-1]
@@ -2536,11 +2640,15 @@ func (t *radixPartTable) consumeChunk(ctx context.Context, chunk []byte) error {
 				valBuf[vi] = binary.LittleEndian.Uint64(chunk[pos+valStart+vi*8:])
 			}
 			pos += fixed
-			idx, err := t.findOrInsertPair(k0, k1, uint8(mask&3))
+			idx, isNew, err := t.findOrInsertPairEx(k0, k1, uint8(mask&3))
 			if err != nil {
 				return err
 			}
-			t.updateAggs(idx, mask, valBuf)
+			if isNew {
+				t.initAggs(idx, mask, valBuf)
+			} else {
+				t.updateAggs(idx, mask, valBuf)
+			}
 		}
 		return nil
 
@@ -3021,6 +3129,76 @@ func (t *radixPartTable) materializeEntryOwned(entryIdx int) []Value {
 	return row
 }
 
+// readSlotValue reads a single group-tuple slot (group key or finalized aggregate)
+// without materializing the rest of the tuple. String keys are returned uncloned
+// (backed by t.strArena) matching fillTuple(..., false).
+func (t *radixPartTable) readSlotValue(entryIdx, slot int) Value {
+	p := t.plan
+	numKeys := len(p.origKeyRole)
+	if slot >= numKeys {
+		return t.finalizeAggValue(entryIdx, slot-numKeys)
+	}
+	role := p.origKeyRole[slot]
+	switch p.shape {
+	case radixShapeInt64:
+		e := &t.entI64[entryIdx]
+		if e.isNull != 0 {
+			return NullValue()
+		}
+		return Int64Value(e.key)
+	case radixShapeInt64Pair:
+		e := &t.entPair[entryIdx]
+		if role == 0 {
+			if e.nullMask&1 != 0 {
+				return NullValue()
+			}
+			return Int64Value(e.k0)
+		}
+		if e.nullMask&2 != 0 {
+			return NullValue()
+		}
+		return Int64Value(e.k1)
+	case radixShapeString:
+		e := &t.entStr[entryIdx]
+		if e.isNull != 0 {
+			return NullValue()
+		}
+		return StringBytesValue(t.strArena[e.off : e.off+uint64(e.length)])
+	case radixShapeInt64String:
+		e := &t.entI64Str[entryIdx]
+		if role == 0 {
+			if e.nullMask&1 != 0 {
+				return NullValue()
+			}
+			return Int64Value(e.k0)
+		}
+		if e.nullMask&2 != 0 {
+			return NullValue()
+		}
+		return StringBytesValue(t.strArena[e.off : e.off+uint64(e.length)])
+	case radixShapeInt64Int64String:
+		e := &t.entI64I64Str[entryIdx]
+		switch role {
+		case 0:
+			if e.nullMask&1 != 0 {
+				return NullValue()
+			}
+			return Int64Value(e.k0)
+		case 1:
+			if e.nullMask&2 != 0 {
+				return NullValue()
+			}
+			return Int64Value(e.k1)
+		default:
+			if e.nullMask&4 != 0 {
+				return NullValue()
+			}
+			return StringBytesValue(t.strArena[e.off : e.off+uint64(e.length)])
+		}
+	}
+	return NullValue()
+}
+
 // ---------------------------------------------------------------------------
 // Recursive re-partitioning of a chunk into sub-partitions
 // ---------------------------------------------------------------------------
@@ -3140,6 +3318,11 @@ type radixPartChunkRows struct {
 	rows    [][]Value
 }
 
+type radixGlobalTopKBound struct {
+	key0    Value
+	partSeq int64
+}
+
 type radixPhase2Collector struct {
 	cp          *CompiledPlan
 	mode        radixOutputMode
@@ -3151,6 +3334,7 @@ type radixPhase2Collector struct {
 	peakMem     atomic.Int64
 	recSplits   atomic.Int64
 	earlyStop   atomic.Bool
+	globalBound atomic.Pointer[radixGlobalTopKBound]
 
 	mu           sync.Mutex
 	topKHeap     []radixTopKItem
@@ -3215,6 +3399,12 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 			i = p
 		}
 		c.topKHeap = h
+		if len(h) == c.keep && len(h[0].orderKeys) > 0 {
+			c.globalBound.Store(&radixGlobalTopKBound{
+				key0:    h[0].orderKeys[0],
+				partSeq: h[0].partSeq,
+			})
+		}
 		return nil
 	}
 	if c.compareTopK(item.orderKeys, item.partSeq, item.entryIdx, h[0].orderKeys, h[0].partSeq, h[0].entryIdx) < 0 {
@@ -3241,8 +3431,47 @@ func (c *radixPhase2Collector) pushGlobalTopKLocked(item radixTopKItem) error {
 			i = best
 		}
 		c.topKHeap = h
+		if len(h[0].orderKeys) > 0 {
+			c.globalBound.Store(&radixGlobalTopKBound{
+				key0:    h[0].orderKeys[0],
+				partSeq: h[0].partSeq,
+			})
+		}
 	}
 	return nil
+}
+
+// isInfallibleRadixExpr reports whether e is guaranteed not to return an
+// evaluation error, allowing Top-K threshold pruning to skip entries before
+// evaluating HAVING and secondary ORDER BY expressions.
+func isInfallibleRadixExpr(e *CompiledExpr) bool {
+	if e == nil {
+		return true
+	}
+	switch e.kind {
+	case ExprFieldRef:
+		return e.slotIdx >= 0 && len(e.subPath) == 0
+	case ExprLiteral:
+		return true
+	case ExprUnary:
+		switch e.unOp {
+		case OpNot, OpIsNull, OpIsNotNull:
+			return isInfallibleRadixExpr(e.child)
+		default:
+			return false
+		}
+	case ExprBinary:
+		switch e.binOp {
+		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte,
+			OpIsDistinctFrom, OpIsNotDistinctFrom,
+			OpAnd, OpOr:
+			return isInfallibleRadixExpr(e.left) && isInfallibleRadixExpr(e.right)
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 func tupleOwnedBytes(row []Value) int64 {
@@ -3335,95 +3564,368 @@ func (c *radixPhase2Collector) harvestTable(
 			return c.compareTopK(lh[i].orderKeys, partSeq, lh[i].entryIdx, lh[j].orderKeys, partSeq, lh[j].entryIdx) > 0
 		}
 
-		// Fast Top-K threshold pruning when HAVING is absent and orderBy[0] is a
-		// direct reference to a numeric aggregate slot: reject entries strictly
-		// worse than the current heap root before materializing the full tuple.
-		fastPruneAggIdx := -1
-		var fastPruneDesc bool
-		var fastPruneSpec radixAggSpec
+		// Classify direct-slot Top-K threshold pruning on orderBy[0] (both
+		// aggregates and group keys) and direct multi-column orderBy slot reads.
+		const (
+			pruneNone uint8 = iota
+			pruneAggCountStarOnly
+			pruneAggCount
+			pruneAggSumInt
+			pruneAggSumFloat
+			pruneAggAvgInt
+			pruneAggAvgFloat
+			pruneAggMinMaxInt
+			pruneAggMinMaxFloat
+			pruneKeyInt0
+			pruneKeyInt1
+			pruneKeyStr
+		)
+		var (
+			pruneKind      uint8
+			fastPruneAgg   int
+			ob0Desc        bool
+			ob0NullsLast   bool
+			singleOrderBy  = len(cp.orderBy) == 1
+			allDirectOrder = len(cp.orderBy) > 0
+		)
 		numAggs := len(tbl.plan.aggs)
 		numKeys := len(tbl.plan.origKeyRole)
-		if cp.havingExpr == nil && len(cp.orderBy) > 0 {
+		allOrderInfallible := len(cp.orderBy) > 0
+		for oi := range cp.orderBy {
+			oe := cp.orderBy[oi].expr
+			if !isInfallibleRadixExpr(oe) {
+				allOrderInfallible = false
+			}
+			if oe == nil || oe.kind != ExprFieldRef || len(oe.subPath) != 0 || oe.slotIdx < 0 || oe.slotIdx >= numCols {
+				allDirectOrder = false
+			}
+		}
+		if allOrderInfallible && isInfallibleRadixExpr(cp.havingExpr) {
 			ob0 := cp.orderBy[0]
+			ob0Desc = ob0.desc
+			ob0NullsLast = ob0.nullsLast
 			if ob0.expr != nil && ob0.expr.kind == ExprFieldRef && len(ob0.expr.subPath) == 0 {
 				slot := ob0.expr.slotIdx
 				if slot >= numKeys && slot < numKeys+numAggs {
-					fastPruneAggIdx = slot - numKeys
-					fastPruneDesc = ob0.desc
-					fastPruneSpec = tbl.plan.aggs[fastPruneAggIdx]
+					fastPruneAgg = slot - numKeys
+					if tbl.plan.countStarOnly {
+						pruneKind = pruneAggCountStarOnly
+					} else {
+						spec := tbl.plan.aggs[fastPruneAgg]
+						switch spec.op {
+						case AggCountStar, AggCount:
+							pruneKind = pruneAggCount
+						case AggSum:
+							if spec.isFloat {
+								pruneKind = pruneAggSumFloat
+							} else {
+								pruneKind = pruneAggSumInt
+							}
+						case AggAvg:
+							if spec.isFloat {
+								pruneKind = pruneAggAvgFloat
+							} else {
+								pruneKind = pruneAggAvgInt
+							}
+						case AggMin, AggMax:
+							if spec.isFloat {
+								pruneKind = pruneAggMinMaxFloat
+							} else {
+								pruneKind = pruneAggMinMaxInt
+							}
+						}
+					}
+				} else if slot >= 0 && slot < numKeys {
+					switch tbl.plan.origKeyRole[slot] {
+					case 0:
+						pruneKind = pruneKeyInt0
+					case 1:
+						pruneKind = pruneKeyInt1
+					default:
+						pruneKind = pruneKeyStr
+					}
 				}
 			}
 		}
 
+		// Scalar-hoisted effective Top-K threshold combining the local heap root
+		// (when full) and the monotonic cross-partition global Top-K bound.
+		var (
+			threshActive  bool
+			threshKind    ValueKind
+			threshI64     int64
+			threshF64     float64
+			threshStr     string
+			threshPruneEq bool
+			sem           = cp.opts.NullSemantics
+		)
+		setThresh := func(k Value, pruneEq bool) {
+			threshActive = true
+			threshKind = k.Kind
+			threshI64 = k.I64
+			threshF64 = k.F64
+			if k.Kind == KindString {
+				threshStr = k.AsString()
+			} else {
+				threshStr = ""
+			}
+			threshPruneEq = pruneEq
+		}
+		refreshThresh := func(gb *radixGlobalTopKBound) {
+			hasLocal := len(lh) == keep
+			hasGlobal := gb != nil
+			switch {
+			case hasLocal && hasGlobal:
+				cmp := CompareForSort(lh[0].orderKeys[0], gb.key0, sem, ob0Desc, ob0NullsLast)
+				if cmp < 0 {
+					setThresh(lh[0].orderKeys[0], singleOrderBy)
+				} else if cmp > 0 {
+					setThresh(gb.key0, singleOrderBy && partSeq > gb.partSeq)
+				} else {
+					setThresh(lh[0].orderKeys[0], singleOrderBy)
+				}
+			case hasLocal:
+				setThresh(lh[0].orderKeys[0], singleOrderBy)
+			case hasGlobal:
+				setThresh(gb.key0, singleOrderBy && partSeq > gb.partSeq)
+			default:
+				threshActive = false
+			}
+		}
+		if pruneKind != pruneNone {
+			refreshThresh(c.globalBound.Load())
+		}
+
+		pruneInt64 := func(v int64, isNull bool) bool {
+			if isNull {
+				if threshKind == KindNull {
+					return threshPruneEq
+				}
+				return ob0NullsLast
+			}
+			if threshKind == KindNull {
+				return !ob0NullsLast
+			}
+			if threshKind == KindInt64 {
+				if ob0Desc {
+					return v < threshI64 || (threshPruneEq && v == threshI64)
+				}
+				return v > threshI64 || (threshPruneEq && v == threshI64)
+			}
+			return false
+		}
+		pruneFloat64 := func(f float64, isNull bool) bool {
+			if isNull {
+				if threshKind == KindNull {
+					return threshPruneEq
+				}
+				return ob0NullsLast
+			}
+			if threshKind == KindNull {
+				return !ob0NullsLast
+			}
+			if threshKind == KindFloat64 && f == f && threshF64 == threshF64 {
+				if ob0Desc {
+					return f < threshF64 || (threshPruneEq && f == threshF64)
+				}
+				return f > threshF64 || (threshPruneEq && f == threshF64)
+			}
+			return false
+		}
+		pruneStr := func(sb []byte, isNull bool) bool {
+			if isNull {
+				if threshKind == KindNull {
+					return threshPruneEq
+				}
+				return ob0NullsLast
+			}
+			if threshKind == KindNull {
+				return !ob0NullsLast
+			}
+			if threshKind == KindString {
+				if ob0Desc {
+					return string(sb) < threshStr || (threshPruneEq && string(sb) == threshStr)
+				}
+				return string(sb) > threshStr || (threshPruneEq && string(sb) == threshStr)
+			}
+			return false
+		}
+
 		var lhMem int64
+		counts := tbl.counts
+		aggs := tbl.aggs
+		isMongo := tbl.semantics == NullSemanticsMongo
 		for i := 0; i < n; i++ {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if i&4095 == 0 && i > 0 && pruneKind != pruneNone {
+					refreshThresh(c.globalBound.Load())
+				}
 			}
-			if fastPruneAggIdx >= 0 && len(lh) == keep {
-				rk := lh[0].orderKeys[0]
-				if tbl.plan.countStarOnly {
-					if rk.Kind == KindInt64 {
-						v := tbl.counts[i]
-						if (fastPruneDesc && v < rk.I64) || (!fastPruneDesc && v > rk.I64) {
+			if threshActive {
+				switch pruneKind {
+				case pruneAggCountStarOnly:
+					if threshKind == KindInt64 {
+						v := counts[i]
+						if ob0Desc {
+							if v < threshI64 || (threshPruneEq && v == threshI64) {
+								continue
+							}
+						} else if v > threshI64 || (threshPruneEq && v == threshI64) {
 							continue
 						}
 					}
-				} else {
-					st := &tbl.aggs[i*numAggs+fastPruneAggIdx]
-					switch rk.Kind {
-					case KindInt64:
-						switch fastPruneSpec.op {
-						case AggCountStar, AggCount:
-							v := st.count
-							if (fastPruneDesc && v < rk.I64) || (!fastPruneDesc && v > rk.I64) {
+				case pruneAggCount:
+					if threshKind == KindInt64 {
+						v := aggs[i*numAggs+fastPruneAgg].count
+						if ob0Desc {
+							if v < threshI64 || (threshPruneEq && v == threshI64) {
 								continue
 							}
-						case AggSum:
-							if !fastPruneSpec.isFloat && st.count > 0 && ((st.hi == 0 && st.i64 >= 0) || (st.hi == -1 && st.i64 < 0)) {
-								if (fastPruneDesc && st.i64 < rk.I64) || (!fastPruneDesc && st.i64 > rk.I64) {
-									continue
-								}
-							}
-						case AggMin, AggMax:
-							if !fastPruneSpec.isFloat && st.count > 0 {
-								if (fastPruneDesc && st.i64 < rk.I64) || (!fastPruneDesc && st.i64 > rk.I64) {
-									continue
-								}
-							}
+						} else if v > threshI64 || (threshPruneEq && v == threshI64) {
+							continue
 						}
-					case KindFloat64:
-						if rk.F64 == rk.F64 && st.count > 0 {
-							switch fastPruneSpec.op {
-							case AggSum, AggMin, AggMax:
-								if fastPruneSpec.isFloat {
-									f := math.Float64frombits(uint64(st.i64))
-									if f == f && ((fastPruneDesc && f < rk.F64) || (!fastPruneDesc && f > rk.F64)) {
-										continue
-									}
-								}
-							case AggAvg:
-								if fastPruneSpec.isFloat {
-									f := math.Float64frombits(uint64(st.i64)) / float64(st.count)
-									if f == f && ((fastPruneDesc && f < rk.F64) || (!fastPruneDesc && f > rk.F64)) {
-										continue
-									}
-								} else if (st.hi == 0 && st.i64 >= 0) || (st.hi == -1 && st.i64 < 0) {
-									f := float64(st.i64) / float64(st.count)
-									if f == f && ((fastPruneDesc && f < rk.F64) || (!fastPruneDesc && f > rk.F64)) {
-										continue
-									}
-								}
+					}
+				case pruneAggSumInt:
+					st := &aggs[i*numAggs+fastPruneAgg]
+					if st.count == 0 {
+						if isMongo {
+							if pruneInt64(0, false) {
+								continue
 							}
+						} else if pruneInt64(0, true) {
+							continue
+						}
+					} else if (st.hi == 0 && st.i64 >= 0) || (st.hi == -1 && st.i64 < 0) {
+						if pruneInt64(st.i64, false) {
+							continue
+						}
+					}
+				case pruneAggSumFloat:
+					st := &aggs[i*numAggs+fastPruneAgg]
+					if st.count == 0 {
+						if isMongo {
+							if pruneInt64(0, false) {
+								continue
+							}
+						} else if pruneFloat64(0, true) {
+							continue
+						}
+					} else if pruneFloat64(math.Float64frombits(uint64(st.i64)), false) {
+						continue
+					}
+				case pruneAggAvgInt:
+					st := &aggs[i*numAggs+fastPruneAgg]
+					if st.count == 0 {
+						if pruneFloat64(0, true) {
+							continue
+						}
+					} else if (st.hi == 0 && st.i64 >= 0) || (st.hi == -1 && st.i64 < 0) {
+						if pruneFloat64(float64(st.i64)/float64(st.count), false) {
+							continue
+						}
+					}
+				case pruneAggAvgFloat:
+					st := &aggs[i*numAggs+fastPruneAgg]
+					if st.count == 0 {
+						if pruneFloat64(0, true) {
+							continue
+						}
+					} else if pruneFloat64(math.Float64frombits(uint64(st.i64))/float64(st.count), false) {
+						continue
+					}
+				case pruneAggMinMaxInt:
+					st := &aggs[i*numAggs+fastPruneAgg]
+					if st.count == 0 {
+						if pruneInt64(0, true) {
+							continue
+						}
+					} else if pruneInt64(st.i64, false) {
+						continue
+					}
+				case pruneAggMinMaxFloat:
+					st := &aggs[i*numAggs+fastPruneAgg]
+					if st.count == 0 {
+						if pruneFloat64(0, true) {
+							continue
+						}
+					} else if pruneFloat64(math.Float64frombits(uint64(st.i64)), false) {
+						continue
+					}
+				case pruneKeyInt0:
+					switch tbl.plan.shape {
+					case radixShapeInt64:
+						e := &tbl.entI64[i]
+						if pruneInt64(e.key, e.isNull != 0) {
+							continue
+						}
+					case radixShapeInt64Pair:
+						e := &tbl.entPair[i]
+						if pruneInt64(e.k0, e.nullMask&1 != 0) {
+							continue
+						}
+					case radixShapeInt64String:
+						e := &tbl.entI64Str[i]
+						if pruneInt64(e.k0, e.nullMask&1 != 0) {
+							continue
+						}
+					case radixShapeInt64Int64String:
+						e := &tbl.entI64I64Str[i]
+						if pruneInt64(e.k0, e.nullMask&1 != 0) {
+							continue
+						}
+					}
+				case pruneKeyInt1:
+					switch tbl.plan.shape {
+					case radixShapeInt64Pair:
+						e := &tbl.entPair[i]
+						if pruneInt64(e.k1, e.nullMask&2 != 0) {
+							continue
+						}
+					case radixShapeInt64Int64String:
+						e := &tbl.entI64I64Str[i]
+						if pruneInt64(e.k1, e.nullMask&2 != 0) {
+							continue
+						}
+					}
+				case pruneKeyStr:
+					switch tbl.plan.shape {
+					case radixShapeString:
+						e := &tbl.entStr[i]
+						var sb []byte
+						if e.isNull == 0 {
+							sb = tbl.strArena[e.off : e.off+uint64(e.length)]
+						}
+						if pruneStr(sb, e.isNull != 0) {
+							continue
+						}
+					case radixShapeInt64String:
+						e := &tbl.entI64Str[i]
+						var sb []byte
+						if e.nullMask&2 == 0 {
+							sb = tbl.strArena[e.off : e.off+uint64(e.length)]
+						}
+						if pruneStr(sb, e.nullMask&2 != 0) {
+							continue
+						}
+					case radixShapeInt64Int64String:
+						e := &tbl.entI64I64Str[i]
+						var sb []byte
+						if e.nullMask&4 == 0 {
+							sb = tbl.strArena[e.off : e.off+uint64(e.length)]
+						}
+						if pruneStr(sb, e.nullMask&4 != 0) {
+							continue
 						}
 					}
 				}
 			}
-			tbl.fillTuple(i, tupScratch, false)
+
 			if cp.havingExpr != nil {
-				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+				tbl.fillTuple(i, tupScratch, false)
+				ok, err := cp.havingExpr.EvalBool(tupScratch, emptyMeta, &scratch.RowArena, sem)
 				scratch.RowArena.Reset()
 				if err != nil {
 					return err
@@ -3431,14 +3933,28 @@ func (c *radixPhase2Collector) harvestTable(
 				if !ok {
 					continue
 				}
-			}
-			for oi, ob := range cp.orderBy {
-				v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-				if err != nil {
-					scratch.RowArena.Reset()
-					return err
+				for oi, ob := range cp.orderBy {
+					v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, sem)
+					if err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					keyScratch[oi] = v
 				}
-				keyScratch[oi] = v
+			} else if allDirectOrder {
+				for oi, ob := range cp.orderBy {
+					keyScratch[oi] = tbl.readSlotValue(i, ob.expr.slotIdx)
+				}
+			} else {
+				tbl.fillTuple(i, tupScratch, false)
+				for oi, ob := range cp.orderBy {
+					v, err := ob.expr.Eval(tupScratch, emptyMeta, &scratch.RowArena, sem)
+					if err != nil {
+						scratch.RowArena.Reset()
+						return err
+					}
+					keyScratch[oi] = v
+				}
 			}
 			if len(lh) < keep {
 				owned := make([]Value, len(cp.orderBy))
@@ -3447,7 +3963,9 @@ func (c *radixPhase2Collector) harvestTable(
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					kb += ValueApproxBytes(owned[oi])
 				}
-				scratch.RowArena.Reset()
+				if !allDirectOrder || cp.havingExpr != nil {
+					scratch.RowArena.Reset()
+				}
 				lhMem += kb
 				if c.maxMem > 0 && lhMem > c.maxMem {
 					return ErrMemoryLimitExceeded
@@ -3462,6 +3980,9 @@ func (c *radixPhase2Collector) harvestTable(
 					lh[idx], lh[p] = lh[p], lh[idx]
 					idx = p
 				}
+				if len(lh) == keep && pruneKind != pruneNone {
+					refreshThresh(c.globalBound.Load())
+				}
 				continue
 			}
 			if c.compareTopK(keyScratch, partSeq, i, lh[0].orderKeys, partSeq, lh[0].entryIdx) < 0 {
@@ -3471,7 +3992,9 @@ func (c *radixPhase2Collector) harvestTable(
 					owned[oi] = CloneValueOwned(keyScratch[oi])
 					newKB += ValueApproxBytes(owned[oi])
 				}
-				scratch.RowArena.Reset()
+				if !allDirectOrder || cp.havingExpr != nil {
+					scratch.RowArena.Reset()
+				}
 				lhMem += newKB - lh[0].keyBytes
 				if c.maxMem > 0 && lhMem > c.maxMem {
 					return ErrMemoryLimitExceeded
@@ -3494,23 +4017,38 @@ func (c *radixPhase2Collector) harvestTable(
 					lh[idx], lh[best] = lh[best], lh[idx]
 					idx = best
 				}
-			} else {
+				if pruneKind != pruneNone {
+					refreshThresh(c.globalBound.Load())
+				}
+			} else if !allDirectOrder || cp.havingExpr != nil {
 				scratch.RowArena.Reset()
 			}
 		}
 		if len(lh) == 0 {
 			return nil
 		}
-		winners := make([]radixTopKItem, len(lh))
-		for i, item := range lh {
+		// Final check against the latest global bound before materializing owned
+		// tuples so entries already beaten by other partitions skip allocation.
+		gbFinal := c.globalBound.Load()
+		winners := make([]radixTopKItem, 0, len(lh))
+		for _, item := range lh {
+			if gbFinal != nil && len(item.orderKeys) > 0 {
+				cmp := CompareForSort(item.orderKeys[0], gbFinal.key0, sem, cp.orderBy[0].desc, cp.orderBy[0].nullsLast)
+				if cmp > 0 || (cmp == 0 && singleOrderBy && partSeq > gbFinal.partSeq) {
+					continue
+				}
+			}
 			row := tbl.materializeEntryOwned(item.entryIdx)
-			winners[i] = radixTopKItem{
+			winners = append(winners, radixTopKItem{
 				orderKeys: item.orderKeys,
 				row:       row,
 				partSeq:   partSeq,
 				entryIdx:  item.entryIdx,
 				memBytes:  item.keyBytes + tupleOwnedBytes(row),
-			}
+			})
+		}
+		if len(winners) == 0 {
+			return nil
 		}
 		c.mu.Lock()
 		for _, w := range winners {
@@ -4999,6 +5537,12 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		if allDense && plan.countStarOnly {
 			k0s := c0.Int64s
 			k1s := c1.Int64s
+			bufs := w.bufs
+			counts := w.counts
+			if batch.Rows > startRow {
+				_ = k0s[batch.Rows-1]
+				_ = k1s[batch.Rows-1]
+			}
 			for r := startRow; r < batch.Rows; r++ {
 				if r&4095 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -5009,15 +5553,23 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				k1 := k1s[r]
 				h := radixHashInt64Pair(k0, k1, 0, 0)
 				partIdx := int(h >> shift)
-				b, n, err := w.reserveBuf(partIdx, 17, store)
-				if err != nil {
-					return err
+				b := bufs[partIdx]
+				n := len(b)
+				if n+17 <= cap(b) {
+					b = b[:n+17]
+				} else {
+					var err error
+					b, n, err = w.reserveBuf(partIdx, 17, store)
+					if err != nil {
+						return err
+					}
 				}
+				_ = b[n+16]
 				b[n] = 0
 				binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
 				binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
-				w.bufs[partIdx] = b
-				w.counts[partIdx]++
+				bufs[partIdx] = b
+				counts[partIdx]++
 				if len(b) >= bufLimit {
 					if err := w.flushPart(partIdx, store); err != nil {
 						return err
@@ -5039,8 +5591,15 @@ func (cp *CompiledPlan) partitionBatchRadix(
 			if v0Slot >= 0 {
 				k0s := c0.Int64s
 				k1s := c1.Int64s
+				bufs := w.bufs
+				counts := w.counts
 				if !v0Float {
 					v0s := batch.Columns[v0Slot].Int64s
+					if batch.Rows > startRow {
+						_ = k0s[batch.Rows-1]
+						_ = k1s[batch.Rows-1]
+						_ = v0s[batch.Rows-1]
+					}
 					for r := startRow; r < batch.Rows; r++ {
 						if r&4095 == 0 {
 							if err := ctx.Err(); err != nil {
@@ -5051,16 +5610,24 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						k1 := k1s[r]
 						h := radixHashInt64Pair(k0, k1, 0, 0)
 						partIdx := int(h >> shift)
-						b, n, err := w.reserveBuf(partIdx, 25, store)
-						if err != nil {
-							return err
+						b := bufs[partIdx]
+						n := len(b)
+						if n+25 <= cap(b) {
+							b = b[:n+25]
+						} else {
+							var err error
+							b, n, err = w.reserveBuf(partIdx, 25, store)
+							if err != nil {
+								return err
+							}
 						}
+						_ = b[n+24]
 						b[n] = 0
 						binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
 						binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
 						binary.LittleEndian.PutUint64(b[n+17:], uint64(v0s[r]))
-						w.bufs[partIdx] = b
-						w.counts[partIdx]++
+						bufs[partIdx] = b
+						counts[partIdx]++
 						if len(b) >= bufLimit {
 							if err := w.flushPart(partIdx, store); err != nil {
 								return err
@@ -5069,6 +5636,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					}
 				} else {
 					v0s := batch.Columns[v0Slot].Float64s
+					if batch.Rows > startRow {
+						_ = k0s[batch.Rows-1]
+						_ = k1s[batch.Rows-1]
+						_ = v0s[batch.Rows-1]
+					}
 					for r := startRow; r < batch.Rows; r++ {
 						if r&4095 == 0 {
 							if err := ctx.Err(); err != nil {
@@ -5079,16 +5651,24 @@ func (cp *CompiledPlan) partitionBatchRadix(
 						k1 := k1s[r]
 						h := radixHashInt64Pair(k0, k1, 0, 0)
 						partIdx := int(h >> shift)
-						b, n, err := w.reserveBuf(partIdx, 25, store)
-						if err != nil {
-							return err
+						b := bufs[partIdx]
+						n := len(b)
+						if n+25 <= cap(b) {
+							b = b[:n+25]
+						} else {
+							var err error
+							b, n, err = w.reserveBuf(partIdx, 25, store)
+							if err != nil {
+								return err
+							}
 						}
+						_ = b[n+24]
 						b[n] = 0
 						binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
 						binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
 						binary.LittleEndian.PutUint64(b[n+17:], math.Float64bits(v0s[r]))
-						w.bufs[partIdx] = b
-						w.counts[partIdx]++
+						bufs[partIdx] = b
+						counts[partIdx]++
 						if len(b) >= bufLimit {
 							if err := w.flushPart(partIdx, store); err != nil {
 								return err
@@ -5121,6 +5701,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				k1s := c1.Int64s
 				v0s := batch.Columns[v0Slot].Int64s
 				v1s := batch.Columns[v1Slot].Int64s
+				bufs := w.bufs
+				counts := w.counts
+				if batch.Rows > startRow {
+					_ = k0s[batch.Rows-1]
+					_ = k1s[batch.Rows-1]
+					_ = v0s[batch.Rows-1]
+					_ = v1s[batch.Rows-1]
+				}
 				for r := startRow; r < batch.Rows; r++ {
 					if r&4095 == 0 {
 						if err := ctx.Err(); err != nil {
@@ -5131,17 +5719,25 @@ func (cp *CompiledPlan) partitionBatchRadix(
 					k1 := k1s[r]
 					h := radixHashInt64Pair(k0, k1, 0, 0)
 					partIdx := int(h >> shift)
-					b, n, err := w.reserveBuf(partIdx, 33, store)
-					if err != nil {
-						return err
+					b := bufs[partIdx]
+					n := len(b)
+					if n+33 <= cap(b) {
+						b = b[:n+33]
+					} else {
+						var err error
+						b, n, err = w.reserveBuf(partIdx, 33, store)
+						if err != nil {
+							return err
+						}
 					}
+					_ = b[n+32]
 					b[n] = 0
 					binary.LittleEndian.PutUint64(b[n+1:], uint64(k0))
 					binary.LittleEndian.PutUint64(b[n+9:], uint64(k1))
 					binary.LittleEndian.PutUint64(b[n+17:], uint64(v0s[r]))
 					binary.LittleEndian.PutUint64(b[n+25:], uint64(v1s[r]))
-					w.bufs[partIdx] = b
-					w.counts[partIdx]++
+					bufs[partIdx] = b
+					counts[partIdx]++
 					if len(b) >= bufLimit {
 						if err := w.flushPart(partIdx, store); err != nil {
 							return err
