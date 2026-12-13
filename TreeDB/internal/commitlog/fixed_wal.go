@@ -279,10 +279,87 @@ type fixedWAL struct {
 
 const fixedWALReaderSlicePoolMaxCap = 262144
 
+type fixedWALMappedCandidate struct {
+	pos           int64
+	start         int64
+	length        int64
+	end           int64
+	wantExtentCRC uint32
+	wantFirst     uint64
+	wantLast      uint64
+}
+
+type fixedWALMappedExtentResult struct {
+	first          uint64
+	last           uint64
+	extentCRC      uint32
+	hasSingle      bool
+	footerMismatch bool
+	singleFrame    fixedWALValidatedFrame
+	extraFrames    []fixedWALValidatedFrame
+	err            error
+}
+
 var (
-	fixedWALExtentSlicePool         sync.Pool
-	fixedWALValidatedFrameSlicePool sync.Pool
+	fixedWALExtentSlicePool             sync.Pool
+	fixedWALValidatedFrameSlicePool     sync.Pool
+	fixedWALMappedCandidateSlicePool    sync.Pool
+	fixedWALMappedExtentResultSlicePool sync.Pool
 )
+
+func acquireFixedWALMappedCandidates(est int) ([]fixedWALMappedCandidate, *[]fixedWALMappedCandidate) {
+	if est < 64 {
+		est = 64
+	}
+	if est <= fixedWALReaderSlicePoolMaxCap {
+		if v := fixedWALMappedCandidateSlicePool.Get(); v != nil {
+			if p, ok := v.(*[]fixedWALMappedCandidate); ok && p != nil {
+				s := *p
+				if cap(s) < est {
+					s = make([]fixedWALMappedCandidate, 0, est)
+				}
+				return s[:0], p
+			}
+		}
+		s := make([]fixedWALMappedCandidate, 0, est)
+		return s, &s
+	}
+	return make([]fixedWALMappedCandidate, 0, est), nil
+}
+
+func releaseFixedWALMappedCandidates(s []fixedWALMappedCandidate, p *[]fixedWALMappedCandidate) {
+	if p != nil && cap(s) <= fixedWALReaderSlicePoolMaxCap {
+		*p = s[:0]
+		fixedWALMappedCandidateSlicePool.Put(p)
+	}
+}
+
+func acquireFixedWALMappedResults(n int) ([]fixedWALMappedExtentResult, *[]fixedWALMappedExtentResult) {
+	if n <= fixedWALReaderSlicePoolMaxCap {
+		if v := fixedWALMappedExtentResultSlicePool.Get(); v != nil {
+			if p, ok := v.(*[]fixedWALMappedExtentResult); ok && p != nil {
+				s := *p
+				if cap(s) < n {
+					s = make([]fixedWALMappedExtentResult, n)
+				} else {
+					s = s[:n]
+				}
+				return s, p
+			}
+		}
+		s := make([]fixedWALMappedExtentResult, n)
+		return s, &s
+	}
+	return make([]fixedWALMappedExtentResult, n), nil
+}
+
+func releaseFixedWALMappedResults(s []fixedWALMappedExtentResult, p *[]fixedWALMappedExtentResult) {
+	if p != nil && cap(s) <= fixedWALReaderSlicePoolMaxCap {
+		clear(s)
+		*p = s[:0]
+		fixedWALMappedExtentResultSlicePool.Put(p)
+	}
+}
 
 func (state *fixedWAL) acquireReaderSlices(est int) {
 	if state == nil || state.extentsPoolPtr != nil || state.validatedFramesPoolPtr != nil {
@@ -1083,21 +1160,14 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 	startPos := int64(fixedWALHeaderSize)
 
 	// Parallel fast path for intact multi-extent fixed WAL containers: walk
-	// extent witnesses sequentially (O(extents)), validate frame CRCs and
-	// payloads across up to 8 workers, and fall back to the exact sequential
-	// loop at the first non-intact, uncommitted, or mismatched extent so all
-	// recovery/corruption semantics remain byte-for-byte identical.
+	// extent witnesses sequentially (O(extents)), verify footer CRCs and frame
+	// CRCs/payloads across up to 8 workers in contiguous chunks with inline
+	// single-frame results (zero per-extent slice allocations), and fall back
+	// to the exact sequential loop at the first non-intact, uncommitted, or
+	// mismatched extent so all recovery/corruption semantics remain identical.
 	if procs := runtime.GOMAXPROCS(0); procs > 1 {
-		type mappedExtentCandidate struct {
-			pos           int64
-			start         int64
-			length        int64
-			end           int64
-			wantExtentCRC uint32
-			wantFirst     uint64
-			wantLast      uint64
-		}
-		var cands []mappedExtentCandidate
+		var cands []fixedWALMappedCandidate
+		var candsPoolPtr *[]fixedWALMappedCandidate
 		scanPos := startPos
 		scanLogical := int64(0)
 		for scanPos < capacity {
@@ -1133,14 +1203,19 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 			if !allZeroBytes(padding) {
 				break
 			}
-			footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
-			copy(expected[:], probe)
-			copy(expected[:], fixedWALEndMagic[:])
-			binary.LittleEndian.PutUint32(expected[92:96], crc.Checksum(expected[:92]))
-			if !bytes.Equal(footer, expected[:]) {
-				break
+			if cands == nil {
+				est := 64
+				if state.relaxedFrontier > fixedWALHeaderSize && end > scanPos {
+					est = int((state.relaxedFrontier - fixedWALHeaderSize) / (end - scanPos))
+					if est < 64 {
+						est = 64
+					} else if est > fixedWALReaderSlicePoolMaxCap {
+						est = fixedWALReaderSlicePoolMaxCap
+					}
+				}
+				cands, candsPoolPtr = acquireFixedWALMappedCandidates(est)
 			}
-			cands = append(cands, mappedExtentCandidate{
+			cands = append(cands, fixedWALMappedCandidate{
 				pos:           scanPos,
 				start:         start,
 				length:        length,
@@ -1152,31 +1227,42 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 			scanLogical += length
 			scanPos = end
 		}
+		if cands != nil {
+			defer func() { releaseFixedWALMappedCandidates(cands, candsPoolPtr) }()
+		}
 		if len(cands) >= 4 {
-			type extentResult struct {
-				first     uint64
-				last      uint64
-				extentCRC uint32
-				frames    []fixedWALValidatedFrame
-				err       error
-			}
-			results := make([]extentResult, len(cands))
+			results, resultsPoolPtr := acquireFixedWALMappedResults(len(cands))
+			defer releaseFixedWALMappedResults(results, resultsPoolPtr)
 			workers := min(len(cands), min(procs, 8))
+			const chunkSize = 64
 			var wg sync.WaitGroup
 			var cursor atomic.Int64
 			for w := 0; w < workers; w++ {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
+					var localExpected [fixedWALWitnessSize]byte
 					for {
-						i := int(cursor.Add(1) - 1)
-						if i >= len(cands) {
+						lo := int(cursor.Add(chunkSize) - chunkSize)
+						if lo >= len(cands) {
 							return
 						}
-						c := cands[i]
-						payload := mapped[c.pos+fixedWALWitnessSize : c.pos+fixedWALWitnessSize+c.length]
-						f, l, crcSum, frms, err := validateFixedWALFramesWithSummary(payload, c.start, nil)
-						results[i] = extentResult{first: f, last: l, extentCRC: crcSum, frames: frms, err: err}
+						hi := min(lo+chunkSize, len(cands))
+						for i := lo; i < hi; i++ {
+							c := cands[i]
+							probe := mapped[c.pos : c.pos+fixedWALWitnessSize]
+							footerOffset := c.end - fixedWALWitnessSize
+							footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
+							copy(localExpected[:], probe)
+							copy(localExpected[:], fixedWALEndMagic[:])
+							binary.LittleEndian.PutUint32(localExpected[92:96], crc.Checksum(localExpected[:92]))
+							if !bytes.Equal(footer, localExpected[:]) {
+								results[i] = fixedWALMappedExtentResult{footerMismatch: true}
+								continue
+							}
+							payload := mapped[c.pos+fixedWALWitnessSize : c.pos+fixedWALWitnessSize+c.length]
+							validateFixedWALExtentIntoResult(payload, c.start, &results[i])
+						}
 					}
 				}()
 			}
@@ -1189,14 +1275,18 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 			state.acquireReaderSlices(est)
 			for i, c := range cands {
 				res := &results[i]
-				if res.err != nil || res.extentCRC != c.wantExtentCRC || res.first != c.wantFirst || res.last != c.wantLast {
+				if res.footerMismatch || res.err != nil || res.extentCRC != c.wantExtentCRC || res.first != c.wantFirst || res.last != c.wantLast {
 					break
 				}
 				if state.lastLSN != 0 && res.first <= state.lastLSN {
 					return nil, nil, ErrCommandWALDuplicateLSN
 				}
 				state.extents = append(state.extents, fixedWALExtent{c.pos, c.start, c.length, c.end})
-				state.validatedFrames = append(state.validatedFrames, res.frames...)
+				if res.hasSingle {
+					state.validatedFrames = append(state.validatedFrames, res.singleFrame)
+				} else if len(res.extraFrames) > 0 {
+					state.validatedFrames = append(state.validatedFrames, res.extraFrames...)
+				}
 				state.logical += c.length
 				state.physical = c.end
 				state.lastLSN = res.last
@@ -1348,6 +1438,62 @@ func validFixedWALWitness(p []byte, magic [8]byte, identity [16]byte, physical i
 func validateFixedWALFrames(data []byte) (first, last uint64, err error) {
 	first, last, _, _, err = validateFixedWALFramesWithSummary(data, -1, nil)
 	return first, last, err
+}
+
+// validateFixedWALExtentIntoResult validates one fixed-WAL extent into dst,
+// storing the common single-frame extent inline in dst.singleFrame with zero
+// heap allocations and only allocating dst.extraFrames for multi-frame extents.
+func validateFixedWALExtentIntoResult(data []byte, logicalBase int64, dst *fixedWALMappedExtentResult) {
+	if len(data) < segmentHeaderSize {
+		*dst = fixedWALMappedExtentResult{err: ErrCommandWALTerminalTail}
+		return
+	}
+	length := int(binary.LittleEndian.Uint32(data[:4]))
+	if length <= 0 || length > len(data)-segmentHeaderSize {
+		*dst = fixedWALMappedExtentResult{err: ErrCommandWALTerminalTail}
+		return
+	}
+	frameLen := segmentHeaderSize + length
+	if frameLen == len(data) {
+		payload := data[segmentHeaderSize:frameLen]
+		payloadCRC := crc.Checksum(payload)
+		if payloadCRC != binary.LittleEndian.Uint32(data[4:8]) {
+			*dst = fixedWALMappedExtentResult{err: ErrCorrupt}
+			return
+		}
+		env, e := decodeCommandFrame(payload, true)
+		if e != nil {
+			*dst = fixedWALMappedExtentResult{err: e}
+			return
+		}
+		var frameCRC uint32
+		if frameLen >= 2048 {
+			frameCRC = crc32IEEECombine(crc.Checksum(data[:segmentHeaderSize]), payloadCRC, length)
+		} else {
+			frameCRC = crc.Checksum(data[:frameLen])
+		}
+		*dst = fixedWALMappedExtentResult{
+			first:     env.LSN,
+			last:      env.LSN,
+			extentCRC: frameCRC,
+			hasSingle: true,
+			singleFrame: fixedWALValidatedFrame{
+				logicalStart: logicalBase,
+				logicalEnd:   logicalBase + int64(frameLen),
+				payloadLen:   int64(length),
+				lsn:          env.LSN,
+			},
+		}
+		return
+	}
+	f, l, crcSum, frms, err := validateFixedWALFramesWithSummary(data, logicalBase, make([]fixedWALValidatedFrame, 0, 2))
+	*dst = fixedWALMappedExtentResult{
+		first:       f,
+		last:        l,
+		extentCRC:   crcSum,
+		extraFrames: frms,
+		err:         err,
+	}
 }
 
 func validateFixedWALFramesWithSummary(data []byte, logicalBase int64, dst []fixedWALValidatedFrame) (first, last uint64, extentCRC uint32, frames []fixedWALValidatedFrame, err error) {
