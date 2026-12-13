@@ -28,8 +28,8 @@ func TestCOWReadWorkspaceMetadataAdmissionRefusalAndDrain(t *testing.T) {
 	for _, size := range valuelog.COWInspectionMetadataAllocationSizes() {
 		metadata += memtable.COWAllocationCharge(size)
 	}
-	if metadata != 0 && metadata != 4144 {
-		t.Fatalf("metadata envelope=%d want three separately rounded buffers4144", metadata)
+	if metadata != 0 && metadata != 4112 {
+		t.Fatalf("metadata envelope=%d want two separately rounded buffers 4112", metadata)
 	}
 	leaseOverhead := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(memtable.COWExternalLease{})))
 	required := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(cowReadWorkspace{}))) +
