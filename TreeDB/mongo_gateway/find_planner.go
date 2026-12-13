@@ -1019,8 +1019,9 @@ func (s *Server) findUnsortedScanDocumentsParallel(
 	)
 
 	err := col.ScanBorrowedDocumentsParallelPartitions(ctx, collections.ParallelRowScanOptions{
-		Workers:       workers,
-		MinPartitions: parallelUnsortedScanMinPartitions,
+		Workers:             workers,
+		MinPartitions:       parallelUnsortedScanMinPartitions,
+		ProbeFirstPartition: targetMatches > 0,
 	}, func(partitionID, numPartitions int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
 		if numPartitions <= 1 {
 			singleMode = true

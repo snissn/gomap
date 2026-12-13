@@ -185,4 +185,78 @@ func TestScanBorrowedDocumentsParallelPartitions_OrderParityAndEarlyStop(t *test
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled scan err=%v want context.Canceled", err)
 	}
+
+	// 5. ProbeFirstPartition stops after partition 0 without invoking partitions 1..N-1.
+	var probeInvocations atomic.Int64
+	err = col.ScanBorrowedDocumentsParallelPartitions(context.Background(), ParallelRowScanOptions{
+		Workers:             4,
+		MinPartitions:       2,
+		ProbeFirstPartition: true,
+	}, func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		probeInvocations.Add(1)
+		if partitionID != 0 {
+			return fmt.Errorf("unexpected speculative partition %d invoked when partition 0 stopped early", partitionID)
+		}
+		if numPartitions < 2 {
+			return fmt.Errorf("expected >= 2 partitions, got %d", numPartitions)
+		}
+		return ErrStopParallelPartitionScan
+	})
+	if err != nil {
+		t.Fatalf("probe early stop err=%v want nil", err)
+	}
+	if got := probeInvocations.Load(); got != 1 {
+		t.Fatalf("probe early stop invoked %d partitions, want 1", got)
+	}
+
+	// 6. ProbeFirstPartition fans out partitions 1..N-1 with exact parity when partition 0 continues.
+	var (
+		probeInitOnce sync.Once
+		probeParts    int
+		probePartIDs  [][][]byte
+		probeCounts   []atomic.Int64
+	)
+	err = col.ScanBorrowedDocumentsParallelPartitions(context.Background(), ParallelRowScanOptions{
+		Workers:             4,
+		MinPartitions:       2,
+		ProbeFirstPartition: true,
+	}, func(partitionID, numPartitions int, next func() (BorrowedDocumentRecord, bool, error)) error {
+		probeInitOnce.Do(func() {
+			probeParts = numPartitions
+			probePartIDs = make([][][]byte, numPartitions)
+			probeCounts = make([]atomic.Int64, numPartitions)
+		})
+		probeCounts[partitionID].Add(1)
+		for {
+			rec, ok, err := next()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			probePartIDs[partitionID] = append(probePartIDs[partitionID], bytes.Clone(rec.ID))
+		}
+	})
+	if err != nil {
+		t.Fatalf("probe full scan err=%v", err)
+	}
+	if probeParts < 2 {
+		t.Fatalf("expected >= 2 partitions, got %d", probeParts)
+	}
+	var probeMergedIDs [][]byte
+	for p := 0; p < probeParts; p++ {
+		if c := probeCounts[p].Load(); c != 1 {
+			t.Fatalf("probe partition %d invoked %d times, want 1", p, c)
+		}
+		probeMergedIDs = append(probeMergedIDs, probePartIDs[p]...)
+	}
+	if len(probeMergedIDs) != len(seqIDs) {
+		t.Fatalf("probe merged len=%d want %d", len(probeMergedIDs), len(seqIDs))
+	}
+	for i := range seqIDs {
+		if !bytes.Equal(probeMergedIDs[i], seqIDs[i]) {
+			t.Fatalf("probe id[%d]=%q want %q", i, probeMergedIDs[i], seqIDs[i])
+		}
+	}
 }
