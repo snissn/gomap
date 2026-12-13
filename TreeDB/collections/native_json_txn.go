@@ -76,6 +76,7 @@ type NativeJSONTxn struct {
 	dependencies             []txnhistory.Dependency
 	inlineDeps               [8]txnhistory.Dependency
 	inlinePrefetchIDs        [256]byte
+	inlinePrefetchIDsUsed    int
 	updatePayloadBuf         []byte
 	custody                  *nativeMutationCustody
 	rawStaged                bool
