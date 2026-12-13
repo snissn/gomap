@@ -567,19 +567,23 @@ func openZoneOrderTestCollection(tb testing.TB, name string, numParts, rowsPerPa
 	})
 	mgr := NewCollectionManager(d)
 
-	colOpts, err := NewColumnCollectionOptions(EnginePresetConfig{
-		DocumentFormat: DocumentFormatJSON,
-		Columns: []ColumnStoreColumn{
-			{Name: "ts", Path: "ts", ValueType: ColumnStoreValueInt64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
-			{Name: "nts", Path: "nts", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
-			{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Nullable: false, Owner: TypedStorageOwnerColumnPart},
-		},
-		RetainedPayload:     ColumnRetainedPayloadNonColumn,
-		ProfileSupport:      ColumnStoreProfileBenchmarkRelaxed,
-		OmitPrimaryKeyIndex: true,
-	})
-	if err != nil {
-		tb.Fatalf("NewColumnCollectionOptions: %v", err)
+	var colOpts CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "column_shredded",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "non-column",
+			"profile_support": "benchmark-relaxed",
+			"omit_primary_key_index": true,
+			"columns": [
+				{"name": "ts", "path": "ts", "value_type": "int64", "nullable": false, "owner": "typed_column_part"},
+				{"name": "nts", "path": "nts", "value_type": "int64", "nullable": true, "owner": "typed_column_part"},
+				{"name": "url", "path": "url", "value_type": "string", "dictionary": true, "nullable": false, "owner": "typed_column_part"}
+			]
+		}
+	}`), &colOpts); err != nil {
+		tb.Fatalf("unmarshal colOpts: %v", err)
 	}
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: colOpts}); err != nil {
 		tb.Fatalf("CreateCollection: %v", err)
