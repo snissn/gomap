@@ -659,6 +659,9 @@ func (m *MockBackend) Iterator(start, end []byte) (iterator.UnsafeIterator, erro
 	blockCh := m.iteratorBlockCh
 	keys := make([]string, 0, len(m.data))
 	for k := range m.data {
+		if len(end) > 0 && k >= string(end) {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	m.mu.Unlock()
@@ -736,6 +739,9 @@ func (m *MockBackend) ReverseIterator(start, end []byte) (iterator.UnsafeIterato
 	m.mu.RLock()
 	keys := make([]string, 0, len(m.data))
 	for k := range m.data {
+		if len(end) > 0 && k >= string(end) {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	m.mu.RUnlock()

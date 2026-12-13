@@ -28389,18 +28389,23 @@ func (db *DB) flushSome(sync bool, maxMemtables int, maxDuration time.Duration) 
 			}
 			continue
 		}
-		laneID, ok := db.pickFlushLane()
-		if !ok {
-			return flushed
-		}
-		if laneID < len(db.flushLaneMu) {
-			if !db.flushLaneMu[laneID].TryLock() {
+		var okFlush bool
+		if _, shared := db.activeCheckpointFrontier(); !shared {
+			okFlush = db.flushLaneOnceWithCollectionMode(sync, -1, nil, flushCollectionForeground)
+		} else {
+			laneID, ok := db.pickFlushLane()
+			if !ok {
 				return flushed
 			}
-		}
-		okFlush := db.flushLaneOnceWithCollectionMode(sync, laneID, nil, flushCollectionForeground)
-		if laneID < len(db.flushLaneMu) {
-			db.flushLaneMu[laneID].Unlock()
+			if laneID < len(db.flushLaneMu) {
+				if !db.flushLaneMu[laneID].TryLock() {
+					return flushed
+				}
+			}
+			okFlush = db.flushLaneOnceWithCollectionMode(sync, laneID, nil, flushCollectionForeground)
+			if laneID < len(db.flushLaneMu) {
+				db.flushLaneMu[laneID].Unlock()
+			}
 		}
 		if !okFlush {
 			return flushed
@@ -28446,11 +28451,16 @@ func (db *DB) flushSomeBlocking(sync bool, maxMemtables int, maxDuration time.Du
 			}
 			continue
 		}
-		laneID, ok := db.pickFlushLane()
-		if !ok {
-			return flushed
+		var okFlush bool
+		if _, shared := db.activeCheckpointFrontier(); !shared {
+			okFlush = db.flushLaneOnceWithCollectionMode(sync, -1, nil, flushCollectionStop)
+		} else {
+			laneID, ok := db.pickFlushLane()
+			if !ok {
+				return flushed
+			}
+			okFlush = db.flushLaneOnceWithCollectionMode(sync, laneID, nil, flushCollectionStop)
 		}
-		okFlush := db.flushLaneOnceWithCollectionMode(sync, laneID, nil, flushCollectionStop)
 		if !okFlush {
 			return flushed
 		}
@@ -31751,6 +31761,22 @@ func (db *DB) flushCheckpointFrontierLocked(reqSync bool, commandPublish *checkp
 		if activeCount == 0 {
 			return
 		}
+		if _, shared := db.activeCheckpointFrontier(); !shared {
+			db.observeCheckpointFlushAllWorkers(1)
+			passCommandPublish := commandPublish
+			if activeCount != 1 {
+				commandPublish = nil
+				passCommandPublish = nil
+			}
+			progress := false
+			for db.flushLaneOnceWithCollectionModeFrontier(syncFlag, -1, passCommandPublish, flushCollectionBackground, &frontier) {
+				progress = true
+			}
+			if !progress {
+				return
+			}
+			continue
+		}
 		db.observeCheckpointFlushAllWorkers(activeCount)
 		passCommandPublish := commandPublish
 		if activeCount != 1 {
@@ -31854,65 +31880,31 @@ func (db *DB) flushAllLocked(reqSync bool, commandPublish *checkpointCommandWALP
 			return
 		}
 
-		// Only spawn flush workers for lanes that actually have queued memtables.
-		// Otherwise each lane does an O(queueLen) scan in collectFlushUnitsLocked to
-		// discover there's nothing to do, which can be extremely expensive when the
-		// queue is large and lanes > 1.
-		active := make([]bool, lanes)
+		// Drain contiguous head-of-queue memtables across all lanes in a single
+		// coalesced canonical flush pass (flushMu is held exclusively and no
+		// shared checkpoint frontier is active). This preserves FIFO key-shadowing
+		// and global range-delete barriers while avoiding per-lane barrier
+		// fragmentation and N-way backend commit lock contention.
 		db.mu.RLock()
 		queueLen := len(db.queue)
-		for i := 0; i < queueLen; i++ {
-			laneID := 0
-			if i < len(db.queueLaneIDs) {
-				laneID = int(db.queueLaneIDs[i])
-			}
-			if laneID < 0 || laneID >= lanes {
-				laneID = 0
-			}
-			active[laneID] = true
-		}
 		db.mu.RUnlock()
-
-		activeCount := 0
-		for i := range active {
-			if active[i] {
-				activeCount++
+		if queueLen == 0 {
+			if !db.checkpointing.Load() {
+				db.trimRetainedArenasAfterFlush(false)
 			}
-		}
-		if activeCount == 0 {
 			return
 		}
-		db.observeCheckpointFlushAllWorkers(activeCount)
-		passCommandPublish := commandPublish
-		if activeCount != 1 {
-			// Preserve the previous behavior: command-WAL checkpoint publication is
-			// only piggybacked when a single lane owns the whole flush pass.
-			commandPublish = nil
-			passCommandPublish = nil
-		}
-		var wg sync.WaitGroup
-		var progress atomic.Bool
-		wg.Add(activeCount)
-		for i := 0; i < lanes; i++ {
-			laneID := i
-			if !active[laneID] {
-				continue
+		db.observeCheckpointFlushAllWorkers(1)
+		progress := false
+		for db.flushLaneOnceWithCommandPublish(syncFlag, -1, commandPublish) {
+			progress = true
+			if db.shouldPreemptBackgroundFlushForCheckpoint(reqSync) {
+				break
 			}
-			go func() {
-				if laneID < len(db.flushLaneMu) {
-					db.flushLaneMu[laneID].Lock()
-					defer db.flushLaneMu[laneID].Unlock()
-				}
-				for db.flushLaneOnceWithCommandPublish(syncFlag, laneID, passCommandPublish) {
-					progress.Store(true)
-					if db.shouldPreemptBackgroundFlushForCheckpoint(reqSync) {
-						break
-					}
-				}
-				wg.Done()
-			}()
+			if _, ok := db.activeCheckpointFrontier(); ok {
+				break
+			}
 		}
-		wg.Wait()
 
 		db.mu.RLock()
 		queueEmpty := len(db.queue) == 0
@@ -31923,7 +31915,7 @@ func (db *DB) flushAllLocked(reqSync bool, commandPublish *checkpointCommandWALP
 			}
 			return
 		}
-		if !progress.Load() {
+		if !progress {
 			return
 		}
 		if db.shouldPreemptBackgroundFlushForCheckpoint(reqSync) {
@@ -31942,15 +31934,20 @@ func (db *DB) flushOne() bool {
 	if attempted, ok := db.attemptDirtyRootPublish(); attempted {
 		return ok
 	}
-	laneID, ok := db.pickFlushLane()
-	if !ok {
-		return false
+	var flushed bool
+	if _, shared := db.activeCheckpointFrontier(); !shared {
+		flushed = db.flushLaneOnce(true, -1)
+	} else {
+		laneID, ok := db.pickFlushLane()
+		if !ok {
+			return false
+		}
+		if laneID < len(db.flushLaneMu) {
+			db.flushLaneMu[laneID].Lock()
+			defer db.flushLaneMu[laneID].Unlock()
+		}
+		flushed = db.flushLaneOnce(true, laneID)
 	}
-	if laneID < len(db.flushLaneMu) {
-		db.flushLaneMu[laneID].Lock()
-		defer db.flushLaneMu[laneID].Unlock()
-	}
-	flushed := db.flushLaneOnce(true, laneID)
 	if flushed && !db.checkpointing.Load() {
 		db.mu.RLock()
 		queueEmpty := len(db.queue) == 0
@@ -41263,119 +41260,9 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 
 	if !allDeletes && allowPointers && eligibleCount > 0 {
 		if multiLanePointers {
-			type laneValueLogBatch struct {
-				laneID      int
-				idxs        []int
-				records     []valuelog.Record
-				safeNoClear bool
-				ptrs        []page.ValuePtr
-				err         error
-			}
-
-			laneCounts := make([]int, len(b.db.lanes))
-			for _, idx := range eligibleIdxs {
-				laneID := b.db.laneForShardIndex(shardIdxs[idx])
-				if laneID < 0 || laneID >= len(b.db.lanes) {
-					laneID = 0
-				}
-				laneCounts[laneID]++
-			}
-
-			laneBatches := make([]laneValueLogBatch, len(b.db.lanes))
-			activeLaneIDs := make([]int, 0, len(b.db.lanes))
-			for laneID, count := range laneCounts {
-				if count == 0 {
-					continue
-				}
-				lb := &laneBatches[laneID]
-				lb.laneID = laneID
-				lb.idxs = make([]int, 0, count)
-				lb.records = getValueLogRecordsCap(count)
-				lb.safeNoClear = true
-				activeLaneIDs = append(activeLaneIDs, laneID)
-			}
-
-			defer func() {
-				for _, laneID := range activeLaneIDs {
-					lb := &laneBatches[laneID]
-					if lb.records != nil {
-						if lb.safeNoClear {
-							putValueLogRecordsNoClear(lb.records)
-						} else {
-							putValueLogRecords(lb.records)
-						}
-						lb.records = nil
-					}
-					if lb.ptrs != nil {
-						putValueLogPtrs(lb.ptrs)
-						lb.ptrs = nil
-					}
-				}
-			}()
-
-			for _, idx := range eligibleIdxs {
-				op := &b.entries[idx]
-				rid := b.db.nextRID.Add(1)
-				if rids != nil {
-					rids[idx] = rid
-				}
-				laneID := b.db.laneForShardIndex(shardIdxs[idx])
-				if laneID < 0 || laneID >= len(b.db.lanes) {
-					laneID = 0
-				}
-				lb := &laneBatches[laneID]
-				payload := op.Value
-				if lb.safeNoClear && (len(payload) > 64 || cap(payload) > 64) {
-					lb.safeNoClear = false
-				}
-				lb.idxs = append(lb.idxs, idx)
-				lb.records = append(lb.records, valuelog.Record{RID: rid, Value: payload})
-			}
-
-			var wg sync.WaitGroup
-			for _, laneID := range activeLaneIDs {
-				lb := &laneBatches[laneID]
-				wg.Add(1)
-				go func(batch *laneValueLogBatch) {
-					defer wg.Done()
-					batch.ptrs, batch.err = b.db.appendValueLogForRecords(&b.db.lanes[batch.laneID], batch.records, durability)
-				}(lb)
-			}
-			wg.Wait()
-
-			for _, laneID := range activeLaneIDs {
-				lb := &laneBatches[laneID]
-				if lb.err != nil {
-					unlockWriteMu()
-					return lb.err
-				}
-			}
-
-			for _, laneID := range activeLaneIDs {
-				lb := &laneBatches[laneID]
-				if len(lb.ptrs) != len(lb.idxs) {
-					if debugPtr {
-						b.db.debugPtrNoPtr.Add(int64(len(lb.idxs)))
-					}
-					continue
-				}
-				for i, idx := range lb.idxs {
-					op := &b.entries[idx]
-					op.ValuePtr = lb.ptrs[i]
-					op.IsPtr = true
-					if b.db.cow == nil && !materializeCommandWALPointers {
-						op.Value = nil
-					}
-				}
-				if debugPtr {
-					b.db.debugPtrUsed.Add(int64(len(lb.idxs)))
-				}
-				retainPath := b.db.currentValueLogPath(&b.db.lanes[lb.laneID])
-				if retainPath != "" {
-					b.db.markValueLogRetain(retainPath)
-				}
-				putValueLogPtrs(lb.ptrs)
-				lb.ptrs = nil
+			if err := b.writeMultiLaneValueLogPointers(eligibleIdxs, shardIdxs, rids, durability, debugPtr, materializeCommandWALPointers); err != nil {
+				unlockWriteMu()
+				return err
 			}
 		} else {
 			var keys, values [][]byte
