@@ -55,11 +55,17 @@ func (b *Batch) cowKnownControlCharge(groups [][]memtable.COWMutation) (uint64, 
 		if c.journal == nil && !add(txnJournalControlCharge(capacity)) {
 			return 0, memtable.ErrCOWCapacity
 		}
-		var effects []txnhistory.Effect
-		if b.cowState.native != nil {
-			effects = b.cowState.native.plan.Effects
+		maxBytes := c.budget.Limits().MaxInFlightBytes / 8
+		var sizes [5]uint64
+		if b.cowState.native != nil && b.cowState.native.plan.PrebuiltEffects != nil && len(b.entries) == 0 {
+			sizes = b.cowState.native.plan.PrebuiltEffects.PreparationAllocationSizes(capacity, maxBytes)
+		} else {
+			var effects []txnhistory.Effect
+			if b.cowState.native != nil {
+				effects = b.cowState.native.plan.Effects
+			}
+			sizes = txnhistory.PreparationAllocationSizes(capacity, maxBytes, b.entries, nil, false, effects)
 		}
-		sizes := txnhistory.PreparationAllocationSizes(capacity, c.budget.Limits().MaxInFlightBytes/8, b.entries, nil, false, effects)
 		var arena uint64
 		for _, size := range sizes {
 			charge := memtable.COWAllocationCharge(size)
