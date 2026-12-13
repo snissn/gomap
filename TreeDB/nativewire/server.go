@@ -339,7 +339,13 @@ func (s *connState) responseScratch() []byte {
 	if s == nil {
 		return nil
 	}
-	return s.responseBody[:0]
+	const hdrLen = int(iwire.FrameHeaderLenV1)
+	if cap(s.responseBody) < hdrLen {
+		s.responseBody = make([]byte, hdrLen, 512)
+	} else {
+		s.responseBody = s.responseBody[:hdrLen]
+	}
+	return s.responseBody[hdrLen:hdrLen:cap(s.responseBody)]
 }
 
 func (s *connState) evictCollections(names ...string) {
@@ -1424,7 +1430,19 @@ func (s *Server) writeSimpleFrame(w io.Writer, header iwire.Header, body []byte)
 		}
 	}
 	header.Version = iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1}
-	if err := writeFrame(w, header, body); err != nil {
+	const maxStackCoalesceBody = 1024
+	if len(body) <= maxStackCoalesceBody {
+		header.BodyLen = uint64(len(body))
+		var frameBuf [maxStackCoalesceBody + iwire.FrameHeaderLenV1]byte
+		frame, err := iwire.AppendHeader(frameBuf[:0], header)
+		if err != nil {
+			return err
+		}
+		frame = append(frame, body...)
+		if err := writeAll(w, frame); err != nil {
+			return err
+		}
+	} else if err := writeFrame(w, header, body); err != nil {
 		return err
 	}
 	s.counters.incFramesOut()
@@ -1457,12 +1475,53 @@ func (s *Server) writeSimpleFrameBuffered(w io.Writer, state *connState, header 
 	}
 	var err error
 	if state != nil {
-		state.writeBody, err = writeFrameBuffered(w, header, wireBody, state.writeBody)
+		const hdrLen = int(iwire.FrameHeaderLenV1)
+		inPlace := false
+		if len(wireBody) == 0 {
+			if header.Version.Major == 0 {
+				header.Version.Major = iwire.ProtocolMajorV1
+			}
+			if header.Version.Minor == 0 {
+				header.Version.Minor = iwire.ProtocolMinorV1
+			}
+			header.BodyLen = 0
+			var frameHeader []byte
+			frameHeader, err = iwire.AppendHeader(state.headerBuf[:0], header)
+			if err == nil {
+				err = writeAll(w, frameHeader)
+			}
+			inPlace = true
+		} else if len(state.responseBody) == hdrLen &&
+			cap(state.responseBody) >= hdrLen+len(wireBody) &&
+			&wireBody[0] == &state.responseBody[:hdrLen+1][hdrLen] {
+			// Fast path: response payload was built in-place in state.responseBody[hdrLen:].
+			// Prepend the 24-byte frame header directly into the reserved headroom and emit
+			// a single coalesced conn.Write with zero body copy.
+			if header.Version.Major == 0 {
+				header.Version.Major = iwire.ProtocolMajorV1
+			}
+			if header.Version.Minor == 0 {
+				header.Version.Minor = iwire.ProtocolMinorV1
+			}
+			header.BodyLen = uint64(len(wireBody))
+			_, err = iwire.AppendHeader(state.responseBody[:0], header)
+			if err == nil {
+				err = writeAll(w, state.responseBody[:hdrLen+len(wireBody)])
+			}
+			inPlace = true
+		} else {
+			state.writeBody, err = writeFrameBuffered(w, header, wireBody, state.writeBody)
+		}
+		if inPlace {
+			state.responseBody = retainSmallPayloadScratch(state.responseBody)
+		} else {
+			state.responseBody = retainSmallPayloadScratch(body)
+		}
+		if cap(state.writeBody) > maxRetainedGetManyPayloadBytes+hdrLen {
+			state.writeBody = nil
+		}
 	} else {
 		err = writeFrame(w, header, wireBody)
-	}
-	if state != nil {
-		state.responseBody = retainSmallPayloadScratch(body)
 	}
 	if err != nil {
 		return err
