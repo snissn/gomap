@@ -574,6 +574,7 @@ func TestOrdinaryLeafRotationRetainsExactManifestThroughReopen(t *testing.T) {
 	if afterPrepare := sampleGCState("after preparing unpublished pack segment"); afterPrepare != beforePrepare {
 		t.Fatalf("preparing the pack segment published state: before=%+v after=%+v", beforePrepare, afterPrepare)
 	}
+	expectReconcileAdvance := rootpublication.StableCrossParentMoveNoReplaceSupported()
 	runReconcile := func(label string) {
 		t.Helper()
 		beforeGC := sampleGCState("before " + label)
@@ -583,10 +584,12 @@ func TestOrdinaryLeafRotationRetainsExactManifestThroughReopen(t *testing.T) {
 		if gcErr != nil || gc.GenerationsDeleted != 0 || gc.FilesDeleted != 0 {
 			t.Errorf("%s: %+v %v", label, gc, gcErr)
 		}
-		if afterGC.LeafGenerationStateVersion <= beforeGC.LeafGenerationStateVersion {
-			t.Errorf("fixture did not advance leaf generation state during %s: before=%+v after=%+v", label, beforeGC, afterGC)
+		if expectReconcileAdvance {
+			if afterGC.LeafGenerationStateVersion <= beforeGC.LeafGenerationStateVersion {
+				t.Errorf("fixture did not advance leaf generation state during %s: before=%+v after=%+v", label, beforeGC, afterGC)
+			}
+			afterGC.LeafGenerationStateVersion = beforeGC.LeafGenerationStateVersion
 		}
-		afterGC.LeafGenerationStateVersion = beforeGC.LeafGenerationStateVersion
 		if afterGC != beforeGC {
 			t.Errorf("%s changed the logical root or command frontier: before=%+v after=%+v", label, beforeGC, afterGC)
 		}
