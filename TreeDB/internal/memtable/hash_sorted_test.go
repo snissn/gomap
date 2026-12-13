@@ -1,7 +1,9 @@
 package memtable
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -240,4 +242,82 @@ func TestHashSorted_PointerFreeNoScanTypes(t *testing.T) {
 	if hasPtr(reflect.TypeOf(hashSortedHashSlot{})) {
 		t.Fatalf("hashSortedHashSlot must be 100%% pointer-free (noscan)")
 	}
+}
+
+func TestHashSorted_ExtValOverwriteAndDeleteReclaimsSlots(t *testing.T) {
+	m := NewHashSorted()
+	key := []byte("hot-key")
+
+	// 1. Repeated SetSteal overwrites reuse the same extVals slot in-place.
+	for i := 0; i < 1000; i++ {
+		val := make([]byte, 32)
+		binary.BigEndian.PutUint64(val, uint64(i))
+		m.SetSteal(key, val)
+	}
+	m.mu.RLock()
+	extLen := len(m.extVals)
+	m.mu.RUnlock()
+	if extLen != 1 {
+		t.Fatalf("expected 1 extVals slot after 1000 SetSteal overwrites, got %d", extLen)
+	}
+	got, del, ok := m.Get(key)
+	if !ok || del || binary.BigEndian.Uint64(got) != 999 {
+		t.Fatalf("unexpected latest value after SetSteal overwrites: ok=%v del=%v val=%x", ok, del, got)
+	}
+
+	// 2. Repeated SetSteal -> Delete -> SetSteal cycles release superseded slices and reuse freed slots.
+	for i := 0; i < 1000; i++ {
+		m.Delete(key)
+		m.mu.RLock()
+		if len(m.extVals) != 1 || m.extVals[0] != nil {
+			m.mu.RUnlock()
+			t.Fatalf("iter %d: expected extVals[0]==nil after Delete, got len=%d val=%v", i, len(m.extVals), m.extVals[0])
+		}
+		m.mu.RUnlock()
+
+		val := make([]byte, 32)
+		binary.BigEndian.PutUint64(val, uint64(2000+i))
+		m.SetSteal(key, val)
+	}
+	m.mu.RLock()
+	extLen = len(m.extVals)
+	m.mu.RUnlock()
+	if extLen != 1 {
+		t.Fatalf("expected 1 extVals slot after 1000 SetSteal/Delete cycles, got %d", extLen)
+	}
+
+	// 3. Arena-backed Set overwrite clears extVals[0] and subsequent SetSteal reuses it.
+	m.Set(key, []byte("arena-val"))
+	m.mu.RLock()
+	if len(m.extVals) != 1 || m.extVals[0] != nil {
+		m.mu.RUnlock()
+		t.Fatalf("expected extVals[0]==nil after arena Set overwrite, got len=%d val=%v", len(m.extVals), m.extVals[0])
+	}
+	m.mu.RUnlock()
+
+	m.SetSteal(key, []byte("stolen-again"))
+	m.mu.RLock()
+	extLen = len(m.extVals)
+	m.mu.RUnlock()
+	if extLen != 1 {
+		t.Fatalf("expected extVals slot reuse after arena Set, got len=%d", extLen)
+	}
+
+	// 4. PutWithCallback/DeleteWithCallback error leaves extVals intact; success clears it.
+	errBoom := errors.New("boom")
+	if err := m.PutWithCallback(key, []byte("cb-fail"), func(k, v []byte) error { return errBoom }); !errors.Is(err, errBoom) {
+		t.Fatalf("expected errBoom, got %v", err)
+	}
+	if v, del, ok := m.Get(key); !ok || del || !bytes.Equal(v, []byte("stolen-again")) {
+		t.Fatalf("failed PutWithCallback mutated value: ok=%v del=%v v=%q", ok, del, v)
+	}
+	if err := m.DeleteWithCallback(key, func(k, v []byte) error { return nil }); err != nil {
+		t.Fatalf("DeleteWithCallback: %v", err)
+	}
+	m.mu.RLock()
+	if len(m.extVals) != 1 || m.extVals[0] != nil {
+		m.mu.RUnlock()
+		t.Fatalf("expected extVals[0]==nil after DeleteWithCallback, got len=%d val=%v", len(m.extVals), m.extVals[0])
+	}
+	m.mu.RUnlock()
 }

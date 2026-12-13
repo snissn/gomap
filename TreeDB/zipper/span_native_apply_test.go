@@ -166,9 +166,14 @@ func TestStitchSpanNative_ZeroCloneAllocs(t *testing.T) {
 
 	// Base-delta internal nodes have scratch-backed separator keys; with
 	// mergeScratch.cloneInternalKey, base-delta stitching must not perform
-	// per-separator bytes.Clone heap allocations.
-	if baseDeltaAllocs > plainAllocs+2 {
-		t.Fatalf("base-delta stitchSpanNativeRecursive had excess heap allocations: baseDelta=%.1f plain=%.1f (want <= plain+2)", baseDeltaAllocs, plainAllocs)
+	// per-separator bytes.Clone heap allocations (127 before fix).
+	maxDelta := 2.0
+	if testRaceEnabled {
+		// Under -race, Go's race detector adds ~2-3 runtime allocations.
+		maxDelta = 8.0
+	}
+	if baseDeltaAllocs > plainAllocs+maxDelta {
+		t.Fatalf("base-delta stitchSpanNativeRecursive had excess heap allocations: baseDelta=%.1f plain=%.1f (want <= plain+%.0f)", baseDeltaAllocs, plainAllocs, maxDelta)
 	}
 }
 

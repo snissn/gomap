@@ -634,6 +634,7 @@ type HashSorted struct {
 	entries       []hashSortedEntry
 	extKeys       [][]byte
 	extVals       [][]byte
+	extValFree    []uint32
 	sizeBytes     int64
 	maxKeyIdx     uint32
 	hasMaxKey     bool
@@ -763,6 +764,7 @@ func (m *HashSorted) Reset() {
 	m.extKeys = m.extKeys[:0]
 	clear(m.extVals)
 	m.extVals = m.extVals[:0]
+	m.extValFree = m.extValFree[:0]
 	m.sizeBytes = 0
 	m.sortedEntries = m.sortedEntries[:0]
 	m.sortedValid = true
@@ -800,6 +802,7 @@ func (m *HashSorted) ResetWithCapacityLimit(capacity int) {
 		m.entries = nil
 		m.extKeys = nil
 		m.extVals = nil
+		m.extValFree = nil
 		m.sortedEntries = nil
 		m.arena.releaseAll(true)
 	} else {
@@ -835,6 +838,11 @@ func (m *HashSorted) ResetWithCapacityLimit(capacity int) {
 			m.extVals = nil
 		} else {
 			m.extVals = m.extVals[:0]
+		}
+		if cap(m.extValFree) > maxRetainEntries {
+			m.extValFree = nil
+		} else {
+			m.extValFree = m.extValFree[:0]
 		}
 
 		if cap(m.sortedEntries) > maxRetainEntries {
@@ -885,6 +893,7 @@ func (m *HashSorted) TrimQuiescent() bool {
 	m.extKeys = nil
 	clear(m.extVals)
 	m.extVals = nil
+	m.extValFree = nil
 	m.sortedEntries = nil
 	m.pendingEntries = nil
 	m.pendingBytes = 0
@@ -1104,18 +1113,54 @@ func (m *HashSorted) storeKeyLocked(key []byte, steal bool) (keyLoc uint32, keyO
 	return chunkIdx, off, uint32(len(key)), dst
 }
 
+func (m *HashSorted) releaseExtValLocked(valLoc uint32) {
+	if valLoc&hashSortedValLocExtBit == 0 {
+		return
+	}
+	idx := valLoc & hashSortedValLocIdxMask
+	if int(idx) < len(m.extVals) {
+		m.extVals[idx] = nil
+		m.extValFree = append(m.extValFree, idx)
+	}
+}
+
+func (m *HashSorted) allocExtValSlotLocked(value []byte) uint32 {
+	if n := len(m.extValFree); n > 0 {
+		idx := m.extValFree[n-1]
+		m.extValFree = m.extValFree[:n-1]
+		m.extVals[idx] = value
+		return idx
+	}
+	idx := uint32(len(m.extVals))
+	m.extVals = append(m.extVals, value)
+	return idx
+}
+
 func (m *HashSorted) storeValueLocked(value []byte, flags byte, steal bool) (valLoc uint32, valOff uint32, valLen uint32, stored []byte) {
 	flagBits := uint32(flags) << hashSortedValLocFlagsShift
 	if flags&node.FlagTombstone != 0 || len(value) == 0 {
 		return flagBits, 0, 0, nil
 	}
 	if steal {
-		extIdx := uint32(len(m.extVals))
-		m.extVals = append(m.extVals, value)
+		extIdx := m.allocExtValSlotLocked(value)
 		return flagBits | hashSortedValLocExtBit | extIdx, 0, uint32(len(value)), value
 	}
 	chunkIdx, off, dst := m.arena.copyBytesWithLoc(value)
 	return flagBits | chunkIdx, off, uint32(len(value)), dst
+}
+
+func (m *HashSorted) replaceEntryValueLocked(ent *hashSortedEntry, value []byte, flags byte, steal bool) (valLoc uint32, valOff uint32, valLen uint32) {
+	flagBits := uint32(flags) << hashSortedValLocFlagsShift
+	if flags&node.FlagTombstone == 0 && len(value) > 0 && steal && ent.valLoc&hashSortedValLocExtBit != 0 {
+		extIdx := ent.valLoc & hashSortedValLocIdxMask
+		if int(extIdx) < len(m.extVals) {
+			m.extVals[extIdx] = value
+			return flagBits | hashSortedValLocExtBit | extIdx, 0, uint32(len(value))
+		}
+	}
+	m.releaseExtValLocked(ent.valLoc)
+	valLoc, valOff, valLen, _ = m.storeValueLocked(value, flags, steal)
+	return valLoc, valOff, valLen
 }
 
 func (m *HashSorted) PutWithCallback(key, value []byte, cb func(k, v []byte) error) error {
@@ -1139,6 +1184,7 @@ func (m *HashSorted) PutWithCallback(key, value []byte, cb func(k, v []byte) err
 			}
 		}
 		oldLen := hashSortedEntryValueSize(ent.flags(), int(ent.valLen))
+		m.releaseExtValLocked(ent.valLoc)
 		// Update only value/metadata fields; never mutate keyLoc/keyOff/keyLen
 		// so concurrent background indexer snapshots remain race-free.
 		ent.valLoc = valLoc
@@ -1215,6 +1261,7 @@ func (m *HashSorted) DeleteWithCallback(key []byte, cb func(k, v []byte) error) 
 		}
 		if ent.flags()&node.FlagTombstone == 0 {
 			m.sizeBytes -= int64(hashSortedEntryValueSize(ent.flags(), int(ent.valLen)))
+			m.releaseExtValLocked(ent.valLoc)
 			ent.valLoc = uint32(node.FlagTombstone) << hashSortedValLocFlagsShift
 			ent.valOff = 0
 			ent.valLen = 0
@@ -1827,7 +1874,7 @@ func (m *HashSorted) setEntryLockedWithOwnership(key, value []byte, ptr page.Val
 	h := xxhash.Sum64(key)
 	if _, ent, ok := m.entryForWriteLocked(key, h); ok {
 		oldLen := hashSortedEntryValueSize(ent.flags(), int(ent.valLen))
-		valLoc, valOff, valLen, _ := m.storeValueLocked(value, flags, borrowValue)
+		valLoc, valOff, valLen := m.replaceEntryValueLocked(ent, value, flags, borrowValue)
 		// Mutate only value/metadata fields; keyLoc/keyOff/keyLen remain immutable
 		// for concurrent background indexer snapshots.
 		ent.valLoc = valLoc
