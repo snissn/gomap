@@ -640,8 +640,9 @@ func TestNativeOrderedRootLeafLaneLimitAndPool7071(t *testing.T) {
 			{procs: 1, want: 1},
 			{procs: 2, want: 2},
 			{procs: 4, want: 4},
-			{procs: 8, want: nativeOrderedRootMaxLeafLanes},
+			{procs: 8, want: 8},
 			{procs: 16, want: nativeOrderedRootMaxLeafLanes},
+			{procs: 32, want: nativeOrderedRootMaxLeafLanes},
 		}
 		for _, tc := range cases {
 			runtime.GOMAXPROCS(tc.procs)

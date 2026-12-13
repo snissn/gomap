@@ -3583,12 +3583,32 @@ func (db *DB) isLeafLogAppendLane(l *lane) bool {
 	if l == &db.leafLog {
 		return true
 	}
+	if view := db.leafLogAppendLanesView.Load(); view != nil {
+		for _, lane := range *view {
+			if lane == l {
+				return true
+			}
+		}
+	}
 	db.leafLogAppendMu.RLock()
 	defer db.leafLogAppendMu.RUnlock()
 	for _, lane := range db.leafLogAppendLanes {
 		if lane == l {
 			return true
 		}
+	}
+	return false
+}
+
+func (db *DB) leafLogAppendConcurrentOffLockPrep() bool {
+	if db == nil {
+		return false
+	}
+	if db.flushApplyConcurrency > 1 || db.cow != nil {
+		return true
+	}
+	if view := db.leafLogAppendLanesView.Load(); view != nil && len(*view) > 1 {
+		return true
 	}
 	return false
 }
@@ -3655,6 +3675,11 @@ func (db *DB) leafLogAppendLaneForWorkerIndex(workerIndex int) *lane {
 	}
 	if workerIndex <= 0 {
 		return &db.leafLog
+	}
+	if view := db.leafLogAppendLanesView.Load(); view != nil && workerIndex < len(*view) {
+		if l := (*view)[workerIndex]; l != nil {
+			return l
+		}
 	}
 	db.leafLogAppendMu.Lock()
 	if len(db.leafLogAppendLanes) == 0 {
@@ -18787,7 +18812,8 @@ func (db *DB) prepareAppendFrames(
 	if !dictCompression && !blockCompression {
 		return nil, 0, nil
 	}
-	if blockCompression && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
+	leafLogAppend := db.isLeafLogAppendLane(l)
+	if blockCompression && !leafLogAppend && !db.shouldUseVlogDictPrepWorkers(l, 2, rawPayloadBytes) {
 		// The direct writer owns small/unprepared block batches; avoid scanning
 		// their byte boundaries once here and again during append.
 		return nil, 0, nil
@@ -18806,7 +18832,7 @@ func (db *DB) prepareAppendFrames(
 		return nil, 0, nil
 	}
 	useWorkers := db.shouldUseVlogDictPrepWorkers(l, frameCount, rawPayloadBytes)
-	if blockCompression && !useWorkers {
+	if blockCompression && !leafLogAppend && !useWorkers {
 		// The writer owns persistent block-compression backoff. Keep small batches
 		// there rather than resetting pooled-preparer hints between calls.
 		return nil, 0, nil
@@ -19295,7 +19321,7 @@ func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64
 	// Prepared block frames are appended through the same ordered writer path as
 	// dictionary frames. Physical append and segment ownership stay serialized.
 	prepareWriteMode := finalWriteMode
-	if prepareWriteMode == vlogWriteBlock && leafLogAppend && db.flushApplyConcurrency <= 1 && db.cow == nil {
+	if prepareWriteMode == vlogWriteBlock && leafLogAppend && !db.leafLogAppendConcurrentOffLockPrep() {
 		// Preserve the single-concurrency leaf-log generation/rewrite accounting.
 		// Ordinary value batches and standalone COW leaf-log batches still use
 		// the bounded preparers below.
@@ -20157,7 +20183,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 
 	var preparedOneFrame preparedDictFrame
 	var preparedOnePrepNs int64
-	if leafLogAppend && finalWriteMode == vlogWriteBlock && db.flushApplyConcurrency > 1 {
+	if leafLogAppend && finalWriteMode == vlogWriteBlock && db.leafLogAppendConcurrentOffLockPrep() {
 		keepIoNs, keepEncodeNs, keepSafety := db.valueLogKeepPolicy()
 		if forceBlockCompressionAttempt {
 			keepIoNs = 0
