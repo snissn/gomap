@@ -1247,16 +1247,17 @@ func encodeGlobalSortSpillChunk(
 		// Fast paths for dense & nullable typed scalar columns (zero writeValueAt boxing).
 		if route.isTyped {
 			tc := &compactPart.columns[route.srcIdx]
+			vt := string(colSpec.ValueType)
 			if tc.kind == typedColumnCompactKindDenseScalar {
 				switch colSpec.ValueType {
-				case ColumnStoreValueInt64, ColumnStoreValueDouble:
+				case ColumnStoreValueInt64, "double":
 					dst = append(dst, 0) // all present
 					srcVals := tc.int64Vals
 					for _, ref := range refs {
 						dst = binary.LittleEndian.AppendUint64(dst, uint64(srcVals[ref.partRow]))
 					}
 					continue
-				case ColumnStoreValueFloat32:
+				case "float32":
 					dst = append(dst, 0) // all present
 					srcVals := tc.int64Vals
 					for _, ref := range refs {
@@ -1280,8 +1281,8 @@ func encodeGlobalSortSpillChunk(
 					continue
 				}
 			} else if tc.kind == typedColumnCompactKindNullableScalar {
-				switch colSpec.ValueType {
-				case ColumnStoreValueInt64, ColumnStoreValueDouble, ColumnStoreValueFloat32, ColumnStoreValueBool:
+				switch vt {
+				case "int64", "double", "float32", "bool":
 					flags, _ := scratch.prepareBuffers(n)
 					allPresent := true
 					srcNulls := tc.nulls
@@ -1305,14 +1306,14 @@ func encodeGlobalSortSpillChunk(
 						dst = append(dst, flags...)
 					}
 					srcVals := tc.int64Vals
-					switch colSpec.ValueType {
-					case ColumnStoreValueInt64, ColumnStoreValueDouble:
+					switch vt {
+					case "int64", "double":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint64(dst, uint64(srcVals[ref.partRow]))
 							}
 						}
-					case ColumnStoreValueFloat32:
+					case "float32":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								raw := srcVals[ref.partRow]
@@ -1322,7 +1323,7 @@ func encodeGlobalSortSpillChunk(
 								dst = binary.LittleEndian.AppendUint32(dst, uint32(raw))
 							}
 						}
-					case ColumnStoreValueBool:
+					case "bool":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								raw := srcVals[ref.partRow]
@@ -1337,10 +1338,10 @@ func encodeGlobalSortSpillChunk(
 				}
 			} else if tc.kind == typedColumnCompactKindFallback && len(tc.fallbackVals) > 0 {
 				// Fast path for non-nullable primitive scalar fallback columns (int32/16/8, uint64/32/16/8, native float64/32).
-				switch colSpec.ValueType {
-				case ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
-					ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8,
-					ColumnStoreValueDouble, ColumnStoreValueFloat32:
+				switch vt {
+				case "int32", "int16", "int8",
+					"uint64", "uint32", "uint16", "uint8",
+					"double", "float32":
 					flags, _ := scratch.prepareBuffers(n)
 					allPresent := true
 					fb := tc.fallbackVals
@@ -1362,56 +1363,56 @@ func encodeGlobalSortSpillChunk(
 						dst = append(dst, 1)
 						dst = append(dst, flags...)
 					}
-					switch colSpec.ValueType {
-					case ColumnStoreValueInt32:
+					switch vt {
+					case "int32":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint32(dst, uint32(fb[ref.partRow].Int32))
 							}
 						}
-					case ColumnStoreValueInt16:
+					case "int16":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint16(dst, uint16(fb[ref.partRow].Int16))
 							}
 						}
-					case ColumnStoreValueInt8:
+					case "int8":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = append(dst, byte(fb[ref.partRow].Int8))
 							}
 						}
-					case ColumnStoreValueUint64:
+					case "uint64":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint64(dst, fb[ref.partRow].Uint64)
 							}
 						}
-					case ColumnStoreValueUint32:
+					case "uint32":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint32(dst, fb[ref.partRow].Uint32)
 							}
 						}
-					case ColumnStoreValueUint16:
+					case "uint16":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint16(dst, fb[ref.partRow].Uint16)
 							}
 						}
-					case ColumnStoreValueUint8:
+					case "uint8":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = append(dst, fb[ref.partRow].Uint8)
 							}
 						}
-					case ColumnStoreValueDouble:
+					case "double":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(fb[ref.partRow].Double))
 							}
 						}
-					case ColumnStoreValueFloat32:
+					case "float32":
 						for i, ref := range refs {
 							if allPresent || flags[i] == compactFlagPresent {
 								dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(fb[ref.partRow].Float32))
@@ -1564,7 +1565,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.i64 = append(col.i64, int64(u))
 				}
-			case ColumnStoreValueInt32:
+			case "int32":
 				col.i64 = slices.Grow(col.i64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1577,7 +1578,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.i64 = append(col.i64, int64(int32(u)))
 				}
-			case ColumnStoreValueInt16:
+			case "int16":
 				col.i64 = slices.Grow(col.i64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1590,7 +1591,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.i64 = append(col.i64, int64(int16(u)))
 				}
-			case ColumnStoreValueInt8:
+			case "int8":
 				col.i64 = slices.Grow(col.i64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1603,7 +1604,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.i64 = append(col.i64, int64(int8(b)))
 				}
-			case ColumnStoreValueUint64:
+			case "uint64":
 				col.u64 = slices.Grow(col.u64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1616,7 +1617,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.u64 = append(col.u64, u)
 				}
-			case ColumnStoreValueUint32:
+			case "uint32":
 				col.u64 = slices.Grow(col.u64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1629,7 +1630,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.u64 = append(col.u64, uint64(u))
 				}
-			case ColumnStoreValueUint16:
+			case "uint16":
 				col.u64 = slices.Grow(col.u64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1642,7 +1643,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.u64 = append(col.u64, uint64(u))
 				}
-			case ColumnStoreValueUint8:
+			case "uint8":
 				col.u64 = slices.Grow(col.u64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1655,7 +1656,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.u64 = append(col.u64, uint64(b))
 				}
-			case ColumnStoreValueDouble:
+			case "double":
 				col.f64 = slices.Grow(col.f64, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1668,7 +1669,7 @@ func decodeGlobalSortSpillChunkIntoBucket(chunk []byte, bucket *compactSortBucke
 					}
 					col.f64 = append(col.f64, math.Float64frombits(u))
 				}
-			case ColumnStoreValueFloat32:
+			case "float32":
 				col.f32 = slices.Grow(col.f32, n)
 				for i := 0; i < n; i++ {
 					if mode == 1 && flags[i] != compactFlagPresent {
@@ -1930,7 +1931,7 @@ func sortCompactBucketOrder(
 
 	type sortColPlan struct {
 		col      *compactBucketColumn
-		vt       ColumnStoreValueType
+		vt       string
 		desc     bool
 		dictRank []int32
 	}
@@ -1938,17 +1939,17 @@ func sortCompactBucketOrder(
 	allCompact := true
 	for si, cIdx := range sortColIdxInAll {
 		col := &bucket.cols[cIdx]
-		vt := col.spec.ValueType
+		vt := string(col.spec.ValueType)
 		plan := sortColPlan{
 			col:  col,
 			vt:   vt,
 			desc: sortDirs[si] == ColumnSortDescending,
 		}
 		switch vt {
-		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
-			ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8,
-			ColumnStoreValueBool:
-		case ColumnStoreValueString:
+		case "int64", "int32", "int16", "int8",
+			"uint64", "uint32", "uint16", "uint8",
+			"bool":
+		case "string":
 			if len(col.dict) > 0 {
 				dictOrder := make([]uint32, len(col.dict))
 				for i := range dictOrder {
@@ -1986,21 +1987,21 @@ func sortCompactBucketOrder(
 				p := &plans[i]
 				var cmp int
 				switch p.vt {
-				case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8:
+				case "int64", "int32", "int16", "int8":
 					va, vb := p.col.i64[a], p.col.i64[b]
 					if va < vb {
 						cmp = -1
 					} else if va > vb {
 						cmp = 1
 					}
-				case ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+				case "uint64", "uint32", "uint16", "uint8":
 					va, vb := p.col.u64[a], p.col.u64[b]
 					if va < vb {
 						cmp = -1
 					} else if va > vb {
 						cmp = 1
 					}
-				case ColumnStoreValueBool:
+				case "bool":
 					va, vb := p.col.bools[a], p.col.bools[b]
 					if va != vb {
 						if !va {
@@ -2009,7 +2010,7 @@ func sortCompactBucketOrder(
 							cmp = 1
 						}
 					}
-				case ColumnStoreValueString:
+				case "string":
 					if len(p.dictRank) > 0 {
 						ca, cb := p.col.codes[a], p.col.codes[b]
 						if ca != cb {
@@ -2166,55 +2167,55 @@ func encodeCompactBucketSpillChunk(dst []byte, bucket *compactSortBucket, order 
 						dst = binary.LittleEndian.AppendUint64(dst, uint64(col.i64[r]))
 					}
 				}
-			case ColumnStoreValueInt32:
+			case "int32":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint32(dst, uint32(col.i64[r]))
 					}
 				}
-			case ColumnStoreValueInt16:
+			case "int16":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint16(dst, uint16(col.i64[r]))
 					}
 				}
-			case ColumnStoreValueInt8:
+			case "int8":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = append(dst, byte(col.i64[r]))
 					}
 				}
-			case ColumnStoreValueUint64:
+			case "uint64":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint64(dst, col.u64[r])
 					}
 				}
-			case ColumnStoreValueUint32:
+			case "uint32":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint32(dst, uint32(col.u64[r]))
 					}
 				}
-			case ColumnStoreValueUint16:
+			case "uint16":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint16(dst, uint16(col.u64[r]))
 					}
 				}
-			case ColumnStoreValueUint8:
+			case "uint8":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = append(dst, byte(col.u64[r]))
 					}
 				}
-			case ColumnStoreValueDouble:
+			case "double":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(col.f64[r]))
 					}
 				}
-			case ColumnStoreValueFloat32:
+			case "float32":
 				for i, r := range order {
 					if allPresent || flags[i] == compactFlagPresent {
 						dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(col.f32[r]))
@@ -2764,28 +2765,10 @@ func processSpillBucketBounded(
 }
 
 func prepareTypedColumnPartBatchFromCompactBucketView(
-	cfg ColumnStoreConfig,
-	partID uint64,
+	adapterOpts typedColumnAdapterOptions,
 	view *compactBucketRowView,
-	allowCompactionZSTD bool,
 	colFillMaxWorkers int,
 ) (*typedColumnAdapterPreparedBatch, error) {
-	if !columnStoreHasTypedColumnPartOwners(cfg) {
-		return nil, nil
-	}
-	fields := columnStoreTypedColumnPartFields(cfg)
-	if len(fields) == 0 {
-		return nil, nil
-	}
-	sortKey, err := typedColumnPartPublicationSortKey(cfg, fields)
-	if err != nil {
-		return nil, err
-	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, partID, fields, sortKey, allowCompactionZSTD)
-	if err != nil {
-		return nil, err
-	}
-	adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
 	if adapterOpts.PartID == 0 {
 		adapterOpts.PartID = 1
 	}
@@ -3017,7 +3000,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 		switch column.Definition.Type {
 		case typedcolumn.ColumnTypeFloat32:
 			dst := batch.Float32Columns[colName]
-			if col.spec.ValueType == ColumnStoreValueFloat32 && srcFlags == nil && column.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
+			if string(col.spec.ValueType) == "float32" && srcFlags == nil && column.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
 				src := col.f32
 				if order == nil {
 					copy(dst, src[:rowCount])
@@ -3041,7 +3024,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			}
 		case typedcolumn.ColumnTypeFloat64:
 			dst := batch.Float64Columns[colName]
-			if col.spec.ValueType == ColumnStoreValueDouble && srcFlags == nil && column.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
+			if string(col.spec.ValueType) == "double" && srcFlags == nil && column.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
 				src := col.f64
 				if order == nil {
 					copy(dst, src[:rowCount])
@@ -3064,7 +3047,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				dst[i] = encoded
 			}
 		case typedcolumn.ColumnTypeInt8:
-			if col.spec.ValueType == ColumnStoreValueInt8 && srcFlags == nil {
+			if string(col.spec.ValueType) == "int8" && srcFlags == nil {
 				dst := batch.Int8Columns[colName]
 				src := col.i64
 				if order == nil {
@@ -3088,7 +3071,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 		case typedcolumn.ColumnTypeInt16:
-			if col.spec.ValueType == ColumnStoreValueInt16 && srcFlags == nil {
+			if string(col.spec.ValueType) == "int16" && srcFlags == nil {
 				dst := batch.Int16Columns[colName]
 				src := col.i64
 				if order == nil {
@@ -3112,7 +3095,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 		case typedcolumn.ColumnTypeInt32:
-			if col.spec.ValueType == ColumnStoreValueInt32 && srcFlags == nil {
+			if string(col.spec.ValueType) == "int32" && srcFlags == nil {
 				dst := batch.Int32Columns[colName]
 				src := col.i64
 				if order == nil {
@@ -3136,7 +3119,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 		case typedcolumn.ColumnTypeUint8:
-			if col.spec.ValueType == ColumnStoreValueUint8 && srcFlags == nil {
+			if string(col.spec.ValueType) == "uint8" && srcFlags == nil {
 				dst := batch.Uint8Columns[colName]
 				src := col.u64
 				if order == nil {
@@ -3160,7 +3143,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 		case typedcolumn.ColumnTypeUint16:
-			if col.spec.ValueType == ColumnStoreValueUint16 && srcFlags == nil {
+			if string(col.spec.ValueType) == "uint16" && srcFlags == nil {
 				dst := batch.Uint16Columns[colName]
 				src := col.u64
 				if order == nil {
@@ -3184,7 +3167,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 		case typedcolumn.ColumnTypeUint32:
-			if col.spec.ValueType == ColumnStoreValueUint32 && srcFlags == nil {
+			if string(col.spec.ValueType) == "uint32" && srcFlags == nil {
 				dst := batch.Uint32Columns[colName]
 				src := col.u64
 				if order == nil {
@@ -3208,7 +3191,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 		case typedcolumn.ColumnTypeUint64:
-			if col.spec.ValueType == ColumnStoreValueUint64 && srcFlags == nil {
+			if string(col.spec.ValueType) == "uint64" && srcFlags == nil {
 				dst := batch.Uint64Columns[colName]
 				src := col.u64
 				if order == nil {
@@ -3348,7 +3331,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 			}
 		default:
 			dst := batch.Columns[colName]
-			if typedColumnAdapterFusedStringDictionaryColumn(column) && col.spec.ValueType == ColumnStoreValueString {
+			if typedColumnAdapterFusedStringDictionaryColumn(column) && string(col.spec.ValueType) == "string" {
 				srcCodes := col.codes
 				srcDict := col.dict
 				if !column.Field.Nullable && srcFlags != nil {
@@ -3473,7 +3456,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				return wb, nil
 			}
 
-			if col.spec.ValueType == ColumnStoreValueInt64 && column.Field.ValueType == ColumnStoreValueInt64 {
+			if string(col.spec.ValueType) == "int64" && string(column.Field.ValueType) == "int64" {
 				src := col.i64
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3523,7 +3506,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 
-			if col.spec.ValueType == ColumnStoreValueBool && column.Field.ValueType == ColumnStoreValueBool {
+			if string(col.spec.ValueType) == "bool" && string(column.Field.ValueType) == "bool" {
 				src := col.bools
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3589,7 +3572,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 
-			if col.spec.ValueType == ColumnStoreValueDouble && column.Field.ValueType == ColumnStoreValueDouble {
+			if string(col.spec.ValueType) == "double" && string(column.Field.ValueType) == "double" {
 				src := col.f64
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3643,7 +3626,7 @@ func prepareTypedColumnPartBatchFromCompactBucketView(
 				}
 			}
 
-			if col.spec.ValueType == ColumnStoreValueFloat32 && column.Field.ValueType == ColumnStoreValueFloat32 {
+			if string(col.spec.ValueType) == "float32" && string(column.Field.ValueType) == "float32" {
 				src := col.f32
 				if column.Field.Nullable {
 					nulls := batch.Nulls[colName]
@@ -3824,19 +3807,28 @@ func (c *Collection) prepareColumnStoreCompactionAssetsFromCompactBucket(
 	}
 	var preparedTypedBatch *typedColumnAdapterPreparedBatch
 	if columnStoreHasTypedColumnPartOwners(cfg) {
-		var err error
-		preparedTypedBatch, err = prepareTypedColumnPartBatchFromCompactBucketView(
-			cfg,
-			typedColumnPartAssetPartID,
-			view,
-			allowCompactionZSTD,
-			aggregateMetadataMaxWorkers,
-		)
-		if err != nil {
-			return ColumnPublishPreparedAssets{}, err
-		}
-		if preparedTypedBatch != nil {
-			defer preparedTypedBatch.release()
+		fields := columnStoreTypedColumnPartFields(cfg)
+		if len(fields) > 0 {
+			sortKey, err := typedColumnPartPublicationSortKey(cfg, fields)
+			if err != nil {
+				return ColumnPublishPreparedAssets{}, err
+			}
+			adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+			if err != nil {
+				return ColumnPublishPreparedAssets{}, err
+			}
+			adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+			preparedTypedBatch, err = prepareTypedColumnPartBatchFromCompactBucketView(
+				adapterOpts,
+				view,
+				aggregateMetadataMaxWorkers,
+			)
+			if err != nil {
+				return ColumnPublishPreparedAssets{}, err
+			}
+			if preparedTypedBatch != nil {
+				defer preparedTypedBatch.release()
+			}
 		}
 	}
 	generation := uint64(1)

@@ -67,13 +67,25 @@ func createGlobalSortHitsSchemaCollection(t *testing.T, mgr *CollectionManager, 
 	return col
 }
 
-func createGlobalSortPayloadSchemaCollection(t *testing.T, mgr *CollectionManager, name string, omitPK bool) *Collection {
+type i6FastCompactColSpec struct {
+	name   string
+	vt     string
+	dict   bool
+	isNull bool
+}
+
+func i6FastCompactBuildCollection(t testing.TB, mgr *CollectionManager, name string, omitPK bool, specs []i6FastCompactColSpec, sortKey []ColumnSortKey) *Collection {
 	t.Helper()
-	cols := []ColumnStoreColumn{
-		{Name: "CounterID", Path: "CounterID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "EventDate", Path: "EventDate", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "UserID", Path: "UserID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Payload", Path: "Payload", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	cols := make([]ColumnStoreColumn, len(specs))
+	for i, sp := range specs {
+		cols[i] = ColumnStoreColumn{
+			Name:       sp.name,
+			Path:       sp.name,
+			ValueType:  ColumnStoreValueType(sp.vt),
+			Dictionary: sp.dict,
+			Nullable:   sp.isNull,
+			Owner:      TypedStorageOwnerColumnPart,
+		}
 	}
 	meta := &CollectionMeta{
 		Name: name,
@@ -84,7 +96,7 @@ func createGlobalSortPayloadSchemaCollection(t *testing.T, mgr *CollectionManage
 				Enabled:                 true,
 				OmitPrimaryKeyIndex:     omitPK,
 				Columns:                 cols,
-				SortKey:                 []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}},
+				SortKey:                 sortKey,
 				RetainedPayload:         ColumnRetainedPayloadNonColumn,
 				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
 			},
@@ -100,14 +112,29 @@ func createGlobalSortPayloadSchemaCollection(t *testing.T, mgr *CollectionManage
 	return col
 }
 
-func runGlobalSortMergeCompact(ctx context.Context, col *Collection, targetRows int, memBudget int64) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
+func createGlobalSortPayloadSchemaCollection(t *testing.T, mgr *CollectionManager, name string, omitPK bool) *Collection {
+	t.Helper()
+	return i6FastCompactBuildCollection(t, mgr, name, omitPK, []i6FastCompactColSpec{
+		{name: "CounterID", vt: string(ColumnStoreValueInt64)},
+		{name: "EventDate", vt: string(ColumnStoreValueString), dict: true},
+		{name: "UserID", vt: "int64"},
+		{name: "Payload", vt: "string", dict: true},
+	}, []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}})
+}
+
+func runGlobalSortMergeCompactWithCompression(ctx context.Context, col *Collection, targetRows int, memBudget int64, compression string) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
 	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
 		MergeInsertOnlyParts:             true,
 		GlobalSortMerge:                  true,
 		TargetMergedPartRows:             targetRows,
 		GlobalSortMergeMemoryBudgetBytes: memBudget,
+		TypedColumnCompression:           compression,
 	})
 	return cStats.Compacted, cStats.PartsBefore, cStats.PartsAfter, cStats.RowsCompacted, cStats.NewGeneration, err
+}
+
+func runGlobalSortMergeCompact(ctx context.Context, col *Collection, targetRows int, memBudget int64) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
+	return runGlobalSortMergeCompactWithCompression(ctx, col, targetRows, memBudget, "")
 }
 
 func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.T) {
@@ -1173,43 +1200,20 @@ func TestI6FastCompactResolveScatterWorkers(t *testing.T) {
 
 func i6FastCompactCreateMultiTypeCollection(t testing.TB, mgr *CollectionManager, name string, omitPK bool) *Collection {
 	t.Helper()
-	cols := []ColumnStoreColumn{
-		{Name: "KeyID", Path: "KeyID", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Region", Path: "Region", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Seq", Path: "Seq", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
-		{Name: "I32", Path: "I32", ValueType: ColumnStoreValueInt32, Owner: TypedStorageOwnerColumnPart},
-		{Name: "U32", Path: "U32", ValueType: ColumnStoreValueUint32, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Score", Path: "Score", ValueType: ColumnStoreValueDouble, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Ratio", Path: "Ratio", ValueType: ColumnStoreValueFloat32, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Active", Path: "Active", ValueType: ColumnStoreValueBool, Owner: TypedStorageOwnerColumnPart},
-		{Name: "OptInt", Path: "OptInt", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "OptFlag", Path: "OptFlag", ValueType: ColumnStoreValueBool, Nullable: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Tag", Path: "Tag", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-		{Name: "Note", Path: "Note", ValueType: ColumnStoreValueString, Nullable: true, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
-	}
-	meta := &CollectionMeta{
-		Name: name,
-		Options: CollectionOptions{
-			DocumentFormat: DocumentFormatJSON,
-			PrimaryLayout:  PrimaryLayoutColumnShredded,
-			ColumnStore: &ColumnStoreConfig{
-				Enabled:                 true,
-				OmitPrimaryKeyIndex:     omitPK,
-				Columns:                 cols,
-				SortKey:                 []ColumnSortKey{{Column: "KeyID"}, {Column: "Region"}, {Column: "Seq"}},
-				RetainedPayload:         ColumnRetainedPayloadNonColumn,
-				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-			},
-		},
-	}
-	if _, err := mgr.CreateCollection(meta); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection(name)
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-	return col
+	return i6FastCompactBuildCollection(t, mgr, name, omitPK, []i6FastCompactColSpec{
+		{name: "KeyID", vt: "int64"},
+		{name: "Region", vt: "string", dict: true},
+		{name: "Seq", vt: "int64"},
+		{name: "I32", vt: "int32"},
+		{name: "U32", vt: "uint32"},
+		{name: "Score", vt: "double"},
+		{name: "Ratio", vt: "float32"},
+		{name: "Active", vt: "bool"},
+		{name: "OptInt", vt: "int64", isNull: true},
+		{name: "OptFlag", vt: "bool", isNull: true},
+		{name: "Tag", vt: "string", dict: true},
+		{name: "Note", vt: "string", dict: true, isNull: true},
+	}, []ColumnSortKey{{Column: "KeyID"}, {Column: "Region"}, {Column: "Seq"}})
 }
 
 func i6FastCompactSeedMultiTypeBatches(t testing.TB, col *Collection, numBatches, rowsPerBatch int) {
@@ -1304,20 +1308,16 @@ func TestI6FastCompactMultiTypeParityAndParallelScatter(t *testing.T) {
 		col := i6FastCompactCreateMultiTypeCollection(t, mgr, "mt", true)
 		i6FastCompactSeedMultiTypeBatches(t, col, 16, 80)
 
-		compactOpts := ColumnStoreCompactOptions{
-			MergeInsertOnlyParts: true,
-			GlobalSortMerge:      true,
-			TargetMergedPartRows: 120,
-		}
+		compression := ""
 		if autoCodec {
-			compactOpts.TypedColumnCompression = ColumnStoreTypedColumnCompressionAuto
+			compression = "auto"
 		}
-		cStats, err := col.ColumnStoreCompact(ctx, compactOpts)
+		compacted, _, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompactWithCompression(ctx, col, 120, 0, compression)
 		if err != nil {
-			t.Fatalf("ColumnStoreCompact(scatter=%d, bucket=%d, auto=%v): %v", scatterWorkers, bucketWorkers, autoCodec, err)
+			t.Fatalf("global sort compact (scatter=%d, bucket=%d, auto=%v): %v", scatterWorkers, bucketWorkers, autoCodec, err)
 		}
-		if !cStats.Compacted || cStats.RowsCompacted != 16*80 {
-			t.Fatalf("unexpected stats: %+v", cStats)
+		if !compacted || rowsCompacted != 16*80 {
+			t.Fatalf("unexpected stats: compacted=%v rows=%d", compacted, rowsCompacted)
 		}
 
 		if err := mgr.Close(); err != nil {
@@ -1403,7 +1403,7 @@ func TestI6FastCompactMultiTypeParityAndParallelScatter(t *testing.T) {
 			}
 			return rows[i].seq < rows[j].seq
 		})
-		return rows, cStats.PartsAfter, pruneStats.PartsPruned
+		return rows, partsAfter, pruneStats.PartsPruned
 	}
 
 	serialRows, serialParts, serialPruned := run(t, 1, 1, false)
@@ -1477,17 +1477,13 @@ func BenchmarkI6FastCompactGlobalSortMergeMultiColumn(b *testing.B) {
 				col := i6FastCompactCreateMultiTypeCollection(b, mgr, "bench_mt", true)
 				i6FastCompactSeedMultiTypeBatches(b, col, numBatches, rowsPerBatch)
 				b.StartTimer()
-				cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-					MergeInsertOnlyParts: true,
-					GlobalSortMerge:      true,
-					TargetMergedPartRows: 2000,
-				})
+				compacted, _, _, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, 2000, 0)
 				b.StopTimer()
 				if err != nil {
-					b.Fatalf("ColumnStoreCompact: %v", err)
+					b.Fatalf("global sort compact: %v", err)
 				}
-				if !cStats.Compacted || cStats.RowsCompacted != totalRows {
-					b.Fatalf("unexpected stats: %+v", cStats)
+				if !compacted || rowsCompacted != totalRows {
+					b.Fatalf("unexpected stats: compacted=%v rows=%d", compacted, rowsCompacted)
 				}
 				_ = mgr.Close()
 				_ = d.Close()
