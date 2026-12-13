@@ -3,6 +3,7 @@ package collections
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -485,19 +487,21 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				break
 			}
 			ref := tasks[taskIdx].typedRef.Ref
-			raw, err := rc.read(ref, rawScratch)
-			if err != nil {
-				setErr(err)
-				return
-			}
-			rawScratch = raw
-
 			partCacheable := cacheable && ref.Checksum != 0 && ref.Length > 0
-			allStringHits := len(stringCols) > 0 && partCacheable
-			cachedRows := 0
-			if len(stringCols) > 0 {
+			headerKey, hasHeaderKey := columnPartHeaderCacheKeyForRef(view.ColumnAssetRootDir, ref)
+
+			var (
+				rowCount      int
+				metaSummary   typedColumnAdapterMetadataPartSummary
+				haveRowCount  bool
+				haveIntMeta   bool
+				allStringHits bool
+				cachedRows    int
+			)
+			lookupStringMinMax := func() {
 				missedCols = missedCols[:0]
 				if partCacheable {
+					allStringHits = true
 					baseKey := columnMetaStringMinMaxCacheKey{
 						rootDir:    view.ColumnAssetRootDir,
 						namespace:  ref.Namespace,
@@ -529,91 +533,148 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				}
 			}
 
-			var rowCount int
-			var metaSummary typedColumnAdapterMetadataPartSummary
-			if needIntStats {
-				metaSummary, err = typedColumnAdapterParseMetadataSummary(raw, true, nil)
+			// When the segment is already verified in the persistent mmap pool,
+			// consult cross-query metadata caches before reading or re-parsing
+			// raw part bytes.
+			verifiedInPool, verifyErr := rc.isVerifiedInPersistentPool(ref)
+			if verifyErr != nil {
+				setErr(verifyErr)
+				return
+			}
+			if verifiedInPool {
+				if len(stringCols) > 0 {
+					lookupStringMinMax()
+					if allStringHits {
+						rowCount = cachedRows
+						haveRowCount = true
+					}
+				}
+				if hasHeaderKey {
+					if cached, ok := globalColumnPartHeaderCache.get(headerKey); ok {
+						if needIntStats {
+							if cached.statsParsed {
+								metaSummary = typedColumnAdapterMetadataPartSummary{
+									Rows:        cached.imageHeader.Rows,
+									HasIntStats: cached.hasIntStats,
+									IntStats:    cached.intMeta,
+								}
+								rowCount = cached.imageHeader.Rows
+								haveIntMeta = true
+								haveRowCount = true
+							}
+						} else if !haveRowCount {
+							rowCount = cached.imageHeader.Rows
+							haveRowCount = true
+						}
+					}
+				}
+			}
+
+			needRaw := (needIntStats && !haveIntMeta) ||
+				(len(stringCols) > 0 && !allStringHits) ||
+				!haveRowCount
+
+			if needRaw {
+				raw, err := rc.read(ref, rawScratch)
 				if err != nil {
 					setErr(err)
 					return
 				}
-				rowCount = metaSummary.Rows
-			}
+				rawScratch = raw
 
-			if len(stringCols) > 0 {
-				if allStringHits {
-					if !needIntStats {
-						rowCount = cachedRows
-					}
-				} else {
-					image, err := typedcolumn.ParseColumnPartImage(raw)
+				if len(stringCols) > 0 && !verifiedInPool {
+					lookupStringMinMax()
+				}
+
+				if needIntStats && !haveIntMeta {
+					metaSummary, _, err = lookupOrParseColumnPartMetadataSummaryCached(view.ColumnAssetRootDir, ref, raw, true)
 					if err != nil {
 						setErr(err)
 						return
 					}
-					if !needIntStats {
-						rowCount = image.Rows
-					}
-					if rowCount > 0 {
-						clear(missedIdx)
-						for mi, colName := range missedCols {
-							missedIdx[colName] = mi
-						}
-						subOut := missedVals[:len(missedCols)]
-						if err := extractColumnPartStringDictMinMax(image, raw, missedIdx, subOut, &ws); err != nil {
-							setErr(fmt.Errorf("%w: string dictionary metadata decode: %v", ErrColumnQueryPlanUnsupported, err))
-							return
-						}
-						for mi, colName := range missedCols {
-							si := stringColsIdx[colName]
-							partStrVals[si] = subOut[mi]
-							if partCacheable {
-								globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
-									rootDir:    view.ColumnAssetRootDir,
-									namespace:  ref.Namespace,
-									fileID:     ref.FileID,
-									offset:     ref.Offset,
-									length:     ref.Length,
-									checksum:   ref.Checksum,
-									partID:     ref.PartID,
-									generation: ref.Generation,
-									column:     colName,
-								}, columnMetaStringMinMaxCacheVal{
-									rows:     rowCount,
-									found:    subOut[mi].found,
-									hasValue: subOut[mi].hasValue,
-									minStr:   subOut[mi].minStr,
-									maxStr:   subOut[mi].maxStr,
-								})
-							}
+					rowCount = metaSummary.Rows
+					haveIntMeta = true
+					haveRowCount = true
+				}
+
+				if len(stringCols) > 0 {
+					if allStringHits {
+						if !haveRowCount {
+							rowCount = cachedRows
+							haveRowCount = true
 						}
 					} else {
-						for _, colName := range missedCols {
-							si := stringColsIdx[colName]
-							partStrVals[si] = columnMetaStringMinMax{}
-							if partCacheable {
-								globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
-									rootDir:    view.ColumnAssetRootDir,
-									namespace:  ref.Namespace,
-									fileID:     ref.FileID,
-									offset:     ref.Offset,
-									length:     ref.Length,
-									checksum:   ref.Checksum,
-									partID:     ref.PartID,
-									generation: ref.Generation,
-									column:     colName,
-								}, columnMetaStringMinMaxCacheVal{rows: 0})
+						image, _, err := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
+						if err != nil {
+							setErr(err)
+							return
+						}
+						if !haveRowCount {
+							rowCount = image.Rows
+							haveRowCount = true
+						}
+						if rowCount > 0 {
+							clear(missedIdx)
+							for mi, colName := range missedCols {
+								missedIdx[colName] = mi
+							}
+							subOut := missedVals[:len(missedCols)]
+							if err := extractColumnPartStringDictMinMax(image, raw, missedIdx, subOut, &ws); err != nil {
+								setErr(fmt.Errorf("%w: string dictionary metadata decode: %v", ErrColumnQueryPlanUnsupported, err))
+								return
+							}
+							for mi, colName := range missedCols {
+								si := stringColsIdx[colName]
+								partStrVals[si] = subOut[mi]
+								if partCacheable {
+									globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
+										rootDir:    view.ColumnAssetRootDir,
+										namespace:  ref.Namespace,
+										fileID:     ref.FileID,
+										offset:     ref.Offset,
+										length:     ref.Length,
+										checksum:   ref.Checksum,
+										partID:     ref.PartID,
+										generation: ref.Generation,
+										column:     colName,
+									}, columnMetaStringMinMaxCacheVal{
+										rows:     rowCount,
+										found:    subOut[mi].found,
+										hasValue: subOut[mi].hasValue,
+										minStr:   subOut[mi].minStr,
+										maxStr:   subOut[mi].maxStr,
+									})
+								}
+							}
+						} else {
+							for _, colName := range missedCols {
+								si := stringColsIdx[colName]
+								partStrVals[si] = columnMetaStringMinMax{}
+								if partCacheable {
+									globalColumnMetaStringMinMaxCache.put(columnMetaStringMinMaxCacheKey{
+										rootDir:    view.ColumnAssetRootDir,
+										namespace:  ref.Namespace,
+										fileID:     ref.FileID,
+										offset:     ref.Offset,
+										length:     ref.Length,
+										checksum:   ref.Checksum,
+										partID:     ref.PartID,
+										generation: ref.Generation,
+										column:     colName,
+									}, columnMetaStringMinMaxCacheVal{rows: 0})
+								}
 							}
 						}
 					}
+				} else if !haveRowCount {
+					image, _, err := lookupOrParseColumnPartImageCached(view.ColumnAssetRootDir, ref, raw)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					rowCount = image.Rows
+					haveRowCount = true
 				}
-			} else if !needIntStats {
-				image, err := typedcolumn.ParseColumnPartImage(raw)
-				if err != nil {
-					setErr(err)
-					return
-				}
-				rowCount = image.Rows
 			}
 
 			localRows += int64(rowCount)
@@ -1640,4 +1701,366 @@ func scanColumnMetaDictZSTDStream(
 		}
 	}
 	return nil
+}
+
+// =============================================================================
+// Bounded cross-query cache of parsed part headers & ColumnPartStats (I2)
+// =============================================================================
+
+type columnPartHeaderCacheKey struct {
+	rootDir          string
+	namespace        string
+	fileID           uint32
+	offset           int64
+	length           int64
+	verifiedChecksum uint32
+}
+
+type columnPartHeaderCacheSnapshot struct {
+	imageHeader typedcolumn.ColumnPartImage
+	statsParsed bool
+	hasIntStats bool
+	partStats   typedcolumn.ColumnPartStats
+	intMeta     map[string]typedColumnAdapterInt64MetaStat
+}
+
+type columnPartHeaderCacheEntry struct {
+	key         columnPartHeaderCacheKey
+	imageHeader typedcolumn.ColumnPartImage
+	statsParsed bool
+	hasIntStats bool
+	partStats   typedcolumn.ColumnPartStats
+	intMeta     map[string]typedColumnAdapterInt64MetaStat
+	lruElem     *list.Element
+}
+
+type columnPartHeaderCacheStats struct {
+	Hits          uint64
+	Misses        uint64
+	Evictions     uint64
+	Invalidations uint64
+	ActiveEntries int
+}
+
+type columnPartHeaderCache struct {
+	mu            sync.Mutex
+	maxEntries    int
+	entries       map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry
+	lru           *list.List
+	hits          uint64
+	misses        uint64
+	evictions     uint64
+	invalidations uint64
+}
+
+var globalColumnPartHeaderCache = newColumnPartHeaderCache(defaultColumnPartHeaderCacheEntries)
+
+func newColumnPartHeaderCache(maxEntries int) *columnPartHeaderCache {
+	if maxEntries <= 0 {
+		maxEntries = defaultColumnPartHeaderCacheEntries
+	}
+	return &columnPartHeaderCache{
+		maxEntries: maxEntries,
+		entries:    make(map[columnPartHeaderCacheKey]*columnPartHeaderCacheEntry, 128),
+		lru:        list.New(),
+	}
+}
+
+func columnPartHeaderCacheKeyForRef(rootDir string, ref ColumnAssetRef) (columnPartHeaderCacheKey, bool) {
+	if rootDir == "" || ref.Namespace == "" || ref.FileID == 0 || ref.Length <= 0 || ref.Offset < 0 || ref.Checksum == 0 {
+		return columnPartHeaderCacheKey{}, false
+	}
+	return columnPartHeaderCacheKey{
+		rootDir:          filepath.Clean(rootDir),
+		namespace:        ref.Namespace,
+		fileID:           ref.FileID,
+		offset:           ref.Offset,
+		length:           ref.Length,
+		verifiedChecksum: ref.Checksum,
+	}, true
+}
+
+func (c *columnPartHeaderCache) get(key columnPartHeaderCacheKey) (columnPartHeaderCacheSnapshot, bool) {
+	if c == nil {
+		return columnPartHeaderCacheSnapshot{}, false
+	}
+	c.mu.Lock()
+	entry := c.entries[key]
+	if entry == nil {
+		c.misses++
+		c.mu.Unlock()
+		return columnPartHeaderCacheSnapshot{}, false
+	}
+	c.hits++
+	if entry.lruElem != nil {
+		c.lru.MoveToFront(entry.lruElem)
+	}
+	snap := columnPartHeaderCacheSnapshot{
+		imageHeader: entry.imageHeader,
+		statsParsed: entry.statsParsed,
+		hasIntStats: entry.hasIntStats,
+		partStats:   entry.partStats,
+		intMeta:     entry.intMeta,
+	}
+	c.mu.Unlock()
+	return snap, true
+}
+
+func (c *columnPartHeaderCache) putHeader(key columnPartHeaderCacheKey, imageHeader typedcolumn.ColumnPartImage) {
+	if c == nil {
+		return
+	}
+	// Never retain a slice pointing into mmap or scratch buffers.
+	imageHeader.Bytes = nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing := c.entries[key]; existing != nil {
+		existing.imageHeader = imageHeader
+		if existing.lruElem != nil {
+			c.lru.MoveToFront(existing.lruElem)
+		}
+		return
+	}
+	entry := &columnPartHeaderCacheEntry{
+		key:         key,
+		imageHeader: imageHeader,
+	}
+	entry.lruElem = c.lru.PushFront(entry)
+	c.entries[key] = entry
+	c.evictLocked()
+}
+
+func (c *columnPartHeaderCache) putHeaderAndStats(
+	key columnPartHeaderCacheKey,
+	imageHeader typedcolumn.ColumnPartImage,
+	hasIntStats bool,
+	partStats typedcolumn.ColumnPartStats,
+	intMeta map[string]typedColumnAdapterInt64MetaStat,
+) {
+	if c == nil {
+		return
+	}
+	imageHeader.Bytes = nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing := c.entries[key]; existing != nil {
+		existing.imageHeader = imageHeader
+		existing.statsParsed = true
+		existing.hasIntStats = hasIntStats
+		existing.partStats = partStats
+		existing.intMeta = intMeta
+		if existing.lruElem != nil {
+			c.lru.MoveToFront(existing.lruElem)
+		}
+		return
+	}
+	entry := &columnPartHeaderCacheEntry{
+		key:         key,
+		imageHeader: imageHeader,
+		statsParsed: true,
+		hasIntStats: hasIntStats,
+		partStats:   partStats,
+		intMeta:     intMeta,
+	}
+	entry.lruElem = c.lru.PushFront(entry)
+	c.entries[key] = entry
+	c.evictLocked()
+}
+
+func (c *columnPartHeaderCache) evictLocked() {
+	for c.maxEntries > 0 && len(c.entries) > c.maxEntries {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		victim := back.Value.(*columnPartHeaderCacheEntry)
+		c.lru.Remove(back)
+		victim.lruElem = nil
+		delete(c.entries, victim.key)
+		c.evictions++
+	}
+}
+
+func (c *columnPartHeaderCache) invalidateSegment(rootDir, namespace string, fileID uint32) {
+	if c == nil {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	c.mu.Lock()
+	for k, entry := range c.entries {
+		if k.rootDir == cleanRoot && k.namespace == namespace && k.fileID == fileID {
+			if entry.lruElem != nil {
+				c.lru.Remove(entry.lruElem)
+				entry.lruElem = nil
+			}
+			delete(c.entries, k)
+			c.invalidations++
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *columnPartHeaderCache) invalidateNamespace(rootDir, namespace string) {
+	if c == nil {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	c.mu.Lock()
+	for k, entry := range c.entries {
+		if k.rootDir == cleanRoot && k.namespace == namespace {
+			if entry.lruElem != nil {
+				c.lru.Remove(entry.lruElem)
+				entry.lruElem = nil
+			}
+			delete(c.entries, k)
+			c.invalidations++
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *columnPartHeaderCache) invalidateRoot(rootDir string) {
+	if c == nil {
+		return
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	c.mu.Lock()
+	for k, entry := range c.entries {
+		if k.rootDir == cleanRoot {
+			if entry.lruElem != nil {
+				c.lru.Remove(entry.lruElem)
+				entry.lruElem = nil
+			}
+			delete(c.entries, k)
+			c.invalidations++
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *columnPartHeaderCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.lru.Init()
+	c.mu.Unlock()
+}
+
+func (c *columnPartHeaderCache) stats() columnPartHeaderCacheStats {
+	if c == nil {
+		return columnPartHeaderCacheStats{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return columnPartHeaderCacheStats{
+		Hits:          c.hits,
+		Misses:        c.misses,
+		Evictions:     c.evictions,
+		Invalidations: c.invalidations,
+		ActiveEntries: len(c.entries),
+	}
+}
+
+func lookupOrParseColumnPartImageCached(rootDir string, ref ColumnAssetRef, raw []byte) (typedcolumn.ColumnPartImage, bool, error) {
+	return lookupOrParseColumnPartImageInCache(globalColumnPartHeaderCache, rootDir, ref, raw)
+}
+
+func lookupOrParseColumnPartImageInCache(cache *columnPartHeaderCache, rootDir string, ref ColumnAssetRef, raw []byte) (typedcolumn.ColumnPartImage, bool, error) {
+	key, cacheable := columnPartHeaderCacheKeyForRef(rootDir, ref)
+	if cacheable && cache != nil {
+		if snap, ok := cache.get(key); ok {
+			img := snap.imageHeader
+			img.Bytes = raw
+			return img, true, nil
+		}
+	}
+	img, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return typedcolumn.ColumnPartImage{}, false, err
+	}
+	if cacheable && cache != nil {
+		cache.putHeader(key, img)
+	}
+	return img, false, nil
+}
+
+func lookupOrParseColumnPartMetadataSummaryCached(rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool) (typedColumnAdapterMetadataPartSummary, bool, error) {
+	return lookupOrParseColumnPartMetadataSummaryInCache(globalColumnPartHeaderCache, rootDir, ref, raw, needIntStats)
+}
+
+func lookupOrParseColumnPartMetadataSummaryInCache(cache *columnPartHeaderCache, rootDir string, ref ColumnAssetRef, raw []byte, needIntStats bool) (typedColumnAdapterMetadataPartSummary, bool, error) {
+	key, cacheable := columnPartHeaderCacheKeyForRef(rootDir, ref)
+	var cachedHeader *typedcolumn.ColumnPartImage
+	if cacheable && cache != nil {
+		if snap, ok := cache.get(key); ok {
+			if !needIntStats || snap.statsParsed {
+				return typedColumnAdapterMetadataPartSummary{
+					Rows:        snap.imageHeader.Rows,
+					HasIntStats: snap.hasIntStats,
+					IntStats:    snap.intMeta,
+				}, true, nil
+			}
+			hdr := snap.imageHeader
+			hdr.Bytes = raw
+			cachedHeader = &hdr
+		}
+	}
+	var image typedcolumn.ColumnPartImage
+	if cachedHeader != nil {
+		image = *cachedHeader
+	} else {
+		var err error
+		image, err = typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			return typedColumnAdapterMetadataPartSummary{}, false, err
+		}
+	}
+	out := typedColumnAdapterMetadataPartSummary{Rows: image.Rows}
+	if !needIntStats {
+		if cacheable && cache != nil {
+			cache.putHeader(key, image)
+		}
+		return out, false, nil
+	}
+	section, ok, err := image.ColumnStatsSection()
+	if err != nil {
+		return out, false, err
+	}
+	var partStats typedcolumn.ColumnPartStats
+	if ok {
+		end := section.Offset + section.Length
+		if section.Offset < 0 || section.Length < 0 || end > len(raw) {
+			return out, false, fmt.Errorf("collections: column stats section out of bounds")
+		}
+		partStats, err = typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+		if err != nil {
+			return out, false, err
+		}
+		out.HasIntStats = true
+		if len(partStats.Int64) > 0 {
+			out.IntStats = make(map[string]typedColumnAdapterInt64MetaStat, len(partStats.Int64))
+			for name, st := range partStats.Int64 {
+				if err := typedcolumn.ValidateInt64ColumnStatsBlockTotals(st); err != nil {
+					return out, false, err
+				}
+				out.IntStats[name] = typedColumnAdapterInt64MetaStat{
+					ValueCount: st.ValueCount,
+					SumValid:   st.SumValid,
+					Sum:        st.Sum,
+					HasSum128:  st.HasSum128,
+					Sum128Lo:   st.Sum128Lo,
+					Sum128Hi:   st.Sum128Hi,
+					HasMinMax:  st.HasMinMax,
+					Min:        st.Min,
+					Max:        st.Max,
+				}
+			}
+		}
+	}
+	if cacheable && cache != nil {
+		cache.putHeaderAndStats(key, image, out.HasIntStats, partStats, out.IntStats)
+	}
+	return out, false, nil
 }
