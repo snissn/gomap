@@ -1,9 +1,13 @@
 package memtable
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"math/rand"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -330,4 +334,265 @@ func TestCOWCapturedForkPreservesAlreadyPreparedResourceReservation(t *testing.T
 	if releases.Load() != 1 || budget.Stats().TotalBytes != 0 {
 		t.Fatal(releases.Load(), budget.Stats())
 	}
+}
+
+func TestCOWRootPrepareAndPublishParityAndAccounting(t *testing.T) {
+	limits := DefaultCOWLimits()
+	limits.MaxInFlightBytes = 32 << 20
+	limits.MaxGenerationBytes = 32 << 20
+	limits.MaxRetiredBytes = 32 << 20
+	limits.MaxTotalBytes = 64 << 20
+	budget, writer := cowTestWriter(t, limits)
+
+	expected := make(map[string]string, 400)
+	seed := make([]COWMutation, 0, 320)
+	for i := 0; i < 320; i++ {
+		k := fmt.Sprintf("k%06d", i*2)
+		v := fmt.Sprintf("seed-%06d", i)
+		seed = append(seed, COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline})
+		expected[k] = v
+	}
+	root := cowTestPublish(t, writer, seed)
+	// Close the original writer so g.retired == true and RetiredBytes tracks g.history.
+	cowTestClose(writer)
+	if budget.Stats().RetiredBytes == 0 {
+		t.Fatal("closed original writer generation should be retired")
+	}
+
+	// Publish 100 successive single-key and small-batch waves directly via PrepareAndPublish.
+	// Verify: (a) RetiredBytes stays exactly equal to HistoryBytes, (b) old snapshots stay immutable,
+	// (c) interleaving ForkCOWWriter preserves accounting, (d) releasing all roots returns TotalBytes==0 and RetiredBytes==0.
+	historyBefore := budget.Stats().HistoryBytes
+	for step := 0; step < 40; step++ {
+		var batch []COWMutation
+		if step%3 == 0 {
+			k := fmt.Sprintf("k%06d", step*7+1)
+			v := fmt.Sprintf("single-%03d", step)
+			batch = []COWMutation{{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline}}
+		} else {
+			batch = make([]COWMutation, 0, 16)
+			for j := 0; j < 16; j++ {
+				k := fmt.Sprintf("k%06d", (step*13+j*19)%700)
+				v := fmt.Sprintf("wave-%03d-%02d", step, j)
+				batch = append(batch, COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline})
+			}
+			// Deduplicate and sort strictly ascending.
+			slices.SortFunc(batch, func(a, b COWMutation) int { return bytes.Compare(a.Key, b.Key) })
+			w := 0
+			for i := range batch {
+				if w == 0 || !bytes.Equal(batch[w-1].Key, batch[i].Key) {
+					batch[w] = batch[i]
+					w++
+				}
+			}
+			batch = batch[:w]
+		}
+		next, err := root.PrepareAndPublish(batch, COWPrepareOptions{}, false)
+		if err != nil {
+			t.Fatalf("step %d PrepareAndPublish: %v", step, err)
+		}
+		if next.generation != root.generation {
+			t.Fatalf("step %d changed generation", step)
+		}
+		for _, m := range batch {
+			expected[string(m.Key)] = string(m.Value)
+		}
+		verifyRootMatchesMap(t, next, expected)
+		st := budget.Stats()
+		if st.ReservedBytes != 0 {
+			t.Fatalf("step %d left reserved bytes: %+v", step, st)
+		}
+		if st.RetiredBytes != st.HistoryBytes {
+			t.Fatalf("step %d RetiredBytes=%d != HistoryBytes=%d", step, st.RetiredBytes, st.HistoryBytes)
+		}
+		cowTestRelease(root)
+		root = next
+	}
+	if budget.Stats().HistoryBytes <= historyBefore {
+		t.Fatalf("expected HistoryBytes to grow after writes")
+	}
+
+	// Interleave ForkCOWWriter -> PrepareAndPublish while fork is active -> Close fork.
+	fork, err := ForkCOWWriter(root)
+	if err != nil {
+		t.Fatalf("ForkCOWWriter: %v", err)
+	}
+	if budget.Stats().RetiredBytes != 0 {
+		t.Fatalf("expected RetiredBytes==0 while fork active, got %d", budget.Stats().RetiredBytes)
+	}
+	next2, err := root.PrepareAndPublish([]COWMutation{{Key: []byte("k000001"), Value: []byte("while-fork-active"), Flags: node.FlagInline}}, COWPrepareOptions{}, false)
+	if err != nil {
+		t.Fatalf("PrepareAndPublish while fork active: %v", err)
+	}
+	expected["k000001"] = "while-fork-active"
+	verifyRootMatchesMap(t, next2, expected)
+	cowTestClose(fork)
+	if st := budget.Stats(); st.RetiredBytes != st.HistoryBytes {
+		t.Fatalf("after fork close: RetiredBytes=%d != HistoryBytes=%d", st.RetiredBytes, st.HistoryBytes)
+	}
+
+	budget.Close()
+	cowTestRelease(root)
+	cowTestRelease(next2)
+	if st := budget.Stats(); st.TotalBytes != 0 || st.RetiredBytes != 0 || st.HistoryBytes != 0 || st.ReservedBytes != 0 {
+		t.Fatalf("non-zero budget after final release: %+v", st)
+	}
+}
+
+func BenchmarkCOWRootPrepareAndPublish16(b *testing.B) {
+	limits := DefaultCOWLimits()
+	limits.MaxInFlightBytes = 256 << 20
+	limits.MaxGenerationBytes = 256 << 20
+	limits.MaxRetiredBytes = 256 << 20
+	limits.MaxTotalBytes = 512 << 20
+	budget, err := NewCOWBudget(limits)
+	if err != nil {
+		b.Fatalf("NewCOWBudget: %v", err)
+	}
+	defer budget.Close()
+
+	const baseKeys = 8192
+	seed := make([]COWMutation, baseKeys)
+	val := bytes.Repeat([]byte("v"), 180)
+	for i := range seed {
+		seed[i] = COWMutation{Key: []byte(fmt.Sprintf("doc-%08d", i)), Value: val, Flags: node.FlagInline}
+	}
+	makeSeedRoot := func() *COWRoot {
+		w, err := NewCOWWriter(budget)
+		if err != nil {
+			b.Fatalf("NewCOWWriter: %v", err)
+		}
+		p, err := w.Prepare(seed, COWPrepareOptions{})
+		if err != nil {
+			b.Fatalf("seed Prepare: %v", err)
+		}
+		r := p.Publish()
+		ret := w.Close()
+		ret.Drain()
+		return r
+	}
+
+	const numWaves = 256
+	rng := rand.New(rand.NewSource(42))
+	waves := make([][]COWMutation, numWaves)
+	for w := 0; w < numWaves; w++ {
+		seen := make(map[int]struct{}, 16)
+		batch := make([]COWMutation, 0, 16)
+		for len(batch) < 16 {
+			id := rng.Intn(baseKeys)
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			batch = append(batch, COWMutation{Key: []byte(fmt.Sprintf("doc-%08d", id)), Value: val, Flags: node.FlagInline})
+		}
+		slices.SortFunc(batch, func(a, b COWMutation) int { return bytes.Compare(a.Key, b.Key) })
+		waves[w] = batch
+	}
+
+	b.Run("ForkCOWWriter", func(b *testing.B) {
+		cur := makeSeedRoot()
+		defer func() { ret := cur.Release(); ret.Drain() }()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if i > 0 && i%512 == 0 {
+				b.StopTimer()
+				ret := cur.Release()
+				ret.Drain()
+				cur = makeSeedRoot()
+				b.StartTimer()
+			}
+			w, err := ForkCOWWriter(cur)
+			if err != nil {
+				b.Fatalf("ForkCOWWriter: %v", err)
+			}
+			p, err := w.Prepare(waves[i%numWaves], COWPrepareOptions{})
+			if err != nil {
+				b.Fatalf("Prepare: %v", err)
+			}
+			next := p.Publish()
+			ret := w.Close()
+			ret.Drain()
+			ret = cur.Release()
+			ret.Drain()
+			cur = next
+		}
+	})
+
+	b.Run("ForkCOWWriter_Single", func(b *testing.B) {
+		cur := makeSeedRoot()
+		defer func() { ret := cur.Release(); ret.Drain() }()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if i > 0 && i%2048 == 0 {
+				b.StopTimer()
+				ret := cur.Release()
+				ret.Drain()
+				cur = makeSeedRoot()
+				b.StartTimer()
+			}
+			w, err := ForkCOWWriter(cur)
+			if err != nil {
+				b.Fatalf("ForkCOWWriter: %v", err)
+			}
+			p, err := w.Prepare(waves[i%numWaves][:1], COWPrepareOptions{})
+			if err != nil {
+				b.Fatalf("Prepare: %v", err)
+			}
+			next := p.Publish()
+			ret := w.Close()
+			ret.Drain()
+			ret = cur.Release()
+			ret.Drain()
+			cur = next
+		}
+	})
+
+	b.Run("PrepareAndPublish_Single", func(b *testing.B) {
+		cur := makeSeedRoot()
+		defer func() { ret := cur.Release(); ret.Drain() }()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if i > 0 && i%2048 == 0 {
+				b.StopTimer()
+				ret := cur.Release()
+				ret.Drain()
+				cur = makeSeedRoot()
+				b.StartTimer()
+			}
+			next, err := cur.PrepareAndPublish(waves[i%numWaves][:1], COWPrepareOptions{}, false)
+			if err != nil {
+				b.Fatalf("PrepareAndPublish: %v", err)
+			}
+			ret := cur.Release()
+			ret.Drain()
+			cur = next
+		}
+	})
+
+	b.Run("PrepareAndPublish", func(b *testing.B) {
+		cur := makeSeedRoot()
+		defer func() { ret := cur.Release(); ret.Drain() }()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if i > 0 && i%512 == 0 {
+				b.StopTimer()
+				ret := cur.Release()
+				ret.Drain()
+				cur = makeSeedRoot()
+				b.StartTimer()
+			}
+			next, err := cur.PrepareAndPublish(waves[i%numWaves], COWPrepareOptions{}, false)
+			if err != nil {
+				b.Fatalf("PrepareAndPublish: %v", err)
+			}
+			ret := cur.Release()
+			ret.Drain()
+			cur = next
+		}
+	})
 }

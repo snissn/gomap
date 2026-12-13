@@ -31,53 +31,53 @@ func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name st
 	if allocator == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
-	var writer *memtable.COWWriter
+	prepareOpts := memtable.COWPrepareOptions{
+		KnownBrandNewKeys: knownBrandNewKeys,
+		PrebuiltBulk:      prebuiltBulk,
+	}
+	var root *memtable.COWRoot
 	var err error
 	if base != nil {
 		if name != base.name || interpretation != base.interpretation || baseRoot != base.baseRoot || policy != base.storagePolicy {
 			return nil, backenddb.ErrNativeSemanticUnsupported
 		}
 		if base.pending != nil {
-			writer, err = memtable.ForkCOWWriter(base.pending)
+			root, err = base.pending.PrepareAndPublish(entries, prepareOpts, reportProjection)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	if writer == nil {
-		writer, err = allocator.NewNativeCOWWriter(nativePendingSourceCharge())
+	if root == nil {
+		writer, werr := allocator.NewNativeCOWWriter(nativePendingSourceCharge())
+		if werr != nil {
+			return nil, werr
+		}
+		var prepared *memtable.COWPrepared
+		if reportProjection {
+			prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
+		} else {
+			prepared, err = writer.Prepare(entries, prepareOpts)
+		}
 		if err != nil {
+			retirement := writer.Close()
+			writer = nil
+			retirement.Drain()
 			return nil, err
 		}
-	}
-	var prepared *memtable.COWPrepared
-	prepareOpts := memtable.COWPrepareOptions{
-		KnownBrandNewKeys: knownBrandNewKeys,
-		PrebuiltBulk:      prebuiltBulk,
-	}
-	if reportProjection {
-		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
-	} else {
-		prepared, err = writer.Prepare(entries, prepareOpts)
-	}
-	if err != nil {
+		root = prepared.Publish()
+		prepared = nil
 		retirement := writer.Close()
 		writer = nil
 		retirement.Drain()
-		return nil, err
 	}
-	root := prepared.Publish()
-	prepared = nil
-	retirement := writer.Close()
-	writer = nil
-	retirement.Drain()
 	valAlloc, _ := allocator.(nativeExternalValueAllocator)
 	if valAlloc == nil && admit == nil {
 		admit = func(bytes uint64) (cowbtree.OwnedMapLease, error) { return allocator.AdmitNativeBytes(bytes) }
 	}
 	domain, err := newNativeDomainStateWithValueAllocator(name, baseRoot, interpretation, policy, root, valAlloc, admit)
 	if err != nil {
-		retirement = root.Release()
+		retirement := root.Release()
 		root = nil
 		retirement.Drain()
 		return nil, err
