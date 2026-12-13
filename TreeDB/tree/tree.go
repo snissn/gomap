@@ -1825,13 +1825,13 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	if t == nil {
 		return errors.New("missing tree")
 	}
+	if len(keys) < getManyLeafGroupMinKeys {
+		statShard.fallbackCallsTotal.Add(1)
+		return t.getManyViewDirect(keys, fn)
+	}
 	verifyAlways := false
 	if t.pager != nil {
 		verifyAlways = t.pager.VerifyOnRead()
-	}
-	if len(keys) < getManyLeafGroupMinKeys {
-		statShard.fallbackCallsTotal.Add(1)
-		return t.getManyViewDirect(keys, fn, verifyAlways)
 	}
 
 	var (
@@ -1842,9 +1842,6 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	for i, key := range keys {
 		ref, groupable, err := t.probeLeafForGetMany(key, verifyAlways, &firstLeaf)
 		if err == ErrKeyNotFound {
-			if err := fn(i, key, nil, false); err != nil {
-				return err
-			}
 			continue
 		}
 		if err != nil {
@@ -1852,7 +1849,13 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		}
 		if !groupable {
 			statShard.fallbackCallsTotal.Add(1)
+			for j := 0; j < i; j++ {
+				if err := fn(j, keys[j], nil, false); err != nil {
+					return err
+				}
+			}
 			var pointerScratch *leafRefPageScratch
+			var leafValScratch []byte
 			if err := t.visitLeafValueFromNode(&firstLeaf, key, i, fn, &pointerScratch); err != nil {
 				if pointerScratch != nil {
 					putLeafRefPageScratch(pointerScratch)
@@ -1860,7 +1863,8 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 				return err
 			}
 			for j := i + 1; j < len(keys); j++ {
-				if err := t.visitPointView(keys[j], j, fn, verifyAlways, &pointerScratch); err != nil {
+				keyVerifyAlways := t.pager != nil && t.pager.VerifyOnRead()
+				if err := t.visitPointView(keys[j], j, fn, keyVerifyAlways, &pointerScratch, &leafValScratch); err != nil {
 					if pointerScratch != nil {
 						putLeafRefPageScratch(pointerScratch)
 					}
@@ -1877,6 +1881,11 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		break
 	}
 	if firstIdx < 0 {
+		for i, key := range keys {
+			if err := fn(i, key, nil, false); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 
@@ -1905,7 +1914,12 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		}
 		if !groupable {
 			statShard.fallbackCallsTotal.Add(1)
-			return t.getManyViewDirectFrom(keys, firstIdx, fn, verifyAlways)
+			for j := 0; j < firstIdx; j++ {
+				if err := fn(j, keys[j], nil, false); err != nil {
+					return err
+				}
+			}
+			return t.getManyViewDirectFrom(keys, firstIdx, fn)
 		}
 
 		groupIdx := scratch.getOrAddGroup(ref)
@@ -1950,25 +1964,27 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		}
 	}
 
-	for i := firstIdx; i < len(keys); i++ {
+	for i, key := range keys {
 		if scratch.present[i] {
 			continue
 		}
-		if err := fn(i, keys[i], nil, false); err != nil {
+		if err := fn(i, key, nil, false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (t *Tree) getManyViewDirect(keys [][]byte, fn GetManyViewFunc, verifyAlways bool) error {
-	return t.getManyViewDirectFrom(keys, 0, fn, verifyAlways)
+func (t *Tree) getManyViewDirect(keys [][]byte, fn GetManyViewFunc) error {
+	return t.getManyViewDirectFrom(keys, 0, fn)
 }
 
-func (t *Tree) getManyViewDirectFrom(keys [][]byte, start int, fn GetManyViewFunc, verifyAlways bool) error {
+func (t *Tree) getManyViewDirectFrom(keys [][]byte, start int, fn GetManyViewFunc) error {
 	var pointerScratch *leafRefPageScratch
+	var leafValScratch []byte
 	for i := start; i < len(keys); i++ {
-		if err := t.visitPointView(keys[i], i, fn, verifyAlways, &pointerScratch); err != nil {
+		verifyAlways := t.pager != nil && t.pager.VerifyOnRead()
+		if err := t.visitPointView(keys[i], i, fn, verifyAlways, &pointerScratch, &leafValScratch); err != nil {
 			if pointerScratch != nil {
 				putLeafRefPageScratch(pointerScratch)
 			}
@@ -1981,7 +1997,7 @@ func (t *Tree) getManyViewDirectFrom(keys [][]byte, start int, fn GetManyViewFun
 	return nil
 }
 
-func (t *Tree) visitPointView(key []byte, outIndex int, fn GetManyViewFunc, verifyAlways bool, pointerScratch **leafRefPageScratch) error {
+func (t *Tree) visitPointView(key []byte, outIndex int, fn GetManyViewFunc, verifyAlways bool, pointerScratch **leafRefPageScratch, leafValScratch *[]byte) error {
 	if t.pointDefinitelyAbsent(key) {
 		return fn(outIndex, key, nil, false)
 	}
@@ -1994,8 +2010,52 @@ func (t *Tree) visitPointView(key []byte, outIndex int, fn GetManyViewFunc, veri
 				lease.Release()
 				return err
 			}
-			err = t.visitLeafValueFromNode(&n, key, outIndex, fn, pointerScratch)
+			idx, found, err := n.SearchLeaf(key)
+			if err != nil {
+				lease.Release()
+				return err
+			}
+			if !found {
+				lease.Release()
+				return fn(outIndex, key, nil, false)
+			}
+			val, ptr, flags, err := n.GetLeafValueView(idx)
+			if err != nil {
+				lease.Release()
+				return err
+			}
+			if flags&node.FlagTombstone != 0 {
+				lease.Release()
+				return fn(outIndex, key, nil, false)
+			}
+			if flags&node.FlagPointer != 0 {
+				// Release the leaf-log cache lease before resolving value-log
+				// pointers or invoking user callbacks.
+				lease.Release()
+				val, err = t.pointerValueViewForKey(key, ptr, pointerScratch)
+				if err != nil {
+					return err
+				}
+				if len(val) == 0 {
+					val = treeGetManyEmptyValue
+				}
+				return fn(outIndex, key, val, true)
+			}
+			if len(val) == 0 {
+				lease.Release()
+				return fn(outIndex, key, treeGetManyEmptyValue, true)
+			}
+			// Copy inline leaf-log value into reusable scratch and release the
+			// leaf-log cache lease before invoking fn so callbacks cannot
+			// deadlock on nested cache reads or leak the lease on panic.
+			buf := append((*leafValScratch)[:0], val...)
 			lease.Release()
+			err = fn(outIndex, key, buf, true)
+			if cap(buf) <= 1<<20 {
+				*leafValScratch = buf[:0]
+			} else {
+				*leafValScratch = nil
+			}
 			return err
 		}
 		if childID, hit, oob := t.lookupCachedInternalChild(currRef.Page, key, depth, verifyAlways); hit {

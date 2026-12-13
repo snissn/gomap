@@ -1237,7 +1237,7 @@ func TestTreeGetManyViewAndAppend_MixedLeafLogAndPager(t *testing.T) {
 
 	// Root internal node pointing to both mid internal nodes + fence bounds.
 	rootBuf := make([]byte, page.PageSize)
-	rb := node.NewBuilder(rootBuf, page.PageTypeInternal)
+	rb := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, node.BuilderOptions{InternalBaseDelta: true})
 	rb.SetPageID(rootID)
 	rb.SetInternalFenceBounds([]byte("a000"), []byte("c000"))
 	if err := rb.AddInternalChild([]byte("a000"), llMidID); err != nil {
@@ -1246,7 +1246,11 @@ func TestTreeGetManyViewAndAppend_MixedLeafLogAndPager(t *testing.T) {
 	if err := rb.AddInternalChild([]byte("b000"), pagerMidID); err != nil {
 		t.Fatalf("AddInternalChild pagerMid: %v", err)
 	}
-	rb.Finish()
+	rootNode := rb.Finish()
+	low, high, ok, err := rootNode.InternalFenceBounds()
+	if err != nil || !ok || string(low) != "a000" || string(high) != "c000" {
+		t.Fatalf("root InternalFenceBounds=(%q, %q, ok=%v, err=%v), want (a000, c000, ok=true, err=nil)", low, high, ok, err)
+	}
 	if err := p.Write(rootID, rootBuf); err != nil {
 		t.Fatalf("Write root: %v", err)
 	}
@@ -1268,14 +1272,18 @@ func TestTreeGetManyViewAndAppend_MixedLeafLogAndPager(t *testing.T) {
 	counts := make([]int, len(keys))
 	err = tr.GetManyView(keys, func(i int, key, val []byte, found bool) error {
 		counts[i]++
+		if !bytes.Equal(key, keys[i]) {
+			return fmt.Errorf("index %d key=%q want %q", i, key, keys[i])
+		}
 		if i < 2 {
 			if found || val != nil {
 				return fmt.Errorf("index %d should be missing", i)
 			}
 			return nil
 		}
-		if !found || string(val) != "v"+string(key) {
-			return fmt.Errorf("index %d key=%q got=%q found=%v", i, key, val, found)
+		wantVal := "v" + string(keys[i])
+		if !found || string(val) != wantVal {
+			return fmt.Errorf("index %d key=%q got=%q want=%q found=%v", i, key, val, wantVal, found)
 		}
 		return nil
 	})
