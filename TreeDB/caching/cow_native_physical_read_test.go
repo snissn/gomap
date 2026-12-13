@@ -56,7 +56,8 @@ func TestCOWNativeBasisWorkspaceLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = basis.nativeEntryAtRoot(db.cow, nil, token.RootPageID, []byte("a"), true); !errors.Is(err, memtable.ErrCOWCapacity) || basis.reader != nil {
+	_, laneOwner := basis.readLane(cowReadKeyHash([]byte("a")) % uint32(len(basis.readSlots)+1))
+	if _, err = basis.nativeEntryAtRoot(db.cow, nil, token.RootPageID, []byte("a"), true); !errors.Is(err, memtable.ErrCOWCapacity) || *laneOwner != nil {
 		t.Fatalf("admission refusal: %v", err)
 	}
 	pressure.Close()
@@ -70,7 +71,7 @@ func TestCOWNativeBasisWorkspaceLifetime(t *testing.T) {
 		entry.Value[0] = '!'
 	}
 	check()
-	workspace, point, receipt := basis.reader, basis.reader.point, basis.reader.lease
+	workspace, point, receipt := *laneOwner, (*laneOwner).point, (*laneOwner).lease
 	var wg sync.WaitGroup
 	entered := make(chan struct{}, 8)
 	resume := make(chan struct{})
@@ -95,7 +96,7 @@ func TestCOWNativeBasisWorkspaceLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	wg.Wait()
-	if basis.reader != workspace || basis.reader.point != point {
+	if *laneOwner != workspace || (*laneOwner).point != point {
 		t.Fatal("fresh read reallocated physical workspace")
 	}
 	if err := db.Set([]byte("a"), []byte("new")); err != nil {

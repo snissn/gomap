@@ -1432,7 +1432,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		fitsGen := fitsInFlight && cowGenerationFits(g, c.History())
 		fitsRest := fitsGen && b.retirementFitsLocked(total) &&
 			opts.ResourceSlots <= b.limits.MaxResources-len(g.ids) &&
-			cowFits(b.limits.MaxTotalBytes, b.stats.TotalBytes, total)
+			b.totalFitsLocked(total)
 		if !fitsRest && skippedNonEmptyProbes && !g.frozen {
 			// Conservative probe-free estimate exceeded available headroom; retry
 			// once with exact key existence probes before refusing so replacement-heavy
@@ -1458,11 +1458,12 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		if !fitsGen {
 			// Preserve the original short circuit. This diagnostic proof reads
 			// other dimensions without reclaiming scratch or reserving bytes.
-			historyAndReserved, ok := cowAdd(b.stats.HistoryBytes, b.stats.ReservedBytes)
-			retirement, ok2 := cowAdd(historyAndReserved, b.stats.DeferredBytes)
+			snap := b.statsSnapshotLocked()
+			historyAndReserved, ok := cowAdd(snap.HistoryBytes, snap.ReservedBytes)
+			retirement, ok2 := cowAdd(historyAndReserved, snap.DeferredBytes)
 			if !observeProjected || g.nativeSource == nil || w.private.Len()+w.deltaAdded == 0 ||
 				!ok || !ok2 || !cowFits(b.limits.MaxRetiredBytes, retirement, total) ||
-				!cowFits(b.limits.MaxTotalBytes, b.stats.TotalBytes, total) {
+				!cowFits(b.limits.MaxTotalBytes, snap.TotalBytes, total) {
 				b.mu.Unlock()
 				return nil, ErrCOWCapacity
 			}

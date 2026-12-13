@@ -3,6 +3,7 @@ package memtable
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -214,4 +215,157 @@ func TestCOWSortedNonDeleteArenaRespectsPerValueSlice(t *testing.T) {
 	if got := b.Stats(); got.TotalBytes != 0 || got.Views != 0 || got.Generations != 0 {
 		t.Fatalf("leaked budget stats: %+v", got)
 	}
+}
+
+func TestCOWBudgetFastExternalConcurrentLifecycleAndBoundary(t *testing.T) {
+	b, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := b.Stats()
+
+	// Concurrent AcquireExternal + AcquireExternalValue + Close + Resize + Stats.
+	const workers = 32
+	const iters = 500
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if (id+i)%3 == 0 {
+					v, err := b.AcquireExternalValue(256)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					v.Close()
+					v.Close()
+					continue
+				}
+				l, err := b.AcquireExternal(128)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if (id+i)%11 == 0 {
+					if err := l.Resize(512); err != nil {
+						l.Close()
+						errCh <- err
+						return
+					}
+				}
+				if (id+i)%17 == 0 {
+					_ = b.Stats()
+				}
+				// Race two Close calls on the same lease.
+				if (id+i)%23 == 0 {
+					var cwg sync.WaitGroup
+					cwg.Add(1)
+					go func() {
+						defer cwg.Done()
+						l.Close()
+					}()
+					l.Close()
+					cwg.Wait()
+				} else {
+					l.Close()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	after := b.Stats()
+	if after.TotalBytes != baseline.TotalBytes || after.ReservedBytes != baseline.ReservedBytes ||
+		after.ExternalBytes != baseline.ExternalBytes || after.ExternalLeases != baseline.ExternalLeases {
+		t.Fatalf("fast external accounting drift: before=%+v after=%+v", baseline, after)
+	}
+	if after.PeakBytes <= baseline.TotalBytes {
+		t.Fatalf("PeakBytes did not record fast-path usage: before=%+v after=%+v", baseline, after)
+	}
+
+	// Exact boundary admission must drain unused carved shard credit and succeed.
+	overhead := COWAllocationCharge(uint64(24))
+	exactMax := b.Limits().MaxInFlightBytes - overhead
+	big, err := b.AcquireExternal(exactMax)
+	if err != nil {
+		t.Fatalf("exact boundary AcquireExternal after fast shard carving failed: %v", err)
+	}
+	if _, err := b.AcquireExternal(1); !errors.Is(err, ErrCOWCapacity) {
+		t.Fatalf("AcquireExternal past exact boundary err=%v, want ErrCOWCapacity", err)
+	}
+	big.Close()
+
+	// Hold fast leases across b.Close(), then close them and verify zero leak.
+	held := make([]*COWExternalLease, 0, 16)
+	for i := 0; i < 16; i++ {
+		l, err := b.AcquireExternal(128)
+		if err != nil {
+			t.Fatalf("AcquireExternal(%d): %v", i, err)
+		}
+		held = append(held, l)
+	}
+	b.Close()
+	if _, err := b.AcquireExternal(64); !errors.Is(err, ErrCOWClosed) {
+		t.Fatalf("AcquireExternal after Close err=%v, want ErrCOWClosed", err)
+	}
+	if _, err := b.AcquireExternalValue(64); !errors.Is(err, ErrCOWClosed) {
+		t.Fatalf("AcquireExternalValue after Close err=%v, want ErrCOWClosed", err)
+	}
+	if b.Stats().ControlBytes == 0 {
+		t.Fatal("ControlBytes released while fast leases still held")
+	}
+	for _, l := range held {
+		l.Close()
+	}
+	if got := b.Stats(); got.TotalBytes != 0 || got.ReservedBytes != 0 || got.ExternalBytes != 0 || got.ExternalLeases != 0 || got.ControlBytes != 0 {
+		t.Fatalf("leaked budget stats after Close: %+v", got)
+	}
+}
+
+func BenchmarkCOWBudgetExternalLease32Readers(b *testing.B) {
+	budget, err := NewCOWBudget(DefaultCOWLimits())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer budget.Close()
+
+	p := (32 + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0)
+	b.Run("AcquireExternalValue", func(b *testing.B) {
+		b.SetParallelism(p)
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				l, err := budget.AcquireExternalValue(256)
+				if err != nil {
+					b.Error(err)
+					return
+				}
+				l.Close()
+			}
+		})
+	})
+
+	b.Run("AcquireExternal", func(b *testing.B) {
+		b.SetParallelism(p)
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				l, err := budget.AcquireExternal(256)
+				if err != nil {
+					b.Error(err)
+					return
+				}
+				l.Close()
+			}
+		})
+	})
 }

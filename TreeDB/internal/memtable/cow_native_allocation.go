@@ -23,7 +23,7 @@ func (l *COWExternalLease) ShrinkNativeBytes(bytes, retainedBytes uint64) error 
 	b := l.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.closed {
+	if !b.promoteFastLeaseLocked(l) {
 		return ErrCOWClosed
 	}
 	if !cowFits(l.charge, floor, bytes) {
@@ -59,7 +59,7 @@ func (l *COWExternalLease) ShrinkToNativeFloor(retainedBytes uint64) error {
 	b := l.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.closed {
+	if !b.promoteFastLeaseLocked(l) {
 		return ErrCOWClosed
 	}
 	if l.charge < floor {
@@ -111,7 +111,7 @@ func (l *COWExternalLease) SplitNativeBytes(bytes, retainedBytes uint64) (*COWEx
 	b := l.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if l.closed {
+	if !b.promoteFastLeaseLocked(l) {
 		return nil, ErrCOWClosed
 	}
 	if b.stats.ExternalLeases == int(^uint(0)>>1) || !cowFits(l.charge, floor, child) {

@@ -24,6 +24,21 @@ func TestCOWBasisReadSlotPadding(t *testing.T) {
 		t.Fatalf("cowBackendBasis.readSlots offset = %d, want multiple of 64", off)
 	}
 	total := len(basis.readSlots) + 1
+	if total != 64 {
+		t.Fatalf("cowBackendBasis total read lanes = %d, want 64", total)
+	}
+	// Verify tryLockReadLane starts directly at seed%64 (no unconditional lane-0 contention).
+	for _, seed := range []uint32{0, 1, 17, 63, 129} {
+		wantMu, _ := basis.readLane(seed % uint32(total))
+		gotMu, _, ok := basis.tryLockReadLane(seed)
+		if !ok {
+			t.Fatalf("tryLockReadLane(%d) failed on unlocked basis", seed)
+		}
+		gotMu.Unlock()
+		if gotMu != wantMu {
+			t.Fatalf("tryLockReadLane(%d) acquired wrong lane (want lane %d)", seed, seed%uint32(total))
+		}
+	}
 	locked := make([]*sync.Mutex, 0, total)
 	seen := make(map[*sync.Mutex]bool, total)
 	for seed := uint32(0); seed < uint32(total); seed++ {
@@ -38,7 +53,7 @@ func TestCOWBasisReadSlotPadding(t *testing.T) {
 		seen[mu] = true
 	}
 	if _, _, ok := basis.tryLockReadLane(0); ok {
-		t.Fatal("tryLockReadLane succeeded with all 8 lanes held")
+		t.Fatalf("tryLockReadLane succeeded with all %d lanes held", total)
 	}
 	for _, m := range locked {
 		m.Unlock()
@@ -432,4 +447,58 @@ func TestCOWActivateNativeSemanticOwnerRacesConcurrentReaders(t *testing.T) {
 	if stats := cache.COWMemoryStats(); stats.TotalBytes != 0 || stats.ExternalLeases != 0 || stats.Views != 0 {
 		t.Fatalf("leaked COW memory stats after Close: %+v", stats)
 	}
+}
+
+func BenchmarkCOWNativeEntryAtRootInto32Readers(b *testing.B) {
+	db := cowPointReadFixture(b)
+	const keyCount = 1024
+	keys := make([][]byte, keyCount)
+	val := bytes.Repeat([]byte("v"), 64)
+	for i := 0; i < keyCount; i++ {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], uint64(i))
+		keys[i] = append([]byte(nil), k[:]...)
+		if err := db.Set(keys[i], val); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		b.Fatal(err)
+	}
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		b.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() {
+		if err := snap.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}()
+	cut := snap.cowCut
+	token, ok := cut.basis.snapshot.StateToken()
+	if !ok {
+		b.Fatal("missing basis state token")
+	}
+	var seq atomic.Uint64
+	p := (32 + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0)
+	b.SetParallelism(p)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		id := seq.Add(1)
+		dst := make([]byte, 0, 128)
+		idx := int(id)
+		for pb.Next() {
+			idx = (idx + 1) & (keyCount - 1)
+			entry, err := cut.NativeEntryAtRootInto(token.RootPageID, keys[idx], dst[:0])
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			if len(entry.Value) != len(val) {
+				b.Errorf("unexpected value len=%d", len(entry.Value))
+				return
+			}
+		}
+	})
 }

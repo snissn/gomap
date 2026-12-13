@@ -117,7 +117,7 @@ func (db *DB) cowGetVersionedAppend(key, dst []byte, missingIsNil bool) (out []b
 // Pointers and captured-only dictionary providers retain the original
 // cut-local materializer; capable dictionary leaves finish this traversal.
 func (b *cowBackendBasis) appendInline(db *DB, key, dst []byte, freshOwner *cowFreshReadOwner) (out []byte, result node.LeafEntry, handled bool, err error) {
-	mu, slotReader := b.lockReadLane(cowReadStripe(key))
+	mu, slotReader := b.lockReadLane(cowReadKeyHash(key))
 	defer mu.Unlock()
 	fresh := *slotReader == nil
 	defer func() {
