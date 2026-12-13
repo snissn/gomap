@@ -117,11 +117,12 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		g.projection == nil &&
 		len(g.templateRecords) == 0 &&
 		!bsonSetFieldsMayTouchAnyIndexPtr(&g.probe.meta, bsonItems)
+	skipOpeningClone := false
 	if primaryOnlyBSONSet && !(mode == updateBatchModeNoSecondaryUniqueIndexes && collectionMetaPtrHasSecondaryUniqueIndex(&g.probe.meta)) {
 		if len(bsonItems) == 0 {
 			return nil, true, nil
 		}
-		skipOpeningClone := len(bsonItems) > 1 && len(g.probe.meta.Indexes) == 0 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
+		skipOpeningClone = len(bsonItems) > 1 && len(g.probe.meta.Indexes) == 0 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
 		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDstWithOptions("", bsonItems, resultDst, skipOpeningClone)
 	} else {
 		if bsonItems != nil {
@@ -190,6 +191,12 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		tx.structuredBSONUpdate = bsonItems != nil
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
+		if csCaptured && skipOpeningClone {
+			// A change stream activated concurrently after we elided row.opening
+			// cloning; retry before committing so full PriorDocument pre-images
+			// are preserved for the change event.
+			return nil, false, backenddb.ErrConcurrentModification
+		}
 		var csDrafts []changeEventDraft
 		if csCaptured {
 			if bsonItems != nil {
