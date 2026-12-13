@@ -409,7 +409,7 @@ func accumulateDictKeyPart(
 		return false, nil
 	}
 	keyCol := &batch.Columns[keySlot]
-	if keyCol.Kind != collections.ProjectedColumnString || keyCol.DictBytes == nil || len(keyCol.DictCodes) != batch.Rows {
+	if !isDictStringColumn(keyCol, batch.Rows) {
 		return false, nil
 	}
 	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
@@ -422,7 +422,7 @@ func accumulateDictKeyPart(
 		return true, nil
 	}
 
-	dictLen := len(keyCol.DictBytes)
+	dictLen := dictColumnLen(keyCol)
 	numAggs := len(aggs)
 	// Decline the part-local direct-indexed array if its workspace would
 	// exceed half the query memory budget so selective queries can still run.
@@ -457,7 +457,7 @@ func accumulateDictKeyPart(
 				if cnt == 0 {
 					continue
 				}
-				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
 				if err != nil {
 					return true, err
@@ -585,7 +585,7 @@ func accumulateDictKeyPart(
 				if partAggs[ci].count == 0 {
 					continue
 				}
-				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
 				if err != nil {
 					return true, err
@@ -643,7 +643,7 @@ func accumulateDictKeyPart(
 		if active[ci] == 0 {
 			continue
 		}
-		scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+		scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
 		if err != nil {
 			return true, err
@@ -1372,6 +1372,13 @@ func readColumnStringBytes(col *collections.ProjectedColumnSlice, r int) ([]byte
 			return nil, false
 		}
 		return col.DictBytes[c], true
+	}
+	if len(col.DictOffsets) > 1 {
+		c := col.DictCodes[r]
+		if c < 0 || int(c)+1 >= len(col.DictOffsets) {
+			return nil, false
+		}
+		return col.DictArena[col.DictOffsets[c]:col.DictOffsets[c+1]], true
 	}
 	if col.Dict != nil {
 		c := col.DictCodes[r]
@@ -2145,7 +2152,7 @@ func classifyDistinctBatchSchema(
 				return nil, nil, false, false
 			}
 		case collections.ProjectedColumnString:
-			if kc.DictBytes != nil || kc.Dict != nil {
+			if kc.DictBytes != nil || len(kc.DictOffsets) > 1 || kc.Dict != nil {
 				if len(kc.DictCodes) != n {
 					return nil, nil, false, false
 				}
@@ -2191,7 +2198,7 @@ func classifyDistinctBatchSchema(
 			if sp.op != AggMin && sp.op != AggMax {
 				return nil, nil, false, false
 			}
-			if sc.DictBytes != nil || sc.Dict != nil {
+			if sc.DictBytes != nil || len(sc.DictOffsets) > 1 || sc.Dict != nil {
 				if len(sc.DictCodes) != n {
 					return nil, nil, false, false
 				}
@@ -2240,7 +2247,7 @@ func validateDistinctBatchSchema(
 				return false
 			}
 		case collections.ProjectedColumnString:
-			if kc.DictBytes != nil || kc.Dict != nil {
+			if kc.DictBytes != nil || len(kc.DictOffsets) > 1 || kc.Dict != nil {
 				if len(kc.DictCodes) != n {
 					return false
 				}
@@ -2278,7 +2285,7 @@ func validateDistinctBatchSchema(
 			if sc.Kind != collections.ProjectedColumnString {
 				return false
 			}
-			if sc.DictBytes != nil || sc.Dict != nil {
+			if sc.DictBytes != nil || len(sc.DictOffsets) > 1 || sc.Dict != nil {
 				if len(sc.DictCodes) != n {
 					return false
 				}
@@ -2553,8 +2560,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers:        workers,
-		ZonePredicates: zonePreds,
+		Workers:                       workers,
+		ZonePredicates:                zonePreds,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		if fallbackHit.Load() {
 			return errUnnestEarlyStop
@@ -2862,16 +2871,24 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		var useDictLUT bool
 		var dictCodes []int64
 		var dictBytes [][]byte
+		var dictArena []byte
+		var dictOffsets []uint32
 		var dictLen int
 		var keyNullable bool
 		var keyCol0 *collections.ProjectedColumnSlice
 		if isSingleStr {
 			keyCol0 = &batch.Columns[p.keySlots[0]]
 			keyNullable = keyCol0.Valid != nil || keyCol0.Missing != nil
-			if keyCol0.DictBytes != nil {
+			if keyCol0.DictBytes != nil || len(keyCol0.DictOffsets) > 1 {
 				dictCodes = keyCol0.DictCodes
 				dictBytes = keyCol0.DictBytes
-				dictLen = len(dictBytes)
+				dictArena = keyCol0.DictArena
+				dictOffsets = keyCol0.DictOffsets
+				if dictBytes != nil {
+					dictLen = len(dictBytes)
+				} else {
+					dictLen = len(dictOffsets) - 1
+				}
 				estRows := batch.Rows
 				if hasFastFilter {
 					estRows = len(matched)
@@ -2908,7 +2925,12 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					} else if ws.codeGen[c] == ws.curCodeGen {
 						gid = int(ws.codeGID[c])
 					} else {
-						b := dictBytes[c]
+						var b []byte
+						if dictBytes != nil {
+							b = dictBytes[c]
+						} else {
+							b = dictArena[dictOffsets[c]:dictOffsets[c+1]]
+						}
 						kh := xxh3.Hash(b)
 						var fits bool
 						gid, inserted, fits = ws.keys.findOrInsertBytes(b, kh)
@@ -3960,7 +3982,7 @@ func accumulateDictKeyFloatPart(
 	if filtered && len(matched) == 0 {
 		return true, nil
 	}
-	dictLen := len(keyCol.DictBytes)
+	dictLen := dictColumnLen(keyCol)
 	numAggs := len(aggs)
 	if dictLen == 0 || numAggs == 0 {
 		return false, nil
@@ -4126,7 +4148,7 @@ func accumulateDictKeyFloatPart(
 					var existing float64
 					var found bool
 					if hasExisting {
-						scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+						scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 						if idx := tbl.findGroup(scratch.GroupKeys); idx >= 0 {
 							existing = tbl.currentSumFloat(&tbl.aggs[idx])
 							found = true
@@ -4141,7 +4163,7 @@ func accumulateDictKeyFloatPart(
 				if !partAggs[ci].seen && partAggs[ci].count == 0 {
 					continue
 				}
-				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
 				if err != nil {
 					return true, err
@@ -4336,7 +4358,7 @@ func accumulateDictKeyFloatPart(
 			}
 			existingIdx := -1
 			if hasExisting {
-				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 				existingIdx = tbl.findGroup(scratch.GroupKeys)
 			}
 			base := ci * numAggs
@@ -4378,7 +4400,7 @@ func accumulateDictKeyFloatPart(
 		if active[ci] == 0 {
 			continue
 		}
-		scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+		scratch.GroupKeys[0] = StringBytesValue(dictColumnBytesAt(keyCol, ci))
 		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
 		if err != nil {
 			return true, err

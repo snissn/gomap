@@ -5157,16 +5157,28 @@ func (cp *CompiledPlan) partitionBatchRadix(
 	if batch.Visible == nil && plan.shape == radixShapeInt64String && plan.countStarOnly && !plan.intKeys[0].isExtract {
 		c0 := &batch.Columns[plan.intKeys[0].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]
-		if c0.Valid == nil && c0.Missing == nil && sc.Valid == nil && sc.Missing == nil && sc.DictBytes != nil {
+		if c0.Valid == nil && c0.Missing == nil && sc.Valid == nil && sc.Missing == nil && (sc.DictBytes != nil || len(sc.DictOffsets) > 1) {
 			k0s := c0.Int64s
 			codes := sc.DictCodes
 			dictBytes := sc.DictBytes
-			uDict := uint32(len(dictBytes))
+			dictArena := sc.DictArena
+			dictOffsets := sc.DictOffsets
+			var uDict uint32
+			if dictBytes != nil {
+				uDict = uint32(len(dictBytes))
+			} else {
+				uDict = uint32(len(dictOffsets) - 1)
+			}
 			emitDenseI64Str := func(r int) error {
 				k0 := k0s[r]
 				uc := uint32(codes[r])
 				if uc < uDict {
-					sb := dictBytes[uc]
+					var sb []byte
+					if dictBytes != nil {
+						sb = dictBytes[uc]
+					} else {
+						sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
+					}
 					h := radixHashInt64String(k0, sb, 0, 0)
 					partIdx := int(h >> shift)
 					b, n, err := w.reserveBuf(partIdx, 13+len(sb), store)
@@ -5236,7 +5248,7 @@ func (cp *CompiledPlan) partitionBatchRadix(
 		c1 := &batch.Columns[plan.intKeys[1].colSlot]
 		sc := &batch.Columns[plan.strKeySlot]
 		if c0.Valid == nil && c0.Missing == nil && c1.Valid == nil && c1.Missing == nil &&
-			sc.Valid == nil && sc.Missing == nil && sc.DictBytes != nil {
+			sc.Valid == nil && sc.Missing == nil && (sc.DictBytes != nil || len(sc.DictOffsets) > 1) {
 			k0s := c0.Int64s
 			k1IsLUT := plan.intKeys[1].isExtract
 			k1s := c1.Int64s
@@ -5246,7 +5258,14 @@ func (cp *CompiledPlan) partitionBatchRadix(
 			uLut := uint32(len(lutVals))
 			strCodes := sc.DictCodes
 			dictBytes := sc.DictBytes
-			uDict := uint32(len(dictBytes))
+			dictArena := sc.DictArena
+			dictOffsets := sc.DictOffsets
+			var uDict uint32
+			if dictBytes != nil {
+				uDict = uint32(len(dictBytes))
+			} else {
+				uDict = uint32(len(dictOffsets) - 1)
+			}
 
 			emitDenseI64I64Str := func(r int) error {
 				k0 := k0s[r]
@@ -5265,7 +5284,11 @@ func (cp *CompiledPlan) partitionBatchRadix(
 				uc := uint32(strCodes[r])
 				var sb []byte
 				if uc < uDict {
-					sb = dictBytes[uc]
+					if dictBytes != nil {
+						sb = dictBytes[uc]
+					} else {
+						sb = dictArena[dictOffsets[uc]:dictOffsets[uc+1]]
+					}
 				} else {
 					keyMask |= 4
 				}
@@ -5643,8 +5666,10 @@ func (cp *CompiledPlan) tryExecColumnarRadixGroupBy(
 	emptyMeta := RowMeta{}
 
 	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers:        workers,
-		ZonePredicates: zonePreds,
+		Workers:                       workers,
+		ZonePredicates:                zonePreds,
+		SkipStringDictMaterialization: true,
+		SkipDictBytesMaterialization:  true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		ws, err := getWorker(workerID)
 		if err != nil {
