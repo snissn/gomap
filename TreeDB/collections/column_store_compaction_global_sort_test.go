@@ -122,19 +122,28 @@ func createGlobalSortPayloadSchemaCollection(t *testing.T, mgr *CollectionManage
 	}, []ColumnSortKey{{Column: "CounterID"}, {Column: "EventDate"}, {Column: "UserID"}})
 }
 
-func runGlobalSortMergeCompactWithCompression(ctx context.Context, col *Collection, targetRows int, memBudget int64, compression string) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
+func runGlobalSortMergeCompactWithAutoCodec(ctx context.Context, col *Collection, targetRows int, memBudget int64, autoCodec bool) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
+	if autoCodec {
+		cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:             true,
+			GlobalSortMerge:                  true,
+			TargetMergedPartRows:             targetRows,
+			GlobalSortMergeMemoryBudgetBytes: memBudget,
+			TypedColumnCompression:           "auto",
+		})
+		return cStats.Compacted, cStats.PartsBefore, cStats.PartsAfter, cStats.RowsCompacted, cStats.NewGeneration, err
+	}
 	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
 		MergeInsertOnlyParts:             true,
 		GlobalSortMerge:                  true,
 		TargetMergedPartRows:             targetRows,
 		GlobalSortMergeMemoryBudgetBytes: memBudget,
-		TypedColumnCompression:           compression,
 	})
 	return cStats.Compacted, cStats.PartsBefore, cStats.PartsAfter, cStats.RowsCompacted, cStats.NewGeneration, err
 }
 
 func runGlobalSortMergeCompact(ctx context.Context, col *Collection, targetRows int, memBudget int64) (compacted bool, partsBefore, partsAfter, rowsCompacted int, newGen uint64, err error) {
-	return runGlobalSortMergeCompactWithCompression(ctx, col, targetRows, memBudget, "")
+	return runGlobalSortMergeCompactWithAutoCodec(ctx, col, targetRows, memBudget, false)
 }
 
 func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.T) {
@@ -397,23 +406,18 @@ func TestColumnStoreCompactGlobalSortMerge_SkewedKeysBoundedMemoryBudget(t *test
 	defer func() { globalSortMergeMaxFanInOverride = prevFanIn }()
 
 	passesBefore := globalSortMergeIntermediatePasses.Load()
-	cStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-		MergeInsertOnlyParts:             true,
-		GlobalSortMerge:                  true,
-		TargetMergedPartRows:             150,
-		GlobalSortMergeMemoryBudgetBytes: 4 << 10,
-	})
+	compacted, _, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompact(ctx, col, 150, 4<<10)
 	if err != nil {
 		t.Fatalf("ColumnStoreCompact(skewed + tight budget): %v", err)
 	}
 	if globalSortMergeIntermediatePasses.Load() <= passesBefore {
 		t.Fatalf("expected multi-pass intermediate merge to execute (passes before=%d after=%d)", passesBefore, globalSortMergeIntermediatePasses.Load())
 	}
-	if !cStats.Compacted || cStats.RowsCompacted != len(wantUsers) {
-		t.Fatalf("unexpected compact stats: %+v", cStats)
+	if !compacted || rowsCompacted != len(wantUsers) {
+		t.Fatalf("unexpected compact stats: compacted=%v rows=%d", compacted, rowsCompacted)
 	}
-	if cStats.PartsAfter < 4 {
-		t.Fatalf("expected >= 4 bounded L1 parts, got %d", cStats.PartsAfter)
+	if partsAfter < 4 {
+		t.Fatalf("expected >= 4 bounded L1 parts, got %d", partsAfter)
 	}
 
 	// Verify exact row parity AND that selective UserID predicate prunes parts!
@@ -1308,11 +1312,7 @@ func TestI6FastCompactMultiTypeParityAndParallelScatter(t *testing.T) {
 		col := i6FastCompactCreateMultiTypeCollection(t, mgr, "mt", true)
 		i6FastCompactSeedMultiTypeBatches(t, col, 16, 80)
 
-		compression := ""
-		if autoCodec {
-			compression = "auto"
-		}
-		compacted, _, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompactWithCompression(ctx, col, 120, 0, compression)
+		compacted, _, partsAfter, rowsCompacted, _, err := runGlobalSortMergeCompactWithAutoCodec(ctx, col, 120, 0, autoCodec)
 		if err != nil {
 			t.Fatalf("global sort compact (scatter=%d, bucket=%d, auto=%v): %v", scatterWorkers, bucketWorkers, autoCodec, err)
 		}
