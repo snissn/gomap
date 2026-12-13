@@ -25,17 +25,18 @@ import (
 )
 
 type leafGenerationPackAuthoritySegment struct {
-	created        rewriteCreatedSegment
-	handle         *os.File
-	identity       rootpublication.StableIdentity
-	frontierBytes  uint64
-	digest         [32]byte
-	pin            *rootpublication.IdentityPin
-	observed       bool
-	installed      bool
-	referenced     bool
-	descriptorSeen bool
-	handleCharge   uint64
+	created         rewriteCreatedSegment
+	handle          *os.File
+	identity        rootpublication.StableIdentity
+	frontierBytes   uint64
+	digest          [32]byte
+	pin             *rootpublication.IdentityPin
+	observed        bool
+	installed       bool
+	hiddenInManager bool
+	referenced      bool
+	descriptorSeen  bool
+	handleCharge    uint64
 }
 
 // leafGenerationPackPromotionAuthority owns exact handles and deletion pins
@@ -316,18 +317,25 @@ func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSe
 		return rootpublication.StableIdentity{}, err
 	}
 	authority.metadataCharge += totalCharge
+	if authority.db != nil && authority.db.valueLogManager != nil {
+		authority.db.valueLogManager.HideUnpublishedSegment(fileID)
+	}
 	handle, err := rootpublication.OpenStableChildFile(authority.destinationParent, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
+		if authority.db != nil && authority.db.valueLogManager != nil {
+			authority.db.valueLogManager.UnhideUnpublishedSegment(fileID)
+		}
 		authority.metadata.RemovePending(totalCharge)
 		authority.metadataCharge -= totalCharge
 		return rootpublication.StableIdentity{}, err
 	}
 	clonedPath := strings.Clone(path)
 	authority.segments = append(authority.segments, leafGenerationPackAuthoritySegment{
-		created:      rewriteCreatedSegment{path: clonedPath, fileID: fileID},
-		handle:       handle,
-		installed:    true,
-		handleCharge: fileCharge,
+		created:         rewriteCreatedSegment{path: clonedPath, fileID: fileID},
+		handle:          handle,
+		installed:       true,
+		hiddenInManager: authority.db != nil && authority.db.valueLogManager != nil,
+		handleCharge:    fileCharge,
 	})
 	owned := &authority.segments[len(authority.segments)-1]
 	if err := rootpublication.ValidateStableChildLink(authority.destinationParent, handle, name); err != nil {
@@ -970,6 +978,20 @@ func (authority *leafGenerationPackPromotionAuthority) releaseCaptured() error {
 var leafGenerationPackAuthorityCloseFile = func(file *os.File) error { return file.Close() }
 var leafGenerationPackAuthoritySyncDirectory = func(file *os.File) error { return file.Sync() }
 
+func (authority *leafGenerationPackPromotionAuthority) unhideDirectDestinationSegments() {
+	if authority == nil || authority.db == nil || authority.db.valueLogManager == nil {
+		return
+	}
+	for i := range authority.segments {
+		segment := &authority.segments[i]
+		if !segment.hiddenInManager {
+			continue
+		}
+		authority.db.valueLogManager.UnhideUnpublishedSegment(segment.created.fileID)
+		segment.hiddenInManager = false
+	}
+}
+
 func (authority *leafGenerationPackPromotionAuthority) release() error {
 	if authority == nil {
 		return nil
@@ -1014,6 +1036,7 @@ func (authority *leafGenerationPackPromotionAuthority) release() error {
 			authority.releaseErr = authority.retainCleanupFailure(rootpublication.ErrResourceOwnership)
 			return
 		}
+		authority.unhideDirectDestinationSegments()
 		clear(authority.segments)
 		clear(authority.promoted)
 		clear(authority.installed)

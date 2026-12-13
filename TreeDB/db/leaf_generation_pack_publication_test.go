@@ -564,6 +564,9 @@ func TestCheckpointRechecksPublicationPoisonAfterPreflight(t *testing.T) {
 }
 
 func TestLeafGenerationPack_PostPublicationCleanupFailureIsReportedOutOfBand(t *testing.T) {
+	if leafGenerationPackUsesDirectDestination() {
+		t.Skip("direct-destination Mode B creates no staging directory to remove post-publication")
+	}
 	dir := t.TempDir()
 	db, leafLog := openLeafGenerationPackPublicationTestDB(t, dir)
 	defer closeLeafGenerationPackPublicationTestDB(t, db, leafLog)
@@ -1054,13 +1057,21 @@ func TestLeafGenerationPack_StartupCleansOrphansWithoutDeletingLiveAttempt(t *te
 	candidate := prepareLeafGenerationPackTestCandidate(t, db, leafLog, 512)
 	copyPaused := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFn()
 	var once sync.Once
+	var liveFileIDs []uint32
 	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
 		if event.Phase == leafGenerationPackCopyComplete {
-			once.Do(func() { close(copyPaused) })
+			once.Do(func() {
+				liveFileIDs = append(liveFileIDs, event.CreatedFileIDs...)
+				close(copyPaused)
+			})
 			<-release
 		}
 	})
+	defer unregister()
 	packDone := make(chan error, 1)
 	go func() {
 		_, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
@@ -1070,18 +1081,30 @@ func TestLeafGenerationPack_StartupCleansOrphansWithoutDeletingLiveAttempt(t *te
 		packDone <- err
 	}()
 	waitLeafGenerationPackTestSignal(t, copyPaused, "live staging copy")
-	liveDirs, err := filepath.Glob(filepath.Join(LeafLogDirPath(dir), ".leaf-pack-copy-*"))
-	if err != nil || len(liveDirs) != 1 {
-		t.Fatalf("live staging dirs=%v err=%v", liveDirs, err)
+	var liveArtifactPath string
+	if leafGenerationPackUsesDirectDestination() {
+		if len(liveFileIDs) == 0 {
+			t.Fatal("live direct-destination copy reported no created files")
+		}
+		liveArtifactPath = valuelog.SegmentPath(LeafLogDirPath(dir), liveFileIDs[0])
+		if _, err := os.Stat(liveArtifactPath); err != nil {
+			t.Fatalf("live direct-destination segment missing: %v", err)
+		}
+	} else {
+		liveDirs, err := filepath.Glob(filepath.Join(LeafLogDirPath(dir), ".leaf-pack-copy-*"))
+		if err != nil || len(liveDirs) != 1 {
+			t.Fatalf("live staging dirs=%v err=%v", liveDirs, err)
+		}
+		liveArtifactPath = liveDirs[0]
 	}
 	if second, err := Open(leafGenerationPackPublicationTestOptions(dir)); err == nil {
 		_ = second.Close()
 		t.Fatal("second opener unexpectedly acquired live DB lock")
 	}
-	if _, err := os.Stat(liveDirs[0]); err != nil {
+	if _, err := os.Stat(liveArtifactPath); err != nil {
 		t.Fatalf("failed second open deleted live attempt: %v", err)
 	}
-	close(release)
+	releaseFn()
 	if err := <-packDone; err != nil {
 		t.Fatalf("LeafGenerationPack: %v", err)
 	}

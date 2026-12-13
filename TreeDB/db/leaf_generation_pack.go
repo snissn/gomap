@@ -22,6 +22,7 @@ const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
 const leafGenerationPackDefaultLeafFrameK = 32
 
 var leafGenerationPackRIDStartScanner = nextRewriteRIDStartFromSet
+var beforeLeafGenerationPackAttemptFn func() error
 var makeLeafGenerationPackStagingDirFn = os.MkdirTemp
 var removeLeafGenerationPackStagingDirFn = func(path string) error {
 	return removePersistentTree(filepath.Dir(path), path, durabilitycut.ResourceOuterLeaf)
@@ -372,6 +373,11 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 	for attempt := 1; attempt <= maxCopyAttempts; attempt++ {
 		stats.CopyAttempts++
 		attemptStarted := time.Now()
+		if beforeLeafGenerationPackAttemptFn != nil {
+			if err := beforeLeafGenerationPackAttemptFn(); err != nil {
+				return stats, err
+			}
+		}
 		var stagingDir string
 		writer := newRewriteWriter(layout.valueVLogDir, 0, 0, 0, db.valueLogIdentityPins)
 		writer.cipher = db.frameCipher

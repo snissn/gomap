@@ -2802,8 +2802,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	registerStarted := time.Now()
 	if len(createdSegments) > 0 {
-		// Registration belongs to publish: staged files are invisible to Refresh
-		// until exact revalidation has succeeded under writeMu.
+		// Registration belongs to publish: staged/direct-dest files stay hidden
+		// from Refresh until exact revalidation has succeeded under writeMu.
+		authority.unhideDirectDestinationSegments()
 		for _, seg := range createdSegments {
 			if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {
 				return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: register rewritten leaf segment %d: %w", seg.fileID, err))

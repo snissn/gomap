@@ -1711,6 +1711,7 @@ type Manager struct {
 	// writers that share an encoded lane can remain current simultaneously.
 	currentWritableByLane     map[uint32]uint32
 	multiCurrentWritableLanes map[uint32]bool
+	hiddenUnpublished         map[uint32]int
 
 	refreshScans atomic.Uint64
 
@@ -2497,6 +2498,38 @@ func (m *Manager) RefreshScanCount() uint64 {
 	return m.refreshScans.Load()
 }
 
+// HideUnpublishedSegment marks fileID as an in-flight unpublished segment so
+// directory scans in Refresh skip it until it is explicitly registered or
+// unlinked. Calls are reference-counted per fileID.
+func (m *Manager) HideUnpublishedSegment(fileID uint32) {
+	if m == nil || fileID == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.hiddenUnpublished == nil {
+		m.hiddenUnpublished = make(map[uint32]int)
+	}
+	m.hiddenUnpublished[fileID]++
+	m.mu.Unlock()
+}
+
+// UnhideUnpublishedSegment releases one hidden mark placed by
+// HideUnpublishedSegment.
+func (m *Manager) UnhideUnpublishedSegment(fileID uint32) {
+	if m == nil || fileID == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.hiddenUnpublished != nil {
+		if count := m.hiddenUnpublished[fileID]; count <= 1 {
+			delete(m.hiddenUnpublished, fileID)
+		} else {
+			m.hiddenUnpublished[fileID] = count - 1
+		}
+	}
+	m.mu.Unlock()
+}
+
 // Refresh scans the directory, registers any new segments, and reconciles
 // unpinned non-zombie segment observations whose identities are already retired
 // in the shared pin registry.
@@ -2552,6 +2585,9 @@ func (m *Manager) refreshDiscover() error {
 			}
 		}
 		for _, seg := range segments {
+			if m.hiddenUnpublished != nil && m.hiddenUnpublished[seg.id] > 0 {
+				continue
+			}
 			if existing := m.files[seg.id]; existing != nil && existing.IsZombie.Load() && filepath.Clean(existing.Path) == filepath.Clean(seg.path) {
 				// Retirement owns this entry until deletion (including any retry)
 				// completes. Its handle may already be closed before unlink, so

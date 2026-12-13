@@ -1,4 +1,4 @@
-//go:build windows || darwin || freebsd || netbsd || openbsd
+//go:build windows
 
 package db
 

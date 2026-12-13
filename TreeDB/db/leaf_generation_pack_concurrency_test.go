@@ -55,6 +55,9 @@ func TestLeafGenerationPack_CopyAllowsConcurrentSetAndSetSync(t *testing.T) {
 
 	copyPaused := make(chan struct{})
 	releaseCopy := make(chan struct{})
+	var releaseCopyOnce sync.Once
+	releaseCopyFn := func() { releaseCopyOnce.Do(func() { close(releaseCopy) }) }
+	defer releaseCopyFn()
 	var paused atomic.Bool
 	var stagedFileIDs []uint32
 	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
@@ -116,7 +119,7 @@ func TestLeafGenerationPack_CopyAllowsConcurrentSetAndSetSync(t *testing.T) {
 		t.Fatal("SetSync blocked behind pack copy")
 	}
 
-	close(releaseCopy)
+	releaseCopyFn()
 	select {
 	case result := <-packDone:
 		if result.err != nil {
@@ -152,6 +155,9 @@ func TestLeafGenerationPack_ChangedOverlappingRootDiscardsCopyAndRetries(t *test
 
 	copyPaused := make(chan struct{})
 	releaseCopy := make(chan struct{})
+	var releaseCopyOnce sync.Once
+	releaseCopyFn := func() { releaseCopyOnce.Do(func() { close(releaseCopy) }) }
+	defer releaseCopyFn()
 	var paused atomic.Bool
 	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
 		if event.Phase == leafGenerationPackCopyComplete && paused.CompareAndSwap(false, true) {
@@ -180,7 +186,7 @@ func TestLeafGenerationPack_ChangedOverlappingRootDiscardsCopyAndRetries(t *test
 	if err := db.SetSync(overlapKey, overlapValue); err != nil {
 		t.Fatalf("SetSync overlapping key: %v", err)
 	}
-	close(releaseCopy)
+	releaseCopyFn()
 
 	select {
 	case result := <-packDone:
@@ -297,6 +303,9 @@ func TestLeafGenerationPack_SourcePinnedUntilPublishThenGCReadable(t *testing.T)
 
 	copyPaused := make(chan struct{})
 	releaseCopy := make(chan struct{})
+	var releaseCopyOnce sync.Once
+	releaseCopyFn := func() { releaseCopyOnce.Do(func() { close(releaseCopy) }) }
+	defer releaseCopyFn()
 	var paused atomic.Bool
 	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
 		if event.Phase == leafGenerationPackCopyComplete && paused.CompareAndSwap(false, true) {
@@ -317,7 +326,7 @@ func TestLeafGenerationPack_SourcePinnedUntilPublishThenGCReadable(t *testing.T)
 	}()
 	waitLeafGenerationPackTestSignal(t, copyPaused, "source pin copy pause")
 	if _, err := os.Stat(candidate.sourcePath); err != nil {
-		close(releaseCopy)
+		releaseCopyFn()
 		t.Fatalf("source segment disappeared before publish: %v", err)
 	}
 
@@ -331,15 +340,15 @@ func TestLeafGenerationPack_SourcePinnedUntilPublishThenGCReadable(t *testing.T)
 	}()
 	select {
 	case result := <-gcDone:
-		close(releaseCopy)
+		releaseCopyFn()
 		t.Fatalf("GC completed before pack publish: %v", result.err)
 	case <-time.After(100 * time.Millisecond):
 	}
 	if _, err := os.Stat(candidate.sourcePath); err != nil {
-		close(releaseCopy)
+		releaseCopyFn()
 		t.Fatalf("GC removed source segment before publish: %v", err)
 	}
-	close(releaseCopy)
+	releaseCopyFn()
 	select {
 	case err := <-packDone:
 		if err != nil {
@@ -381,6 +390,9 @@ func TestLeafGenerationPack_CloseWaitsForCopyTeardown(t *testing.T) {
 
 	copyPaused := make(chan struct{})
 	releaseCopy := make(chan struct{})
+	var releaseCopyOnce sync.Once
+	releaseCopyFn := func() { releaseCopyOnce.Do(func() { close(releaseCopy) }) }
+	defer releaseCopyFn()
 	var paused atomic.Bool
 	unregister := registerLeafGenerationPackCopyHook(func(event leafGenerationPackCopyEvent) {
 		if event.Phase == leafGenerationPackCopyComplete && paused.CompareAndSwap(false, true) {
@@ -407,7 +419,7 @@ func TestLeafGenerationPack_CloseWaitsForCopyTeardown(t *testing.T) {
 		t.Fatalf("Close returned before copy released: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(releaseCopy)
+	releaseCopyFn()
 	select {
 	case err := <-packDone:
 		if err != nil && !errors.Is(err, ErrClosed) {

@@ -310,15 +310,18 @@ func TestLeafGenerationPackTransitionRejectsUnownedHandoffEdges(t *testing.T) {
 					return leafLog.rotateLeaf()
 				}
 			})
-			originalStaging := makeLeafGenerationPackStagingDirFn
+			originalBeforeAttempt := beforeLeafGenerationPackAttemptFn
 			if interval == "copy_generation" {
-				makeLeafGenerationPackStagingDirFn = func(dir, prefix string) (string, error) {
+				beforeLeafGenerationPackAttemptFn = func() error {
 					if err := publishGeneration(); err != nil {
-						return "", err
+						return err
 					}
-					return originalStaging(dir, prefix)
+					if originalBeforeAttempt != nil {
+						return originalBeforeAttempt()
+					}
+					return nil
 				}
-				defer func() { makeLeafGenerationPackStagingDirFn = originalStaging }()
+				defer func() { beforeLeafGenerationPackAttemptFn = originalBeforeAttempt }()
 			}
 			before := d.AcquireSnapshot()
 			if before == nil {
