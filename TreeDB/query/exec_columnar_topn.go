@@ -728,6 +728,16 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		return nil, nil
 	}
 
+	// Copy surviving winners into a compact slice and release the merged heap
+	// backing array + per-worker heaps so OFFSET-discarded keys/IDs become
+	// immediately GC-eligible before Phase 2 budgeting and fetching.
+	surviving := make([]colLateTopNEntry, len(winners))
+	copy(surviving, winners)
+	clear(merged.entries)
+	merged.entries = nil
+	winners = surviving
+	workerHeaps = nil
+
 	// Phase 2: Group winning (Generation, PartID, rowIdx) coordinates by part
 	// and fetch ONLY the remaining output columns for those specific rows.
 	type partKey struct {
@@ -781,8 +791,6 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	if maxMem > 0 && winnersMem > maxMem {
 		return nil, ErrMemoryLimitExceeded
 	}
-	// Release per-worker heaps now that winners are materialized.
-	workerHeaps = nil
 
 	var fetchedBatches []collections.ColumnarPartRowBatch
 	var fetchBytes int64
