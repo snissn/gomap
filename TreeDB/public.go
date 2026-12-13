@@ -1178,6 +1178,9 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	cached.SetDictStore(dictStore)
 	backend.SetValueLogDictSampleCollector(cached.CollectValueLogDictSamples)
 	cached.SetTemplateStore(templateStore)
+	if !nativeSemanticOwner && !backendOnly {
+		cached.EnablePublicMVCCAdmissionTracking()
+	}
 	out := &DB{ownedCloseGuard: backend.OwnedCallbackCloseGuard(), txnOwner: txnOwner, cached: cached, backend: backend, writePath: writePath, commandWALCached: opts.CommandWAL, publicBatchWriteSyncPhaseEnabled: opts.CommandWAL && opts.PublicBatchWriteSyncPhaseStats, notifyError: opts.NotifyError, resolvedProfile: Profile(opts.ResolvedProfile), deprecatedProfileAlias: Profile(opts.DeprecatedProfileAlias), durabilityMode: computeDurabilityMode(opts), valueLogReadIntegrity: valueLogReadIntegrityLabel(opts), dir: rootDir}
 	backend.SetPostValueLogGCHook(func() error {
 		return cached.ReconcileRetiredValueLogReader()
@@ -3251,6 +3254,9 @@ func (db *DB) NewMVCCAdmission() *mvccadmission.Capability {
 		return nil
 	}
 	defer db.lifecycleMu.RUnlock()
+	if db.cached != nil {
+		db.cached.ActivateMVCCAdmission()
+	}
 	return db.backend.NewMVCCAdmission()
 }
 func (db *DB) SetPointWithMVCCInput(key, value []byte, sync bool, input mvccadmission.Input) error {

@@ -3127,6 +3127,9 @@ func (db *DB) valueLogThresholdForKey(key []byte) int {
 	if db == nil {
 		return page.DefaultInlineThreshold
 	}
+	if len(db.valueLogDomainThresholds) == 0 {
+		return db.valueLogThreshold
+	}
 	return backenddb.ResolveInlineThresholdForKey(db.valueLogThreshold, key, db.valueLogDomainThresholds)
 }
 
@@ -8926,8 +8929,10 @@ func (db *DB) advanceValueLogWriterPastObservedSeq(l *lane, observedMaxSeq int) 
 }
 
 func hashKey(key []byte) uint64 {
-	if prefix, ok := mvcckey.VersionAffinityPrefix(key); ok {
-		key = prefix
+	if len(key) >= 9 && key[0] == 0x00 {
+		if prefix, ok := mvcckey.VersionAffinityPrefix(key); ok {
+			key = prefix
+		}
 	}
 	return xxhash.Sum64(key)
 }
@@ -8946,8 +8951,10 @@ func (db *DB) shardIndexAndKeyHash(key []byte) (shardIdx int, keyHash uint64, ha
 	if len(db.mutableShards) <= 1 {
 		return 0, 0, false
 	}
-	if prefix, ok := mvcckey.VersionAffinityPrefix(key); ok {
-		return int(xxhash.Sum64(prefix) & db.mutableShardMask), 0, false
+	if len(key) >= 9 && key[0] == 0x00 {
+		if prefix, ok := mvcckey.VersionAffinityPrefix(key); ok {
+			return int(xxhash.Sum64(prefix) & db.mutableShardMask), 0, false
+		}
 	}
 	h := xxhash.Sum64(key)
 	return int(h & db.mutableShardMask), h, true
@@ -9102,6 +9109,16 @@ type foregroundReadObserverHooksRegistrar interface {
 func backendPublicationReady(backend BackendDB) error {
 	if checker, ok := backend.(backendPublicationReadinessChecker); ok {
 		return checker.CheckCommandWALPublishReady()
+	}
+	return nil
+}
+
+func (db *DB) backendPublicationReady() error {
+	if db.backendPubReadyChecker != nil {
+		return db.backendPubReadyChecker.CheckCommandWALPublishReady()
+	}
+	if !db.backendPubReadyCheckerInit {
+		return backendPublicationReady(db.backend)
 	}
 	return nil
 }
@@ -9778,13 +9795,23 @@ type DB struct {
 	cow                          *cowCache
 	writeWaitForCheckpointActive atomic.Int64
 
-	mu          sync.RWMutex
-	flushMu     sync.Mutex
-	writeMu     sync.RWMutex
-	updateLocks keyupdate.Locks
-	statsMu     sync.Mutex // Re-introduce global statsMu for isolation
-	bpMu        sync.Mutex
-	bpCond      *sync.Cond
+	mu                         sync.RWMutex
+	flushMu                    sync.Mutex
+	writeMu                    sync.RWMutex
+	updateLocks                keyupdate.Locks
+	updateGateMu               sync.Mutex
+	activeUpdateCount          atomic.Int64
+	mvccAdmissionFenceMu       sync.Mutex
+	mvccAdmissionTracked       bool
+	mvccAdmissionActive        atomic.Bool
+	mvccAdmissionFenced        atomic.Bool
+	mvccInputCutProvider       mvccInputCutProvider
+	mvccInputCutProviderInit   bool
+	backendPubReadyChecker     backendPublicationReadinessChecker
+	backendPubReadyCheckerInit bool
+	statsMu                    sync.Mutex // Re-introduce global statsMu for isolation
+	bpMu                       sync.Mutex
+	bpCond                     *sync.Cond
 
 	// Commit workers removed; backend commits are synchronous.
 	journalOwner *commitlog.JournalOwner
@@ -11202,13 +11229,14 @@ type keyRange struct {
 }
 
 type memShard struct {
-	mu                         sync.Mutex
-	mem                        memtable.Table
-	rng                        keyRange
-	bytes                      int64
-	hasEntries                 bool
-	stats                      memtableStats
-	appendOnlyDirectValueArena appendOnlyDirectValueArena
+	mu                          sync.Mutex
+	mem                         memtable.Table
+	rng                         keyRange
+	bytes                       int64
+	hasEntries                  bool
+	stats                       memtableStats
+	appendOnlyDirectValueArena  appendOnlyDirectValueArena
+	appendOnlyDirectValueCopier func([]byte) []byte
 }
 
 func (db *DB) noteMutableShardWrittenLocked(shard *memShard) {
@@ -14221,6 +14249,14 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		lanes[1].vlogGenerationClass = vlogGenerationClassWarm
 		lanes[2].vlogGenerationClass = vlogGenerationClassCold
 	}
+	var cutProvider mvccInputCutProvider
+	if p, ok := backend.(mvccInputCutProvider); ok {
+		cutProvider = p
+	}
+	var pubReadyChecker backendPublicationReadinessChecker
+	if c, ok := backend.(backendPublicationReadinessChecker); ok {
+		pubReadyChecker = c
+	}
 	db := &DB{
 		ownedCloseGuard:                            nil,
 		dir:                                        walDir,
@@ -14228,6 +14264,10 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogDir:                                valueLogDir,
 		leafLogDir:                                 leafLogDir,
 		backend:                                    backend,
+		mvccInputCutProvider:                       cutProvider,
+		mvccInputCutProviderInit:                   true,
+		backendPubReadyChecker:                     pubReadyChecker,
+		backendPubReadyCheckerInit:                 true,
 		flushThreshold:                             opts.FlushThreshold,
 		memtableCap:                                memCap,
 		memtableAdaptive:                           adaptive,
@@ -26428,7 +26468,7 @@ func (db *DB) beginDirectWriteWithCOWRefreshWait(waitForActive bool) error {
 			// behind a checkpoint that subsequently poisoned root publication.
 			// Recheck at the actual cached admission boundary while writeMu keeps
 			// the checkpoint cutover from moving underneath this decision.
-			if err := backendPublicationReady(db.backend); err != nil {
+			if err := db.backendPublicationReady(); err != nil {
 				db.writeMu.RUnlock()
 				if preWaitReason != writeWaitReasonNone {
 					db.observeWriteWaitReason(preWaitReason, time.Since(start))
@@ -26478,7 +26518,7 @@ func (db *DB) beginDirectWriteWithFlushMuHeld() error {
 			return backenddb.ErrClosed
 		}
 		if db.writeAdmissionWaitReason() == writeWaitReasonNone {
-			if err := backendPublicationReady(db.backend); err != nil {
+			if err := db.backendPublicationReady(); err != nil {
 				db.writeMu.RUnlock()
 				if preWaitReason != writeWaitReasonNone {
 					db.observeWriteWaitReason(preWaitReason, time.Since(start))
@@ -28353,12 +28393,13 @@ func (db *DB) maybeAssistFlush() {
 	// Adaptive policy: thresholds based on queued backlog bytes.
 	if db.adaptiveBackpressureEnabled() {
 		backlog := db.queueBacklogBytes.Load()
+		if backlog <= 0 {
+			return
+		}
 		// Self-heal stale backlog accounting when the queue is empty.
-		if backlog > 0 {
-			if view := db.memtables.Load(); view == nil || len(view.queue) == 0 {
-				db.queueBacklogBytes.Store(0)
-				return
-			}
+		if view := db.memtables.Load(); view == nil || len(view.queue) == 0 {
+			db.queueBacklogBytes.Store(0)
+			return
 		}
 
 		db.bpMu.Lock()
@@ -28804,6 +28845,188 @@ func (db *DB) Close() error {
 	}
 	return errors.Join(errs...)
 }
+func (db *DB) enterUpdateMode() {
+	db.updateGateMu.Lock()
+	if db.activeUpdateCount.Add(1) == 1 {
+		// Fence against any in-flight point Set/Delete that bypassed
+		// updateLocks while holding writeMu.RLock().
+		db.writeMu.Lock()
+		db.writeMu.Unlock()
+	}
+	db.updateGateMu.Unlock()
+}
+
+func (db *DB) leaveUpdateMode() {
+	db.activeUpdateCount.Add(-1)
+}
+
+func (db *DB) canBypassUpdateLockForInlineSet(key, value []byte) bool {
+	return db != nil &&
+		db.disableJournal &&
+		db.cow == nil &&
+		!db.externalCommandWAL &&
+		db.domainIngressWorkers <= 0 &&
+		!db.debugFlushPointers &&
+		!db.shouldWriteViaValueLogForKeyValue(key, value) &&
+		db.activeUpdateCount.Load() == 0
+}
+
+func (db *DB) canBypassUpdateLockForDelete() bool {
+	return db != nil &&
+		db.disableJournal &&
+		db.cow == nil &&
+		!db.externalCommandWAL &&
+		db.domainIngressWorkers <= 0 &&
+		db.activeUpdateCount.Load() == 0
+}
+
+func memtableSetInlineDirectFast(shard *memShard, key, value []byte, revision page.EntryRevision, keyHash uint64, hasKeyHash bool) {
+	if ao, ok := shard.mem.(*memtable.AppendOnly); ok {
+		if len(value) > 0 {
+			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
+			copy(owned, value)
+			if hasKeyHash {
+				ao.SetEntryBorrowValueWithRevisionHash(key, owned, page.ValuePtr{}, node.FlagInline, revision, keyHash)
+			} else {
+				ao.SetEntryBorrowValueWithRevision(key, owned, page.ValuePtr{}, node.FlagInline, revision)
+			}
+			return
+		}
+		if hasKeyHash {
+			ao.SetEntryWithRevisionHash(key, value, page.ValuePtr{}, node.FlagInline, revision, keyHash)
+		} else {
+			ao.SetEntryWithRevision(key, value, page.ValuePtr{}, node.FlagInline, revision)
+		}
+		return
+	}
+	if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
+		owned := shard.appendOnlyDirectValueArena.alloc(len(value))
+		copy(owned, value)
+		memtableSetDirectBorrowValueWithHash(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
+		return
+	}
+	memtableSetDirectWithHash(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
+}
+
+func (db *DB) setDirectInlineFastNoUpdateLock(key, value []byte, input mvccadmission.Input) (bool, error) {
+	if err := db.beginDirectWrite(); err != nil {
+		return true, err
+	}
+	if db.activeUpdateCount.Load() != 0 {
+		db.writeMu.RUnlock()
+		return false, nil
+	}
+	addBytesForLimit := int64(len(key) + len(value))
+	if maxMemtableBytesPerShard > 0 && addBytesForLimit > maxMemtableBytesPerShard {
+		db.writeMu.RUnlock()
+		return true, ErrMemtableFull
+	}
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	shard := &db.mutableShards[shardIdx]
+
+	admission := db.beginMVCCInputCutForInput(input)
+	shard.mu.Lock()
+	if maxMemtableBytesPerShard > 0 && db.shardExceedsLimit(shard, addBytesForLimit) {
+		shard.mu.Unlock()
+		admission.Abort()
+		db.writeMu.RUnlock()
+		return true, ErrMemtableFull
+	}
+	revision := db.nextEntryRevision()
+	db.conditionalRecordPointWrite(batch.OpPut, key)
+	if input.Present() {
+		admission.Observe(key, input)
+	} else {
+		admission.Refuse()
+	}
+	memtableSetInlineDirectFast(shard, key, value, revision, keyHash, hasKeyHash)
+	shard.rng.add(key)
+	newBytes := shard.mem.Size()
+	delta := newBytes - shard.bytes
+	shard.bytes = newBytes
+	db.noteMutableShardWrittenLocked(shard)
+	db.mutableBytes.Add(delta)
+	admission.Commit()
+	shard.mu.Unlock()
+	db.noteWriteKey(key)
+
+	needRotate := db.mutableBytes.Load() > db.mutableFlushThreshold()
+	db.writeMu.RUnlock()
+
+	if needRotate {
+		if err := db.maybeRotateMemtable(true); err != nil {
+			return true, err
+		}
+	}
+
+	db.noteWrite()
+	db.maybeAssistFlush()
+	return true, nil
+}
+
+func (db *DB) deleteDirectFastNoUpdateLock(key []byte) (bool, error) {
+	if err := db.beginDirectWrite(); err != nil {
+		return true, err
+	}
+	if db.activeUpdateCount.Load() != 0 {
+		db.writeMu.RUnlock()
+		return false, nil
+	}
+	addBytesForLimit := int64(len(key))
+	if maxMemtableBytesPerShard > 0 && addBytesForLimit > maxMemtableBytesPerShard {
+		db.writeMu.RUnlock()
+		return true, ErrMemtableFull
+	}
+	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
+	shard := &db.mutableShards[shardIdx]
+
+	admission := db.beginMVCCInputCut()
+	shard.mu.Lock()
+	if maxMemtableBytesPerShard > 0 && db.shardExceedsLimit(shard, addBytesForLimit) {
+		shard.mu.Unlock()
+		admission.Abort()
+		db.writeMu.RUnlock()
+		return true, ErrMemtableFull
+	}
+	revision := db.nextEntryRevision()
+	db.conditionalRecordPointWrite(batch.OpDelete, key)
+	admission.Refuse()
+	if err := memtableBatchDeleteWithHash(shard.mem, false, key, revision, keyHash, hasKeyHash); err != nil {
+		admission.Commit()
+		shard.mu.Unlock()
+		db.writeMu.RUnlock()
+		db.reportError(fmt.Errorf("cachingdb: WAL apply failed: %w", err))
+		db.walAckMu.Lock()
+		if db.walErr == nil {
+			db.walErr = err
+		}
+		db.walAckMu.Unlock()
+		return true, err
+	}
+	shard.rng.add(key)
+	newBytes := shard.mem.Size()
+	delta := newBytes - shard.bytes
+	shard.bytes = newBytes
+	db.noteMutableShardWrittenLocked(shard)
+	db.mutableBytes.Add(delta)
+	admission.Commit()
+	shard.mu.Unlock()
+	db.noteWriteKey(key)
+
+	needRotate := db.mutableBytes.Load() > db.mutableFlushThreshold()
+	db.writeMu.RUnlock()
+
+	if needRotate {
+		if err := db.maybeRotateMemtable(true); err != nil {
+			return true, err
+		}
+	}
+
+	db.noteWrite()
+	db.maybeAssistFlush()
+	return true, nil
+}
+
 func (db *DB) Set(key, value []byte) error {
 	db.beginForegroundWrite()
 	defer db.endForegroundWrite()
@@ -28813,6 +29036,12 @@ func (db *DB) Set(key, value []byte) error {
 		return db.cowPoint(key, value, true, false)
 	}
 	db.waitForCheckpointForWrite()
+	if db.canBypassUpdateLockForInlineSet(key, value) {
+		handled, err := db.setDirectInlineFastNoUpdateLock(key, value, mvccadmission.Input{})
+		if handled {
+			return err
+		}
+	}
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
 	return db.set(key, value, false)
@@ -28941,6 +29170,8 @@ func (db *DB) update(key []byte, fn backenddb.UpdateFunc, syncWrite bool) error 
 	db.beginForegroundWrite()
 	defer db.endForegroundWrite()
 	db.waitForCheckpointForWrite()
+	db.enterUpdateMode()
+	defer db.leaveUpdateMode()
 
 	for {
 		guard := db.lockUpdateKey(key)
@@ -29101,11 +29332,70 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 		// Pointer-in-memtable mode stores only the key plus packed pointer payload.
 		addBytesForLimit = int64(len(key) + page.ValuePtrSize)
 	}
-	if maxMemtableBytesPerShard > 0 {
-		if addBytesForLimit > maxMemtableBytesPerShard {
+	if maxMemtableBytesPerShard > 0 && addBytesForLimit > maxMemtableBytesPerShard {
+		db.writeMu.RUnlock()
+		return ErrMemtableFull
+	}
+	if !allowPointers && db.disableJournal {
+		if debugPtr && eligible {
+			db.debugPtrEligible.Add(1)
+			if !valueLogEnabled {
+				db.debugPtrDisabled.Add(1)
+			} else {
+				db.debugPtrDenied.Add(1)
+			}
+		}
+		admission := db.beginMVCCInputCutForInput(input)
+		shard.mu.Lock()
+		if maxMemtableBytesPerShard > 0 && db.shardExceedsLimit(shard, addBytesForLimit) {
+			shard.mu.Unlock()
+			admission.Abort()
 			db.writeMu.RUnlock()
 			return ErrMemtableFull
 		}
+		revision := db.nextEntryRevision()
+		db.conditionalRecordPointWrite(batch.OpPut, key)
+		if input.Present() {
+			admission.Observe(key, input)
+		} else {
+			admission.Refuse()
+		}
+		memtableSetInlineDirectFast(shard, key, value, revision, keyHash, hasKeyHash)
+		shard.rng.add(key)
+		newBytes := shard.mem.Size()
+		delta := newBytes - shard.bytes
+		shard.bytes = newBytes
+		db.noteMutableShardWrittenLocked(shard)
+		db.mutableBytes.Add(delta)
+		admission.Commit()
+		shard.mu.Unlock()
+		db.noteWriteKey(key)
+
+		// 3. Check Threshold
+		if db.mutableBytes.Load() > db.mutableFlushThreshold() {
+			needRotate = true
+		}
+		if sync {
+			needSyncBarrier = true
+		}
+		db.writeMu.RUnlock()
+
+		if needRotate {
+			if err := db.maybeRotateMemtable(true); err != nil {
+				return err
+			}
+		}
+		if needSyncBarrier {
+			if err := db.syncBarrierAfterWrite(true); err != nil {
+				return err
+			}
+		}
+
+		db.noteWrite()
+		db.maybeAssistFlush()
+		return nil
+	}
+	if maxMemtableBytesPerShard > 0 {
 		shard.mu.Lock()
 		exceedsLimit := db.shardExceedsLimit(shard, addBytesForLimit)
 		shard.mu.Unlock()
@@ -29190,19 +29480,17 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 
 	db.conditionalRecordPointWrite(batch.OpPut, key)
 
-	admission := db.beginMVCCInputCut()
-	admission.Observe(key, input)
+	admission := db.beginMVCCInputCutForInput(input)
+	if input.Present() {
+		admission.Observe(key, input)
+	} else {
+		admission.Refuse()
+	}
 	shard.mu.Lock()
 	if usePointer {
 		memtableSetDirectWithHash(shard.mem, key, nil, ptr, node.FlagPointer, revision, keyHash, hasKeyHash)
 	} else {
-		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
-			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
-			copy(owned, value)
-			memtableSetDirectBorrowValueWithHash(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
-		} else {
-			memtableSetDirectWithHash(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
-		}
+		memtableSetInlineDirectFast(shard, key, value, revision, keyHash, hasKeyHash)
 	}
 	shard.rng.add(key)
 	newBytes := shard.mem.Size()
@@ -29409,19 +29697,17 @@ func (db *DB) setDirectAfterCommandWALAppendCore(key, value []byte, input mvccad
 
 	db.conditionalRecordPointWrite(batch.OpPut, key)
 
-	admission := db.beginMVCCInputCut()
-	admission.Observe(key, input)
+	admission := db.beginMVCCInputCutForInput(input)
+	if input.Present() {
+		admission.Observe(key, input)
+	} else {
+		admission.Refuse()
+	}
 	shard.mu.Lock()
 	if usePointer {
 		memtableSetDirectWithHash(shard.mem, key, nil, ptr, node.FlagPointer, revision, keyHash, hasKeyHash)
 	} else {
-		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
-			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
-			copy(owned, value)
-			memtableSetDirectBorrowValueWithHash(shard.mem, key, owned, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
-		} else {
-			memtableSetDirectWithHash(shard.mem, key, value, page.ValuePtr{}, node.FlagInline, revision, keyHash, hasKeyHash)
-		}
+		memtableSetInlineDirectFast(shard, key, value, revision, keyHash, hasKeyHash)
 	}
 	shard.rng.add(key)
 	newBytes := shard.mem.Size()
@@ -29460,6 +29746,12 @@ func (db *DB) Delete(key []byte) error {
 		return db.cowPoint(key, nil, false, false)
 	}
 	db.waitForCheckpointForWrite()
+	if db.canBypassUpdateLockForDelete() {
+		handled, err := db.deleteDirectFastNoUpdateLock(key)
+		if handled {
+			return err
+		}
+	}
 	guard := db.lockUpdateKey(key)
 	defer guard.Unlock()
 	return db.delete(key, false)
@@ -30428,13 +30720,78 @@ func (db *DB) deleteDirect(key []byte, sync bool) error {
 
 	shardIdx, keyHash, hasKeyHash := db.shardIndexAndKeyHash(key)
 	shard := &db.mutableShards[shardIdx]
-	shard.mu.Lock()
-	if db.shardExceedsLimit(shard, int64(len(key))) {
-		shard.mu.Unlock()
+	addBytesForLimit := int64(len(key))
+	if maxMemtableBytesPerShard > 0 && addBytesForLimit > maxMemtableBytesPerShard {
 		db.writeMu.RUnlock()
 		return ErrMemtableFull
 	}
-	shard.mu.Unlock()
+	if db.disableJournal {
+		admission := db.beginMVCCInputCut()
+		shard.mu.Lock()
+		if maxMemtableBytesPerShard > 0 && db.shardExceedsLimit(shard, addBytesForLimit) {
+			shard.mu.Unlock()
+			admission.Abort()
+			db.writeMu.RUnlock()
+			return ErrMemtableFull
+		}
+		revision := db.nextEntryRevision()
+		db.conditionalRecordPointWrite(batch.OpDelete, key)
+		admission.Refuse()
+		if err := memtableBatchDeleteWithHash(shard.mem, false, key, revision, keyHash, hasKeyHash); err != nil {
+			admission.Commit()
+			shard.mu.Unlock()
+			db.writeMu.RUnlock()
+			db.reportError(fmt.Errorf("cachingdb: WAL apply failed: %w", err))
+			db.walAckMu.Lock()
+			if db.walErr == nil {
+				db.walErr = err
+			}
+			db.walAckMu.Unlock()
+			return err
+		}
+		shard.rng.add(key)
+		newBytes := shard.mem.Size()
+		delta := newBytes - shard.bytes
+		shard.bytes = newBytes
+		db.noteMutableShardWrittenLocked(shard)
+		db.mutableBytes.Add(delta)
+		admission.Commit()
+		shard.mu.Unlock()
+		db.noteWriteKey(key)
+
+		// 3. Threshold
+		if db.mutableBytes.Load() > db.mutableFlushThreshold() {
+			needRotate = true
+		}
+		if sync {
+			needSyncBarrier = true
+		}
+		db.writeMu.RUnlock()
+
+		if needRotate {
+			if err := db.maybeRotateMemtable(true); err != nil {
+				return err
+			}
+		}
+		if needSyncBarrier {
+			if err := db.syncBarrierAfterWrite(true); err != nil {
+				return err
+			}
+		}
+
+		db.noteWrite()
+		db.maybeAssistFlush()
+		return nil
+	}
+	if maxMemtableBytesPerShard > 0 {
+		shard.mu.Lock()
+		if db.shardExceedsLimit(shard, addBytesForLimit) {
+			shard.mu.Unlock()
+			db.writeMu.RUnlock()
+			return ErrMemtableFull
+		}
+		shard.mu.Unlock()
+	}
 
 	revision := db.nextEntryRevision()
 	if !db.disableJournal {
@@ -38744,6 +39101,16 @@ func (b *Batch) canApplySmallSelectedSortedShard(shardCounts []int, allowBatchAr
 	if b == nil || b.db == nil || !b.streamEligible || len(b.entries) == 0 || len(b.entries) > batchSelectedSortedShardMaxEntries {
 		return false
 	}
+	activeShards := 0
+	for _, count := range shardCounts {
+		if count > 0 {
+			activeShards++
+			if activeShards > 2 {
+				// Avoid O(Shards * N) repeated scanning across many shards.
+				return false
+			}
+		}
+	}
 	for i, count := range shardCounts {
 		if count <= 0 {
 			continue
@@ -38787,12 +39154,37 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 	if !b.canApplySmallSelectedSortedShard(shardCounts, allowBatchArenaBorrow, allowStableViewValueBorrow) {
 		return false, nil
 	}
+	var firstStack [batchParallelStackShardCap][]byte
+	var lastStack [batchParallelStackShardCap][]byte
+	var shardFirst, shardLast [][]byte
+	if len(shardCounts) <= len(firstStack) {
+		shardFirst = firstStack[:len(shardCounts)]
+		shardLast = lastStack[:len(shardCounts)]
+	} else {
+		shardFirst = make([][]byte, len(shardCounts))
+		shardLast = make([][]byte, len(shardCounts))
+	}
+	// Compute per-shard first and last keys in a single O(N) pass.
+	for idx := range b.entries {
+		if idx >= len(shardIdxs) {
+			break
+		}
+		s := shardIdxs[idx]
+		if s < 0 || s >= len(shardFirst) {
+			continue
+		}
+		key := b.entries[idx].Key
+		if shardFirst[s] == nil {
+			shardFirst[s] = key
+		}
+		shardLast[s] = key
+	}
 	const storeInlinePtrValues = false
 	for i, count := range shardCounts {
 		if count <= 0 {
 			continue
 		}
-		first, last := batchShardFirstLast(b.entries, shardIdxs, i)
+		first, last := shardFirst[i], shardLast[i]
 		if first == nil {
 			continue
 		}
@@ -38830,8 +39222,7 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 					return true, failMemtableApply(shard, err)
 				}
 			} else {
-				applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, i, count, first, b.appendOnlyDirectValueCopierForShard(shard), storeInlinePtrValues, nil)
-				b.valueCopyShard = nil
+				applier.ApplyCopySelectedSortedBatchWithValueCopierTrusted(b.entries, shardIdxs, i, count, first, shard.appendOnlyDirectValueCopierFn(), storeInlinePtrValues, nil)
 			}
 		} else {
 			applier, ok := shard.mem.(memtable.CopySelectedSortedBatchApplier)
@@ -40996,17 +41387,11 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		b.stableViewValueLeaseChunks = nil
 		stableViewValueLeaseFinalized = true
 	}
-	failMemtableApply := func(shard *memShard, err error) error {
+	failMemtableApplyAfterUnlock := func(err error) error {
 		// Partial apply still changes the physical source, including a failed batch.
 		admission.Refuse()
 		admission.Commit()
-		// Account it before releasing the shard/public publication authority.
-		newBytes := shard.mem.Size()
-		b.db.noteMutableShardWrittenLocked(shard)
-		b.db.mutableBytes.Add(newBytes - shard.bytes)
-		shard.bytes = newBytes
 		finalizeStableViewValueLease()
-		shard.mu.Unlock()
 		unlockWriteMu()
 		if err == nil {
 			return nil
@@ -41022,6 +41407,15 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			b.db.reportError(fmt.Errorf("cachingdb: post-command-wal batch apply failed: %w", err))
 		}
 		return err
+	}
+	failMemtableApply := func(shard *memShard, err error) error {
+		// Account partial apply before releasing the shard/public publication authority.
+		newBytes := shard.mem.Size()
+		b.db.noteMutableShardWrittenLocked(shard)
+		b.db.mutableBytes.Add(newBytes - shard.bytes)
+		shard.bytes = newBytes
+		shard.mu.Unlock()
+		return failMemtableApplyAfterUnlock(err)
 	}
 
 	if b.db.cow != nil && len(b.entries) == 0 && b.db.disableJournal && !b.hasViewOps && len(b.stableViewValueLeaseChunks) == 0 {
@@ -41086,53 +41480,72 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 	zeroInlineWALBatch := !b.db.disableJournal
 	zeroInlineValueLen := -1
 	var zeroInlineValueRef []byte
-	for i := range b.entries {
-		op := &b.entries[i]
-		if op.Type != batch.OpDelete {
-			allDeletes = false
-		}
-		if zeroInlineWALBatch {
-			if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
-				zeroInlineWALBatch = false
-			} else {
-				if zeroInlineValueLen < 0 {
-					zeroInlineValueLen = len(op.Value)
-				} else if zeroInlineValueLen != len(op.Value) {
+	maxPutValLen := -1
+	allLegacyRevisions := true
+	if b.db.cow == nil && b.db.disableJournal {
+		allDeletes, allFullKeyHashes, maxPutValLen, allLegacyRevisions = b.classifyBatchEntriesParallel(
+			shardCount,
+			shardIdxs,
+			shardHashes,
+			shardCounts,
+			shardAdds,
+		)
+	} else {
+		for i := range b.entries {
+			op := &b.entries[i]
+			if op.Type != batch.OpDelete {
+				allDeletes = false
+			}
+			if op.Type == batch.OpDeleteRange || op.Revision != page.LegacyEntryRevision {
+				allLegacyRevisions = false
+			}
+			if zeroInlineWALBatch {
+				if op.Type != batch.OpPut || op.IsPtr || len(op.Value) == 0 {
 					zeroInlineWALBatch = false
-				}
-				if zeroInlineWALBatch {
-					if sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
-						// Same immutable value buffer as the first zero value in this batch.
-					} else if allZeroBytes(op.Value) {
-						zeroInlineValueRef = op.Value
-					} else {
+				} else {
+					if zeroInlineValueLen < 0 {
+						zeroInlineValueLen = len(op.Value)
+					} else if zeroInlineValueLen != len(op.Value) {
 						zeroInlineWALBatch = false
+					}
+					if zeroInlineWALBatch {
+						if sameNonEmptyBytesData(op.Value, zeroInlineValueRef) {
+							// Same immutable value buffer as the first zero value in this batch.
+						} else if allZeroBytes(op.Value) {
+							zeroInlineValueRef = op.Value
+						} else {
+							zeroInlineWALBatch = false
+						}
 					}
 				}
 			}
-		}
-		idx := shardIdxs[i]
-		if b.db.cow == nil {
-			var (
-				h       uint64
-				hasHash bool
-			)
-			idx, h, hasHash = b.db.shardIndexAndKeyHash(op.Key)
-			shardIdxs[i] = idx
-			if shardHashes != nil {
-				if hasHash {
-					shardHashes[i] = h
-				} else {
-					allFullKeyHashes = false
+			idx := shardIdxs[i]
+			if b.db.cow == nil {
+				var (
+					h       uint64
+					hasHash bool
+				)
+				idx, h, hasHash = b.db.shardIndexAndKeyHash(op.Key)
+				shardIdxs[i] = idx
+				if shardHashes != nil {
+					if hasHash {
+						shardHashes[i] = h
+					} else {
+						allFullKeyHashes = false
+					}
+				}
+				shardCounts[idx]++
+			}
+			add := int64(len(op.Key))
+			if op.Type == batch.OpPut {
+				valLen := len(op.Value)
+				add += int64(valLen)
+				if valLen > maxPutValLen {
+					maxPutValLen = valLen
 				}
 			}
-			shardCounts[idx]++
+			shardAdds[idx] += add
 		}
-		add := int64(len(op.Key))
-		if op.Type == batch.OpPut {
-			add += int64(len(op.Value))
-		}
-		shardAdds[idx] += add
 	}
 	var retainMainMems []memtable.Table
 	if b.db.cow == nil {
@@ -41238,12 +41651,18 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		eligibleIdxs = eligibleIdxs[:0]
 		b.eligibleIdxs = eligibleIdxs
 		if valueLogEnabled || debugPtr {
-			for i := range b.entries {
-				op := &b.entries[i]
-				if op.Type != batch.OpPut || !b.db.shouldWriteViaValueLogForKeyValue(op.Key, op.Value) {
-					continue
+			skipValueLogScan := !b.db.forceValueLogPointers &&
+				len(b.db.valueLogDomainThresholds) == 0 &&
+				b.db.valueLogThreshold >= 0 &&
+				maxPutValLen <= b.db.valueLogThreshold
+			if !skipValueLogScan {
+				for i := range b.entries {
+					op := &b.entries[i]
+					if op.Type != batch.OpPut || !b.db.shouldWriteViaValueLogForKeyValue(op.Key, op.Value) {
+						continue
+					}
+					eligibleIdxs = append(eligibleIdxs, i)
 				}
-				eligibleIdxs = append(eligibleIdxs, i)
 			}
 		}
 		eligibleCountTotal = len(eligibleIdxs)
@@ -41434,7 +41853,12 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		}
 	}
 
-	_, hasLegacyRevisions := b.db.prepareEntryRevisionAssignment(b.entries)
+	var hasLegacyRevisions bool
+	if b.db.cow == nil && b.db.disableJournal && allLegacyRevisions && !b.commandWALPreparedRevision {
+		hasLegacyRevisions = len(b.entries) > 0
+	} else {
+		_, hasLegacyRevisions = b.db.prepareEntryRevisionAssignment(b.entries)
+	}
 	if b.db.disableJournal && hasLegacyRevisions && !b.commandWALPreparedRevision {
 		assignLegacyPointEntryRevisions(b.entries, b.db.nextEntryRevision())
 	}
@@ -41564,63 +41988,15 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			shardIdxSets[idx] = append(shardIdxSets[idx], i)
 		}
 
-		// 3. Memtable Update (delete-only fast path)
-		for i := range shardIdxSets {
-			idxs := shardIdxSets[i]
-			if len(idxs) == 0 {
-				continue
-			}
-			shard := &b.db.mutableShards[i]
-			shard.mu.Lock()
-			reserveMemtableEntries(b.db, shard.mem, len(idxs))
-			useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
-			useSteal = allowBatchArenaBorrow && useSteal
-			if stealSuppressedDeferred && allowBatchArenaBorrow {
-				batchArenaStealSuppressedDeferredTotal.Add(1)
-				batchArenaStealSuppressedDeferredEntriesTotal.Add(uint64(len(idxs)))
-			}
-			if useSteal && cachedBatchWriteNeedsBatchArenaRetention(shard.mem) {
-				retainMainMems = appendUniqueMemtable(retainMainMems, shard.mem)
-			}
-			if b.streamEligible {
-				first := b.entries[idxs[0]].Key
-				last := first
-				for _, entryIdx := range idxs {
-					key := b.entries[entryIdx].Key
-					last = key
-					var keyHash uint64
-					if allFullKeyHashes {
-						keyHash = shardHashes[entryIdx]
-					}
-					if err := memtableBatchDeleteWithHash(shard.mem, useSteal, key, b.entries[entryIdx].Revision, keyHash, allFullKeyHashes); err != nil {
-						return failMemtableApply(shard, err)
-					}
-				}
-				shard.rng.add(first)
-				if len(idxs) > 1 {
-					shard.rng.add(last)
-				}
-				b.db.noteWriteSortedRun(first, last, len(idxs))
-			} else {
-				for _, entryIdx := range idxs {
-					key := b.entries[entryIdx].Key
-					var keyHash uint64
-					if allFullKeyHashes {
-						keyHash = shardHashes[entryIdx]
-					}
-					if err := memtableBatchDeleteWithHash(shard.mem, useSteal, key, b.entries[entryIdx].Revision, keyHash, allFullKeyHashes); err != nil {
-						return failMemtableApply(shard, err)
-					}
-					shard.rng.add(key)
-					b.db.noteWriteKey(key)
-				}
-			}
-			newBytes := shard.mem.Size()
-			delta := newBytes - shard.bytes
-			shard.bytes = newBytes
-			b.db.noteMutableShardWrittenLocked(shard)
-			b.db.mutableBytes.Add(delta)
-			shard.mu.Unlock()
+		// 3. Memtable Update (delete-only fast path, parallel across active shards when large)
+		if err := b.applyShardDeleteIdxSets(
+			shardIdxSets,
+			shardHashes,
+			allFullKeyHashes,
+			allowBatchArenaBorrow,
+			&retainMainMems,
+		); err != nil {
+			return failMemtableApplyAfterUnlock(err)
 		}
 	} else {
 		appliedSmallSorted, err := b.tryApplySmallSelectedSortedShard(
@@ -41688,149 +42064,29 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 						shardEntryHashes[i] = hashes
 					}
 				}
-			}
-			for i, op := range b.entries {
-				idx := shardIdxs[i]
-				shardEntries[idx] = append(shardEntries[idx], op)
-				if useEntryHashes {
+				for i := range b.entries {
+					idx := shardIdxs[i]
+					shardEntries[idx] = append(shardEntries[idx], b.entries[i])
 					shardEntryHashes[idx] = append(shardEntryHashes[idx], shardHashes[i])
+				}
+			} else {
+				for i := range b.entries {
+					idx := shardIdxs[i]
+					shardEntries[idx] = append(shardEntries[idx], b.entries[i])
 				}
 			}
 
-			// 3. Memtable Update
-			for i := range shardEntries {
-				entries := shardEntries[i]
-				if len(entries) == 0 {
-					continue
-				}
-				shard := &b.db.mutableShards[i]
-				shard.mu.Lock()
-				reserveMemtableEntries(b.db, shard.mem, len(entries))
-				useStream := b.streamEligible
-				useSteal, stealSuppressedDeferred := cachedBatchWriteUseSteal(b.db, shard.mem)
-				useSteal = allowBatchArenaBorrow && useSteal
-				if stealSuppressedDeferred && allowBatchArenaBorrow {
-					batchArenaStealSuppressedDeferredTotal.Add(1)
-					batchArenaStealSuppressedDeferredEntriesTotal.Add(uint64(len(entries)))
-				}
-				if useSteal && cachedBatchWriteNeedsBatchArenaRetention(shard.mem) {
-					retainMainMems = appendUniqueMemtable(retainMainMems, shard.mem)
-				}
-				const storeInlinePtrValues = false
-				appliedSortedRun := false
-				if useStream {
-					if useSteal {
-						if applier, ok := shard.mem.(memtable.TrustedSortedBatchApplier); ok {
-							applier.ApplyStealSortedBatchTrusted(entries, nil)
-						} else if applier, ok := shard.mem.(memtable.SortedBatchApplier); ok {
-							applier.ApplyStealSortedBatch(entries, nil)
-						} else {
-							for _, op := range entries {
-								if op.Type == batch.OpDelete {
-									if err := memtableBatchDelete(shard.mem, true, op.Key, op.Revision); err != nil {
-										return failMemtableApply(shard, err)
-									}
-								} else {
-									memtableBatchSet(shard.mem, true, allowBatchArenaBorrow, storeInlinePtrValues, op)
-								}
-							}
-						}
-						appliedSortedRun = true
-					} else {
-						if allowStableViewValueBorrow {
-							if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
-								if borrowed := applier.ApplyCopySortedBatchTrusted(entries, true, storeInlinePtrValues, nil); borrowed {
-									retainStableViewValueMems = appendUniqueMemtable(retainStableViewValueMems, shard.mem)
-								}
-								appliedSortedRun = true
-							}
-						}
-						if !appliedSortedRun && !allowBatchArenaBorrow {
-							if applier, ok := shard.mem.(memtable.CopySortedBatchValueCopier); ok {
-								applier.ApplyCopySortedBatchWithValueCopierTrusted(entries, b.appendOnlyDirectValueCopierForShard(shard), storeInlinePtrValues, nil)
-								b.valueCopyShard = nil
-								appliedSortedRun = true
-							}
-						}
-						if !appliedSortedRun {
-							if applier, ok := shard.mem.(memtable.CopySortedBatchApplier); ok {
-								if borrowed := applier.ApplyCopySortedBatchTrusted(entries, allowBatchArenaBorrow, storeInlinePtrValues, nil); borrowed {
-									retainMainMems = appendUniqueMemtable(retainMainMems, shard.mem)
-								}
-								appliedSortedRun = true
-							}
-						}
-					}
-				}
-				if !appliedSortedRun {
-					var entryHashes []uint64
-					if useEntryHashes {
-						entryHashes = shardEntryHashes[i]
-					}
-					for opIdx, op := range entries {
-						var keyHash uint64
-						hasHash := useEntryHashes && opIdx < len(entryHashes)
-						if hasHash {
-							keyHash = entryHashes[opIdx]
-						}
-						if op.Type == batch.OpDelete {
-							if err := memtableBatchDeleteWithHash(shard.mem, useSteal, op.Key, op.Revision, keyHash, hasHash); err != nil {
-								return failMemtableApply(shard, err)
-							}
-						} else {
-							borrowedMainArena := false
-							borrowedStableViewValue := false
-							allowValueBorrow := allowBatchArenaBorrow
-							if !allowValueBorrow && allowStableViewValueBorrow && !useSteal {
-								allowValueBorrow = true
-								if _, ok := shard.mem.(memtable.ValueBorrower); ok {
-									if op.IsPtr {
-										borrowedStableViewValue = storeInlinePtrValues && len(op.Value) > 0
-									} else {
-										borrowedStableViewValue = len(op.Value) > 0
-									}
-								}
-							}
-							if allowBatchArenaBorrow && !useSteal {
-								if _, ok := shard.mem.(memtable.ValueBorrower); ok {
-									if op.IsPtr {
-										borrowedMainArena = storeInlinePtrValues && len(op.Value) > 0
-									} else {
-										borrowedMainArena = len(op.Value) > 0
-									}
-								}
-							}
-							memtableBatchSetWithHash(shard.mem, useSteal, allowValueBorrow, storeInlinePtrValues, op, keyHash, hasHash)
-							if borrowedMainArena {
-								retainMainMems = appendUniqueMemtable(retainMainMems, shard.mem)
-							}
-							if borrowedStableViewValue {
-								retainStableViewValueMems = appendUniqueMemtable(retainStableViewValueMems, shard.mem)
-							}
-						}
-						if useStream {
-							// Preserve sorted-run accounting even when no sorted batch applier is available.
-							continue
-						}
-						shard.rng.add(op.Key)
-						b.db.noteWriteKey(op.Key)
-					}
-				}
-				if useStream {
-					first := entries[0].Key
-					last := entries[len(entries)-1].Key
-					shard.rng.add(first)
-					if len(entries) > 1 {
-						shard.rng.add(last)
-					}
-					b.db.noteWriteSortedRun(first, last, len(entries))
-				}
-				newBytes := shard.mem.Size()
-				delta := newBytes - shard.bytes
-				shard.bytes = newBytes
-				b.db.noteMutableShardWrittenLocked(shard)
-				b.db.mutableBytes.Add(delta)
-				shard.mu.Unlock()
+			// 3. Memtable Update (parallel across active shards when large)
+			if err := b.applyShardEntriesGroups(
+				shardEntries,
+				shardEntryHashes,
+				useEntryHashes,
+				allowBatchArenaBorrow,
+				allowStableViewValueBorrow,
+				&retainMainMems,
+				&retainStableViewValueMems,
+			); err != nil {
+				return failMemtableApplyAfterUnlock(err)
 			}
 		}
 	}
