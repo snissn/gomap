@@ -32,10 +32,12 @@ type ParallelRowScanOptions struct {
 	// MinPartitions is the minimum number of key-range partitions required
 	// before spawning parallel workers. Values <= 1 default to 2.
 	MinPartitions int
-	// ProbeFirstPartition runs partition 0 inline on the caller goroutine
-	// before spawning parallel workers for partitions 1..N-1. When partition 0
-	// returns ErrStopParallelPartitionScan, no worker goroutines are spawned
-	// and no speculative reads are issued on later partitions.
+	// ProbeFirstPartition applies to ScanBorrowedDocumentsParallelPartitions
+	// when multiple partitions are scheduled. It runs partition 0 inline on
+	// the caller goroutine before spawning parallel workers for partitions
+	// 1..N-1. When partition 0 returns ErrStopParallelPartitionScan, no worker
+	// goroutines are spawned and no speculative reads are issued on later
+	// partitions.
 	ProbeFirstPartition bool
 	// StartID is the inclusive lower bound on document IDs (empty means unbounded).
 	StartID []byte
@@ -384,6 +386,11 @@ func runParallelPrimaryPartitions(
 			recordErr(err)
 			return false
 		}
+		defer func() {
+			if curIt != nil {
+				_ = curIt.Close()
+			}
+		}()
 
 		needAdvance := false
 		rowsSinceCtxCheck := 0
@@ -448,7 +455,9 @@ func runParallelPrimaryPartitions(
 		partErr := partitionFn(idx, numPartitions, next)
 		var closeErr error
 		if curIt != nil {
-			closeErr = curIt.Close()
+			it := curIt
+			curIt = nil
+			closeErr = it.Close()
 		}
 		if partErr != nil {
 			recordErr(partErr)
@@ -1382,16 +1391,24 @@ func nativeParRunPartitions(
 		cancel()
 	}
 
-	runWorker := func(lease *memtable.COWExternalLease, singlePartitionIdx int) {
+	runWorker := func(lease *memtable.COWExternalLease, singlePartitionIdx int, keepLease bool) (leaseKept bool) {
 		var projection tree.OwnedPointerProjectionWorkspace
 		var projAdmitted bool
 		charge := initialCharge
 		valueScratchCharge := initialValueScratchCharge
 		valueScratch := make([]byte, 0, initialValueScratchCap)
+		completedNormally := false
 
 		defer func() {
 			projection = tree.OwnedPointerProjectionWorkspace{}
 			valueScratch = nil
+			if keepLease && completedNormally {
+				if charge != initialCharge {
+					_ = lease.Resize(initialCharge)
+				}
+				leaseKept = true
+				return
+			}
 			lease.Close()
 		}()
 
@@ -1566,26 +1583,40 @@ func nativeParRunPartitions(
 				return
 			}
 			if singlePartitionIdx >= 0 {
+				completedNormally = true
 				return
 			}
 		}
 	}
 
 	remaining := numPartitions
+	var retainedLease *memtable.COWExternalLease
 	if probeFirstPartition && numPartitions > 1 {
 		lease0, err := allocator.AdmitNativeBytes(initialCharge)
 		if err != nil {
 			return err
 		}
-		runWorker(lease0, 0)
+		kept := runWorker(lease0, 0, true)
 		if firstErr != nil {
+			if kept {
+				lease0.Close()
+			}
 			return firstErr
 		}
 		if stopped.Load() {
+			if kept {
+				lease0.Close()
+			}
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
+			if kept {
+				lease0.Close()
+			}
 			return err
+		}
+		if kept {
+			retainedLease = lease0
 		}
 		nextRangeIdx.Store(1)
 		remaining = numPartitions - 1
@@ -1596,7 +1627,10 @@ func nativeParRunPartitions(
 		n = remaining
 	}
 	leases := make([]*memtable.COWExternalLease, 0, n)
-	for i := 0; i < n; i++ {
+	if retainedLease != nil {
+		leases = append(leases, retainedLease)
+	}
+	for len(leases) < n {
 		lease, err := allocator.AdmitNativeBytes(initialCharge)
 		if err != nil {
 			if len(leases) == 0 {
@@ -1613,7 +1647,7 @@ func nativeParRunPartitions(
 	for workerID := 0; workerID < n; workerID++ {
 		go func(lease *memtable.COWExternalLease) {
 			defer wg.Done()
-			runWorker(lease, -1)
+			runWorker(lease, -1, false)
 		}(leases[workerID])
 	}
 
@@ -1670,15 +1704,16 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPartitionsRange(
 				capture := r.capture
 				baseRoot := r.domain.domain.baseRoot
 				r.mu.Unlock()
-				runErr := nativeParRunPartitions(ctx, capture, snap, baseRoot, ranges, workers, probeFirstPartition, partitionFn)
-				r.mu.Lock()
-				r.visits--
-				closeRequested := r.closing && r.visits == 0
-				r.mu.Unlock()
-				if closeRequested {
-					runErr = errors.Join(runErr, r.Close())
-				}
-				return runErr
+				defer func() {
+					r.mu.Lock()
+					r.visits--
+					closeRequested := r.closing && r.visits == 0
+					r.mu.Unlock()
+					if closeRequested {
+						resultErr = errors.Join(resultErr, r.Close())
+					}
+				}()
+				return nativeParRunPartitions(ctx, capture, snap, baseRoot, ranges, workers, probeFirstPartition, partitionFn)
 			}
 		}
 	}
