@@ -472,11 +472,21 @@ func (i ColumnPartImage) SectionByteAccounting() []ColumnPartImageSectionByteAcc
 	}
 	for _, section := range i.Sections {
 		rawBytes := section.Length
+		compression := section.Compression
 		if section.Kind == ColumnPartImageSectionRowLocators {
 			if raw, err := rowLocatorSectionRawBytes(section.Rows); err == nil {
 				rawBytes = raw
 			} else {
 				rawBytes = 0
+			}
+		} else if section.Kind == ColumnPartImageSectionDictionaries &&
+			section.Encoding == EncodingDictionaryDense &&
+			section.Compression == CompressionNone {
+			if v2Raw, v2Compression, ok := indexedDictionarySectionAccounting(i, section); ok {
+				rawBytes = v2Raw
+				compression = v2Compression
+			} else if section.RawBytes > 0 {
+				rawBytes = section.RawBytes
 			}
 		} else if section.RawBytes > 0 {
 			rawBytes = section.RawBytes
@@ -487,12 +497,71 @@ func (i ColumnPartImage) SectionByteAccounting() []ColumnPartImageSectionByteAcc
 			Name:        section.Name,
 			Column:      section.Column,
 			Bytes:       section.Length,
-			Compression: section.Compression,
+			Compression: compression,
 			RawBytes:    rawBytes,
 			StoredBytes: section.Length,
 		})
 	}
 	return out
+}
+
+func indexedDictionarySectionAccounting(image ColumnPartImage, sec ColumnPartImageSection) (int, Compression, bool) {
+	if sec.Encoding != EncodingDictionaryDense || sec.Compression != CompressionNone {
+		return 0, CompressionNone, false
+	}
+	if sec.Offset < 0 || sec.Length < dictionaryIndexedHeaderBytes || sec.Offset > len(image.Bytes) || sec.Length > len(image.Bytes)-sec.Offset {
+		return 0, CompressionNone, false
+	}
+	payload := image.Bytes[sec.Offset : sec.Offset+sec.Length]
+	dec := columnPartImageDecoder{data: payload}
+	magic, err := dec.u32()
+	if err != nil || magic != dictionaryDenseMagic {
+		return 0, CompressionNone, false
+	}
+	version, err := dec.u16()
+	if err != nil || version != dictionaryIndexedVersion {
+		return 0, CompressionNone, false
+	}
+	reserved, err := dec.u16()
+	if err != nil || reserved != 0 {
+		return 0, CompressionNone, false
+	}
+	count, err := dec.u32()
+	if err != nil {
+		return 0, CompressionNone, false
+	}
+	table, err := parseIndexedDictionaryTable(payload, &dec, count)
+	if err != nil {
+		return 0, CompressionNone, false
+	}
+	totalRaw := int64(dec.offset)
+	var codecRawBytes [256]int64
+	for _, entry := range table {
+		if int64(entry.rawLen) > math.MaxInt64-totalRaw {
+			totalRaw = math.MaxInt64
+		} else {
+			totalRaw += int64(entry.rawLen)
+		}
+		if entry.codec != CompressionNone {
+			if int64(entry.rawLen) > math.MaxInt64-codecRawBytes[entry.codec] {
+				codecRawBytes[entry.codec] = math.MaxInt64
+			} else {
+				codecRawBytes[entry.codec] += int64(entry.rawLen)
+			}
+		}
+	}
+	if totalRaw > int64(math.MaxInt) {
+		totalRaw = int64(math.MaxInt)
+	}
+	bestCodec := CompressionNone
+	bestBytes := int64(0)
+	for code := 1; code < len(codecRawBytes); code++ {
+		if codecRawBytes[code] > bestBytes {
+			bestBytes = codecRawBytes[code]
+			bestCodec = Compression(code)
+		}
+	}
+	return int(totalRaw), bestCodec, true
 }
 
 func (i ColumnPartImage) columnDataSection(column string) (ColumnPartImageSection, bool) {
