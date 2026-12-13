@@ -658,6 +658,7 @@ func (b *RawKVBatchPayloadBuilder) DetachRetainedValueByteBuffers(mask RawKVBatc
 	}
 	if mask&RawKVBatchPayloadBufferPayload != 0 {
 		b.payload = nil
+		b.payloadValueViews = false
 	}
 	if mask&RawKVBatchPayloadBufferZeroValue != 0 {
 		b.zeroSetValueView = nil
