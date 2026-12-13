@@ -784,3 +784,84 @@ func TestFixedWALAheadRelaxedEarlierOccupancyThreshold(t *testing.T) {
 		aheadWait(t, j, func(s *fixedWALAheadSlot) bool { return s != nil && s.ready })
 	})
 }
+
+// TestFixedWALAheadDurableBulk53MiBPacing verifies that a ~53 MB (~50.7 MiB)
+// durable bulk stream (>=96 KiB frames) under production medium policy steps
+// directly past tiny intermediate containers and does not spuriously trigger a
+// wasted 64 MiB ahead-reserve at 12.5% occupancy on a >=32 MiB segment, while
+// still starting the next 64 MiB ahead-reserve once occupancy reaches 75%.
+func TestFixedWALAheadDurableBulk53MiBPacing(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed creation unsupported")
+	}
+	j, err := OpenCommandJournal(t.TempDir(), CommandJournalOptions{
+		SegmentTargetBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if j.writer.fixed == nil {
+		t.Skip("TempDir is on a memory filesystem")
+	}
+
+	frame := fixedWALLifecycleFrame(t, 133<<10)
+	// 390 * ~136 KiB ≈ 53.1 MB (~50.7 MiB), matching the 1M-doc durable bulk
+	// command WAL volume.
+	const targetFrames = 390
+	for i := 0; i < targetFrames; i++ {
+		if _, err := j.AppendCommand(frame); err != nil {
+			t.Fatalf("append frame %d: %v", i, err)
+		}
+		if (i+1)%8 == 0 || i == targetFrames-1 {
+			if err := j.Sync(); err != nil {
+				t.Fatalf("sync at frame %d: %v", i, err)
+			}
+		}
+	}
+
+	j.mu.Lock()
+	stats := j.writer.fixedRotation.snapshot()
+	capBytes := j.writer.fixed.capacity
+	occupied := j.writer.fixed.physical - fixedWALHeaderSize
+	ahead := j.fixedAhead
+	durThresh := fixedWALAheadOccupancyThreshold(capBytes)
+	j.mu.Unlock()
+
+	if stats.AheadStartedBytes > 96<<20 {
+		t.Fatalf("durable bulk ~53 MB stream over-allocated ahead-reserve bytes: started=%d bytes=%d (%.1f MiB) want <= 96 MiB",
+			stats.AheadStarted, stats.AheadStartedBytes, float64(stats.AheadStartedBytes)/(1<<20))
+	}
+	if capBytes < 64<<20 {
+		t.Fatalf("expected active container to reach 64 MiB, got %d", capBytes)
+	}
+	if occupied < durThresh && ahead != nil {
+		t.Fatalf("spurious ahead-reserve started at %.1f%% occupancy (occupied=%d < threshold=%d, planned=%d)",
+			100*float64(occupied)/float64(capBytes-fixedWALHeaderSize), occupied, durThresh, ahead.plannedCapacity)
+	}
+
+	// Crossing 75% occupancy on the 64 MiB container must still start the next
+	// 64 MiB ahead-reserve so steady-state bulk streams complete ahead of rotation.
+	for i := 0; i < 64; i++ {
+		j.mu.Lock()
+		occ := j.writer.fixed.physical - fixedWALHeaderSize
+		hasAhead := j.fixedAhead != nil
+		j.mu.Unlock()
+		if hasAhead && occ >= durThresh {
+			break
+		}
+		if _, err := j.AppendCommand(frame); err != nil {
+			t.Fatalf("extra append %d: %v", i, err)
+		}
+		if err := j.Sync(); err != nil {
+			t.Fatalf("extra sync %d: %v", i, err)
+		}
+	}
+	aheadWait(t, j, func(s *fixedWALAheadSlot) bool { return s != nil && s.ready })
+	j.mu.Lock()
+	planned := j.fixedAhead.plannedCapacity
+	j.mu.Unlock()
+	if planned != fixedWALDefaultPhysicalBudget {
+		t.Fatalf("ahead plannedCapacity=%d want %d", planned, fixedWALDefaultPhysicalBudget)
+	}
+}

@@ -273,9 +273,13 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64, relaxed b
 			// group-commit wave can consume >50% of capacity; start the async
 			// successor immediately so it finishes off-hot-path before rotation.
 			threshold = 0
-		} else {
+		} else if current.capacity < 32<<20 {
 			threshold = fixedWALAheadRelaxedOccupancyThreshold(current.capacity)
 		}
+		// For >=32 MiB durable bulk containers, retain the default 75%
+		// occupancy threshold (fixedWALAheadOccupancyThreshold): 25% remaining
+		// (>=8-16 MiB) leaves ample runway for background successor
+		// initialization without wasting a 64 MiB pre-fill at 12.5% occupancy.
 	}
 	halfReached := occupiedPhysical-fixedWALHeaderSize >= threshold
 	nextFrameOverflows := false

@@ -573,13 +573,16 @@ func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRota
 			// - For >=72 KiB frames on the initial 4 MiB container, skip 8 MiB
 			//   straight to 16 MiB (4 -> 16 -> 32 -> 64 MiB).
 			// - For >=96 KiB frames (including compressed v7 BSON-columnar
-			//   MinLZ bulk frames), step by 4x on each pressure rotation
-			//   (4 -> 16 -> 64 MiB), quantized to exact powers of two so
-			//   ahead-reserve and synchronous rotation plans match even when
+			//   MinLZ bulk frames), step directly to the normal physical budget
+			//   (4 -> 64 MiB) so bulk durable workloads avoid paying an extra
+			//   intermediate 16 MiB zero-fill + fsync + rotation barrier, while
+			//   still matching ahead-reserve and synchronous rotation plans when
 			//   tiny barrier frames interleave with bulk frames.
 			// - For multi-MiB frames, continue doubling until the successor
 			//   holds at least 8 frames or reaches the normal budget cap.
-			if normal < budget && (current.capacity <= base || effectiveIncoming >= fixedWALBulkSteppingFastMin) {
+			if effectiveIncoming >= fixedWALBulkSteppingFastMin {
+				normal = budget
+			} else if normal < budget && current.capacity <= base {
 				if normal >= budget-normal {
 					normal = budget
 				} else {
@@ -751,7 +754,7 @@ func writeInitializedFixedWALCancelable(file *os.File, capacity int64, cancelled
 	if err := fixedWALInitializeWrite(file, header, 0); err != nil {
 		return nil, err
 	}
-	const writebackHintChunk = 1 << 20
+	const writebackHintChunk = 4 << 20
 	hintWriteback := !durabilitycut.Enabled() && capacity >= writebackHintChunk
 	var hintedEnd int64
 	for off := int64(len(header)); off < capacity; {
