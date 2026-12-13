@@ -631,6 +631,34 @@ func (f *File) groupedFrameCacheStoreCOWVerified(start int64, shape COWRecordSha
 	return stored
 }
 
+// BorrowVerifiedCOWGroupedValueCached invokes fn with a pin-scoped borrowed
+// slice of a verified COW grouped value from this pinned segment's decoded
+// grouped-frame cache when its COW certificate satisfies ptr, limits
+// (including dictionary credit dominance), and checkShape.
+//
+// The cache slot's read lock is released before fn is invoked, while an atomic
+// buffer pin defers releaseRaw until fn returns. Template-encoded payloads,
+// compact-leaf payloads, misses, and policy mismatches return handled=false,
+// err=nil so the caller falls back to the canonical decode+copy path.
+func (f *File) BorrowVerifiedCOWGroupedValueCached(
+	ptr page.ValuePtr,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	fn func([]byte) error,
+) (handled bool, err error) {
+	if f == nil || fn == nil || f.ID != ptr.FileID || !page.ValuePtrIsGrouped(ptr) || f.closed.Load() {
+		return false, nil
+	}
+	cache := f.groupedFrameCache.Load()
+	if cache == nil {
+		return false, nil
+	}
+	if err := f.cowCheckReadSource(ptr, limits, false); err != nil {
+		return false, nil
+	}
+	return cache.readCOWVerifiedBorrowed(ptr, limits, checkShape, fn)
+}
+
 func (f *File) groupedFrameCacheStats() (hits, misses uint64, entries, capacity int) {
 	stats := f.groupedFrameCacheDetailedStats()
 	return stats.Hits, stats.Misses, stats.Entries, stats.Capacity

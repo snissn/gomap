@@ -158,6 +158,13 @@ func (c *cowReadCut) NativeValueAtPointerInto(ptr page.ValuePtr, dst []byte, adm
 	return c.basis.nativeValueAtPointerInto(c.cache, c.dictionaryProvider(), ptr, dst, dst != nil, admitOutput)
 }
 
+func (c *cowReadCut) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
+	if c == nil || c.basis == nil || c.cache == nil {
+		return false, backenddb.ErrClosed
+	}
+	return c.basis.nativeValueAtPointerBorrowed(c.cache, c.dictionaryProvider(), ptr, fn)
+}
+
 func (c *NativeSemanticCapture) NativeEntryAtRoot(root uint64, key []byte, copyValue bool) (node.LeafEntry, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return node.LeafEntry{}, backenddb.ErrClosed
@@ -653,6 +660,23 @@ func (b *cowBackendBasis) readInspectedNativeValueWithWorkspace(cache *cowCache,
 	return owned, nil
 }
 
+func (b *cowBackendBasis) nativeValueAtPointerBorrowed(cache *cowCache, provider cowDictionaryReadProvider, ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
+	if fn == nil || !page.ValuePtrIsGrouped(ptr) {
+		return false, nil
+	}
+	limit := cache.budget.Limits().MaxInFlightBytes
+	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	f, _, err := b.snapshot.PinnedValueLogSegment(ptr.FileID)
+	if err != nil {
+		return false, err
+	}
+	var checkShape func(valuelog.COWRecordShape) bool
+	if provider == nil {
+		checkShape = cowNativeValueCheckShapeNoProvider
+	}
+	return f.BorrowVerifiedCOWGroupedValueCached(ptr, limits, checkShape, fn)
+}
+
 func (c *NativeSemanticCapture) NativeValueAtPointer(ptr page.ValuePtr, admitOutput func(uint64) error) ([]byte, error) {
 	if c == nil || c.cut == nil || c.cache == nil {
 		return nil, backenddb.ErrClosed
@@ -665,6 +689,13 @@ func (c *NativeSemanticCapture) NativeValueAtPointerInto(ptr page.ValuePtr, dst 
 		return nil, backenddb.ErrClosed
 	}
 	return c.cut.basis.nativeValueAtPointerInto(c.cache, c.dictionary, ptr, dst, dst != nil, admitOutput)
+}
+
+func (c *NativeSemanticCapture) NativeValueAtPointerBorrowed(ptr page.ValuePtr, fn func([]byte) error) (bool, error) {
+	if c == nil || c.cut == nil || c.cache == nil {
+		return false, backenddb.ErrClosed
+	}
+	return c.cut.basis.nativeValueAtPointerBorrowed(c.cache, c.dictionary, ptr, fn)
 }
 
 func (tx *nativeConditionalTxn) NativeValueAtPointer(ptr page.ValuePtr, admitOutput func(uint64) error) ([]byte, error) {

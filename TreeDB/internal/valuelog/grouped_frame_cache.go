@@ -191,6 +191,7 @@ type groupedFrameCacheSlot struct {
 	offsets           [MaxFrameK + 1]uint32
 	raw               []byte
 	rawPooled         bool
+	buf               *groupedFrameRawBuf
 	used              uint64
 
 	// COW certificate fields: set only by storeCOWVerified after full CRC32
@@ -356,6 +357,51 @@ func groupedFrameOffsetsEqual(a, b *[MaxFrameK + 1]uint32, k int) bool {
 			return false
 		}
 	}
+	return true
+}
+
+var emptyBorrowedValueBytes = []byte{}
+
+type groupedFrameRawBuf struct {
+	raw    []byte
+	pooled bool
+	refs   atomic.Int32
+}
+
+var groupedFrameRawBufPool = sync.Pool{
+	New: func() any {
+		return new(groupedFrameRawBuf)
+	},
+}
+
+func getGroupedFrameRawBuf(raw []byte, pooled bool) *groupedFrameRawBuf {
+	buf := groupedFrameRawBufPool.Get().(*groupedFrameRawBuf)
+	buf.raw = raw
+	buf.pooled = pooled
+	buf.refs.Store(1)
+	return buf
+}
+
+func putGroupedFrameRawBuf(buf *groupedFrameRawBuf) {
+	if buf == nil {
+		return
+	}
+	buf.raw = nil
+	buf.pooled = false
+	buf.refs.Store(0)
+	groupedFrameRawBufPool.Put(buf)
+}
+
+func (c *groupedFrameCache) releaseRawBuf(buf *groupedFrameRawBuf, nonBlocking bool) bool {
+	if buf == nil {
+		return true
+	}
+	if buf.refs.Add(-1) != 0 {
+		return false
+	}
+	raw, pooled := buf.raw, buf.pooled
+	putGroupedFrameRawBuf(buf)
+	c.releaseRawWithMode(raw, pooled, nonBlocking)
 	return true
 }
 
@@ -695,6 +741,143 @@ func (c *groupedFrameCache) readCOWVerified(
 	return nil, false
 }
 
+// pinCOWVerified locates a verified COW grouped frame entry matching ptr,
+// limits, and checkShape, pins its backing buffer with an atomic refcount,
+// releases slot.mu.RLock(), and returns the borrowed value subslice along with
+// its pinned buffer handle. Callers MUST call c.releaseRawBuf(buf, false) once
+// done with val when buf != nil.
+//
+// Template-encoded and compact-leaf payloads miss cleanly so callers fall back
+// to the canonical decode+copy path.
+func (c *groupedFrameCache) pinCOWVerified(
+	ptr page.ValuePtr,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+) (val []byte, buf *groupedFrameRawBuf, hit bool) {
+	if c == nil || c.capacity <= 0 || len(c.shards) == 0 || ptr.Offset < 4 || !page.ValuePtrIsGrouped(ptr) {
+		return nil, nil, false
+	}
+	start := int64(ptr.Offset - 4)
+	subIndex := int(page.ValuePtrSubIndex(ptr))
+	s := c.shardFor(start, true)
+	if s == nil || s.cap <= 0 {
+		return nil, nil, false
+	}
+	if !s.allocated.Load() {
+		c.recordMiss(start)
+		return nil, nil, false
+	}
+	slots := s.slots
+	wantFP := groupedFrameCacheHash(start, true) | 1
+	recordLenHint := page.ValuePtrRecordLength(ptr)
+	for i := range slots {
+		slot := &slots[i]
+		if slot.fp.Load() != wantFP {
+			continue
+		}
+		slot.mu.RLock()
+		if slot.fp.Load() != wantFP || !slot.valid || !slot.cowVerified || !slot.verifyCRC || slot.start != start {
+			slot.mu.RUnlock()
+			continue
+		}
+		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
+			slot.mu.RUnlock()
+			c.recordMiss(start)
+			return nil, nil, false
+		}
+		if subIndex < 0 || subIndex >= slot.k {
+			slot.mu.RUnlock()
+			c.recordMiss(start)
+			return nil, nil, false
+		}
+		valStart := slot.offsets[subIndex]
+		valEnd := slot.offsets[subIndex+1]
+		rawLen := slot.rawLen
+		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
+			slot.mu.RUnlock()
+			c.recordMiss(start)
+			return nil, nil, false
+		}
+		valLen := uint64(valEnd - valStart)
+		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
+			slot.mu.RUnlock()
+			c.recordMiss(start)
+			return nil, nil, false
+		}
+		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
+			slot.mu.RUnlock()
+			c.recordMiss(start)
+			return nil, nil, false
+		}
+		if checkShape != nil {
+			shape := COWRecordShape{
+				RecordBytes: slot.cowRecordBytes,
+				RawBytes:    uint64(rawLen),
+				ValueBytes:  valLen,
+				DictID:      slot.cowDictID,
+				Compressed:  true,
+				Codec:       slot.cowCodec,
+				ptr:         ptr,
+				limits:      limits,
+				frame:       slot.cowFrame,
+				valueStart:  valStart,
+				valid:       true,
+			}
+			if !checkShape(shape) {
+				slot.mu.RUnlock()
+				c.recordMiss(start)
+				return nil, nil, false
+			}
+		}
+		rawVal := slot.raw[valStart:valEnd:valEnd]
+		if templ.IsEncodedPayload(rawVal) || HasCompactLeafLogPayload(rawVal) {
+			slot.mu.RUnlock()
+			c.recordMiss(start)
+			return nil, nil, false
+		}
+		var pinned *groupedFrameRawBuf
+		if len(rawVal) > 0 {
+			pinned = slot.buf
+			if pinned == nil {
+				slot.mu.RUnlock()
+				c.recordMiss(start)
+				return nil, nil, false
+			}
+			pinned.refs.Add(1)
+		} else {
+			rawVal = emptyBorrowedValueBytes
+		}
+		slot.mu.RUnlock()
+		c.recordHit(start)
+		return rawVal, pinned, true
+	}
+	c.recordMiss(start)
+	return nil, nil, false
+}
+
+// readCOWVerifiedBorrowed invokes fn with a zero-copy, pin-scoped borrowed
+// slice of a cached verified COW grouped value. slot.mu.RLock() is always
+// released before fn runs, and the backing buffer's releaseRaw is deferred
+// until all pins drop to zero.
+func (c *groupedFrameCache) readCOWVerifiedBorrowed(
+	ptr page.ValuePtr,
+	limits COWReadLimits,
+	checkShape func(COWRecordShape) bool,
+	fn func([]byte) error,
+) (handled bool, err error) {
+	if fn == nil {
+		return false, nil
+	}
+	val, buf, hit := c.pinCOWVerified(ptr, limits, checkShape)
+	if !hit {
+		return false, nil
+	}
+	if buf != nil {
+		defer c.releaseRawBuf(buf, false)
+	}
+	return true, fn(val)
+}
+
 func (c *groupedFrameCache) store(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
 	return c.storeEntry(start, verifyCRC, 0, k, offsets, raw, pooled, false, COWRecordShape{})
 }
@@ -798,6 +981,10 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 		raw = nil
 		pooled = false
 	}
+	var buf *groupedFrameRawBuf
+	if len(raw) > 0 {
+		buf = getGroupedFrameRawBuf(raw, pooled)
+	}
 
 	s.clock++
 	slot := &s.slots[idx]
@@ -813,6 +1000,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	slot.offsets = offsets
 	slot.raw = raw
 	slot.rawPooled = pooled
+	slot.buf = buf
 	slot.used = s.clock
 	slot.cowVerified = cowVerified
 	if cowVerified {
@@ -883,9 +1071,8 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 		return 0
 	}
 	slot.fp.Store(0)
-	raw := slot.raw
-	pooled := slot.rawPooled
-	freed := len(raw)
+	buf := slot.buf
+	freed := len(slot.raw)
 	slot.valid = false
 	s.liveCount.Add(-1)
 	slot.start = 0
@@ -896,6 +1083,7 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	slot.offsets = [MaxFrameK + 1]uint32{}
 	slot.raw = nil
 	slot.rawPooled = false
+	slot.buf = nil
 	slot.used = 0
 	slot.cowVerified = false
 	slot.cowRecordBytes = 0
@@ -905,7 +1093,9 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	slot.cowLimits = COWReadLimits{}
 	slot.mu.Unlock()
 	s.mu.Unlock()
-	c.releaseRawNonBlocking(raw, pooled)
+	if !c.releaseRawBuf(buf, true) {
+		freed = 0
+	}
 	c.evictions.Add(1)
 	return freed
 }
@@ -947,8 +1137,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	// slot while we wait for existing readers to finish copying from raw.
 	slot.fp.Store(0)
 	slot.mu.Lock()
-	raw := slot.raw
-	pooled := slot.rawPooled
+	buf := slot.buf
 	slot.valid = false
 	s.liveCount.Add(-1)
 	slot.start = 0
@@ -959,6 +1148,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	slot.offsets = [MaxFrameK + 1]uint32{}
 	slot.raw = nil
 	slot.rawPooled = false
+	slot.buf = nil
 	slot.used = 0
 	slot.cowVerified = false
 	slot.cowRecordBytes = 0
@@ -967,7 +1157,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	slot.cowFrame = FrameHeader{}
 	slot.cowLimits = COWReadLimits{}
 	slot.mu.Unlock()
-	c.releaseRaw(raw, pooled)
+	c.releaseRawBuf(buf, false)
 	c.evictions.Add(1)
 	return true
 }
