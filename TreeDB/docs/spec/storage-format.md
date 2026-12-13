@@ -3343,7 +3343,10 @@ repeated dictionary_count times:
     str value             // u32 byte length followed by UTF-8 bytes
 ```
 
-`dictionaries` sections with encoding `dictionary_dense` use:
+`dictionaries` sections with encoding `dictionary_dense` support two versioned
+layouts sharing the `0x54434944` (`"DICT"`) magic header:
+
+**Version 1 (monolithic dense):**
 
 ```text
 u32 magic = 0x54434944  // "DICT" little-endian bytes
@@ -3360,10 +3363,59 @@ repeated dictionary_count times:
 Dense dictionary codes are implied by entry ordinal (`0..entry_count-1`).
 Readers validate the magic, version, reserved field, duplicate dictionary names,
 duplicate values, declared low-cardinality cardinality, and descriptor code
-coverage before the dictionary is trusted. Writers may use
+coverage before the dictionary is trusted. Writers may use version 1
 `dictionary_dense` only for dense code maps and only when the final stored
 payload is smaller than the raw candidate after the configured section
 compression policy.
+
+**Version 2 (per-column indexed blocks):**
+
+When `ColumnPartImageOptions.PerColumnDictionaryBlocks` is enabled, writers
+persist `dictionaries` with encoding `dictionary_dense`, outer section
+compression `none` (`RawBytes == Length`), and `version = 2`:
+
+```text
+u32 magic = 0x54434944  // "DICT" little-endian bytes
+u16 version = 2
+u16 reserved_zero
+u32 dictionary_count
+repeated dictionary_count times:          // uncompressed per-column index table
+  str dictionary_name                     // u32 byte length followed by UTF-8 bytes
+  u32 entry_count
+  u16 flags                               // bit 0 = dense (1); bits 1..15 must be 0
+  u16 codec                               // typedcolumn.Compression wire code
+  u64 offset                              // byte offset from start of dictionary section
+  u64 compressed_len                      // stored block byte length
+  u64 raw_len                             // uncompressed block byte length
+repeated dictionary_count times:          // contiguous independently compressed blocks
+  bytes block_payload[compressed_len]
+```
+
+- **Per-column block encoding (`flags`):**
+  - `flags & 1 != 0` (dense): uncompressed block payload contains `entry_count`
+    length-prefixed UTF-8 strings (`str value`) with implied codes
+    `0..entry_count-1`.
+  - `flags & 1 == 0` (sparse/raw): uncompressed block payload contains
+    `entry_count` `(i64 code, str value)` pairs, allowing dense and sparse
+    columns to coexist in one indexed dictionary section.
+- **Per-column compression (`codec`):** Each column block is independently
+  compressed with one of `none`, `snappy`, `lz4`, `zstd`, or `minlz` (empty
+  blocks with `raw_len == 0` use `codec = none` and `compressed_len = 0`).
+- **Offset and validation semantics (fail closed):** Readers MUST validate the
+  magic, `version == 2`, `reserved_zero == 0`, unknown `flags` bits (`flags &^ 1 == 0`),
+  supported `codec`, duplicate `dictionary_name`, host-`int` bounds,
+  `compressed_len == raw_len` when `codec == none`,
+  `0 < raw_len <= maxCompressedDictionarySectionRawBytes` and `compressed_len > 0`
+  when `codec != none`, minimum entry-size bounds (`entry_count * 4 <= raw_len`
+  for dense, `entry_count * 12 <= raw_len` for sparse), contiguous in-order
+  non-overlapping block offsets starting immediately after the index table and
+  covering the exact section length with zero trailing bytes, and declared
+  low-cardinality column presence and `entry_count` cardinality against the
+  uncompressed index table before decompressing any block. Selective readers
+  (such as `DictionariesForModes`, `DictionaryEntriesForColumnInto`, and
+  `DictionaryValuesAtCodes`) decompress only requested column blocks and verify
+  exact decompressed length, duplicate values/codes, and zero trailing bytes
+  within each decoded block.
 
 Version 1 row payloads omitted the `Deleted` flag and represented only live
 insert/update rows:
