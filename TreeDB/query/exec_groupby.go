@@ -247,8 +247,62 @@ func (t *arenaGroupTable) keysEqual(a, b []Value) bool {
 	if len(a) != len(b) {
 		return false
 	}
+	if len(a) == 1 {
+		a0, b0 := a[0], b[0]
+		if a0.Kind == b0.Kind {
+			switch a0.Kind {
+			case KindString:
+				return len(a0.Bytes) == len(b0.Bytes) && fastBytesEqualSameLen(a0.Bytes, b0.Bytes)
+			case KindBytes:
+				return (t.semantics == NullSemanticsSQL || a0.I64 == b0.I64) &&
+					len(a0.Bytes) == len(b0.Bytes) && fastBytesEqualSameLen(a0.Bytes, b0.Bytes)
+			case KindInt64, KindDateTime:
+				return a0.I64 == b0.I64
+			case KindUint64:
+				return a0.U64 == b0.U64
+			case KindBool:
+				return a0.Bool == b0.Bool
+			case KindNull, KindMissing:
+				return true
+			}
+		}
+		return ValuesEqualForGroup(a0, b0, t.semantics)
+	}
 	for i := range a {
-		if !ValuesEqualForGroup(a[i], b[i], t.semantics) {
+		ai, bi := a[i], b[i]
+		if ai.Kind == bi.Kind {
+			switch ai.Kind {
+			case KindString:
+				if len(ai.Bytes) != len(bi.Bytes) || !fastBytesEqualSameLen(ai.Bytes, bi.Bytes) {
+					return false
+				}
+				continue
+			case KindBytes:
+				if (t.semantics != NullSemanticsSQL && ai.I64 != bi.I64) ||
+					len(ai.Bytes) != len(bi.Bytes) || !fastBytesEqualSameLen(ai.Bytes, bi.Bytes) {
+					return false
+				}
+				continue
+			case KindInt64, KindDateTime:
+				if ai.I64 != bi.I64 {
+					return false
+				}
+				continue
+			case KindUint64:
+				if ai.U64 != bi.U64 {
+					return false
+				}
+				continue
+			case KindBool:
+				if ai.Bool != bi.Bool {
+					return false
+				}
+				continue
+			case KindNull, KindMissing:
+				continue
+			}
+		}
+		if !ValuesEqualForGroup(ai, bi, t.semantics) {
 			return false
 		}
 	}
@@ -308,32 +362,98 @@ func (t *arenaGroupTable) findOrCreateGroupWithHash(h uint64, keys []Value) (int
 		if len(t.entries) == 1 {
 			return 0, nil
 		}
-		return t.insertNewGroup(0, nil)
+		return t.insertNewGroupAt(0, nil, -1)
 	}
 
-	mask := uint64(len(t.buckets) - 1)
+	buckets := t.buckets
+	entries := t.entries
+	mask := uint64(len(buckets) - 1)
 	idx := h & mask
-	for {
-		b := t.buckets[idx]
-		if !b.occupied {
-			break
+	if len(keys) == 1 {
+		k0 := keys[0]
+		switch k0.Kind {
+		case KindString:
+			kb := k0.Bytes
+			klen := len(kb)
+			for {
+				b := buckets[idx]
+				if !b.occupied {
+					break
+				}
+				if b.hash == h {
+					ek := entries[b.entryIdx].keys
+					if len(ek) == 1 {
+						e0 := ek[0]
+						if e0.Kind == KindString && len(e0.Bytes) == klen && fastBytesEqualSameLen(e0.Bytes, kb) {
+							return int(b.entryIdx), nil
+						}
+					}
+				}
+				idx = (idx + 1) & mask
+			}
+		case KindInt64:
+			ki := k0.I64
+			for {
+				b := buckets[idx]
+				if !b.occupied {
+					break
+				}
+				if b.hash == h {
+					ek := entries[b.entryIdx].keys
+					if len(ek) == 1 {
+						e0 := ek[0]
+						if e0.Kind == KindInt64 {
+							if e0.I64 == ki {
+								return int(b.entryIdx), nil
+							}
+						} else if ValuesEqualForGroup(e0, k0, t.semantics) {
+							return int(b.entryIdx), nil
+						}
+					}
+				}
+				idx = (idx + 1) & mask
+			}
+		default:
+			for {
+				b := buckets[idx]
+				if !b.occupied {
+					break
+				}
+				if b.hash == h && t.keysEqual(entries[b.entryIdx].keys, keys) {
+					return int(b.entryIdx), nil
+				}
+				idx = (idx + 1) & mask
+			}
 		}
-		if b.hash == h && t.keysEqual(t.entries[b.entryIdx].keys, keys) {
-			return int(b.entryIdx), nil
+	} else {
+		for {
+			b := buckets[idx]
+			if !b.occupied {
+				break
+			}
+			if b.hash == h && t.keysEqual(entries[b.entryIdx].keys, keys) {
+				return int(b.entryIdx), nil
+			}
+			idx = (idx + 1) & mask
 		}
-		idx = (idx + 1) & mask
 	}
 
 	// Rehash if load factor exceeded before inserting.
+	bucketIdx := int(idx)
 	if (len(t.entries)+1)*groupTableLoadDen > len(t.buckets)*groupTableLoadNum {
 		if err := t.grow(); err != nil {
 			return -1, err
 		}
+		bucketIdx = -1
 	}
-	return t.insertNewGroup(h, keys)
+	return t.insertNewGroupAt(h, keys, bucketIdx)
 }
 
 func (t *arenaGroupTable) insertNewGroup(h uint64, keys []Value) (int, error) {
+	return t.insertNewGroupAt(h, keys, -1)
+}
+
+func (t *arenaGroupTable) insertNewGroupAt(h uint64, keys []Value, bucketIdx int) (int, error) {
 	entryDelta := groupEntrySize + int64(len(t.aggSpecs))*aggStateSize
 	if err := t.checkMemory(entryDelta); err != nil {
 		return -1, err
@@ -370,10 +490,15 @@ func (t *arenaGroupTable) insertNewGroup(h uint64, keys []Value) (int, error) {
 	t.extraBytes += entryDelta
 
 	if t.keyCount > 0 {
-		mask := uint64(len(t.buckets) - 1)
-		idx := h & mask
-		for t.buckets[idx].occupied {
-			idx = (idx + 1) & mask
+		var idx uint64
+		if bucketIdx >= 0 {
+			idx = uint64(bucketIdx)
+		} else {
+			mask := uint64(len(t.buckets) - 1)
+			idx = h & mask
+			for t.buckets[idx].occupied {
+				idx = (idx + 1) & mask
+			}
 		}
 		t.buckets[idx] = groupBucket{
 			hash:     h,
