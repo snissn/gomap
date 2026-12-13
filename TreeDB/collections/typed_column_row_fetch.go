@@ -17,6 +17,10 @@ import (
 // active collection manifest (for example, after a concurrent compaction).
 var ErrColumnPartNotFound = errors.New("collections: typed column part not found in active manifest")
 
+// ErrColumnRowFetchMemoryLimitExceeded is returned by FetchProjectedColumnRows
+// when retained materialized column buffers exceed ColumnarRowFetchOptions.MaxMemoryBytes.
+var ErrColumnRowFetchMemoryLimitExceeded = errors.New("collections: targeted column row fetch exceeded memory limit")
+
 // ColumnarPartRowRequest specifies the physical row indices to materialize from
 // a single typed_column_part identified by (Generation, PartID).
 type ColumnarPartRowRequest struct {
@@ -38,7 +42,8 @@ type ColumnarPartRowBatch struct {
 
 // ColumnarRowFetchOptions controls targeted multi-column row materialization.
 type ColumnarRowFetchOptions struct {
-	ReadIntegrity ColumnAssetReadIntegrity
+	ReadIntegrity  ColumnAssetReadIntegrity
+	MaxMemoryBytes int64
 }
 
 // ColumnarRowFetchStats summarizes a completed targeted multi-column row fetch.
@@ -46,6 +51,7 @@ type ColumnarRowFetchStats struct {
 	PartsFetched    int64
 	RowsFetched     int64
 	GranulesDecoded int64
+	BytesAllocated  int64
 }
 
 type columnarPartKey struct {
@@ -175,6 +181,18 @@ func (c *Collection) FetchProjectedColumnRows(
 	var rawScratch []byte
 	scanDst := make(map[string][]int64, len(resolvedNames))
 	var scanColNames []string
+	var retainedBytes int64
+	chargeMem := func(delta int64) error {
+		if delta <= 0 {
+			return nil
+		}
+		retainedBytes += delta
+		stats.BytesAllocated = retainedBytes
+		if opts.MaxMemoryBytes > 0 && retainedBytes > opts.MaxMemoryBytes {
+			return ErrColumnRowFetchMemoryLimitExceeded
+		}
+		return nil
+	}
 
 	for reqIdx, req := range requests {
 		if err := ctx.Err(); err != nil {
@@ -214,13 +232,24 @@ func (c *Collection) FetchProjectedColumnRows(
 			return nil, stats, fmt.Errorf("collections: targeted row fetch generation=%d part_id=%d: %w", req.Generation, req.PartID, err)
 		}
 
-		cols, partGranules, err := decodeTypedColumnSelectedRows(part, resolvedNames, resolvedFields, sortedRows, scanDst, &scanColNames)
+		cols, partGranules, err := decodeTypedColumnSelectedRows(part, resolvedNames, resolvedFields, sortedRows, scanDst, &scanColNames, chargeMem)
 		if err != nil {
+			if errors.Is(err, ErrColumnRowFetchMemoryLimitExceeded) {
+				return nil, stats, err
+			}
 			return nil, stats, fmt.Errorf("collections: targeted row fetch decode generation=%d part_id=%d: %w", req.Generation, req.PartID, err)
 		}
 		if remap != nil {
 			for ci := range cols {
-				cols[ci] = remapProjectedColumnSlice(cols[ci], remap)
+				before := projectedColumnSliceApproxBytes(cols[ci])
+				remapped := remapProjectedColumnSlice(cols[ci], remap)
+				after := projectedColumnSliceApproxBytes(remapped)
+				if after > before {
+					if err := chargeMem(after - before); err != nil {
+						return nil, stats, err
+					}
+				}
+				cols[ci] = remapped
 			}
 		}
 
@@ -290,6 +319,7 @@ func decodeTypedColumnSelectedRows(
 	sortedRows []int,
 	scanDst map[string][]int64,
 	scanColNames *[]string,
+	chargeMem func(int64) error,
 ) ([]ProjectedColumnSlice, int, error) {
 	scanner := part.Part.NewScanner()
 	nRows := len(sortedRows)
@@ -356,6 +386,9 @@ func decodeTypedColumnSelectedRows(
 			switch field.ValueType {
 			case ColumnStoreValueInt64:
 				raw := scanned.Columns[col.Definition.Name]
+				if err := chargeMem(int64(len(raw)) * 8); err != nil {
+					return nil, 0, err
+				}
 				ints := make([]int64, len(raw))
 				copy(ints, raw)
 				dst.Int64s = ints
@@ -365,6 +398,9 @@ func decodeTypedColumnSelectedRows(
 			case ColumnStoreValueDouble:
 				if col.Definition.Type == typedcolumn.ColumnTypeInt64 {
 					raw := scanned.Columns[col.Definition.Name]
+					if err := chargeMem(int64(len(raw)) * 8); err != nil {
+						return nil, 0, err
+					}
 					flts := make([]float64, len(raw))
 					for r, v := range raw {
 						flts[r] = math.Float64frombits(uint64(v))
@@ -374,6 +410,9 @@ func decodeTypedColumnSelectedRows(
 					continue
 				}
 				if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
+					if err := chargeMem(int64(nRows) * 8); err != nil {
+						return nil, 0, err
+					}
 					flts, granules, err := decodeSelectedFloat64Column(part.Part, col.Definition.Name, sortedRows)
 					if err != nil {
 						return nil, 0, err
@@ -389,6 +428,9 @@ func decodeTypedColumnSelectedRows(
 			case ColumnStoreValueFloat32:
 				if col.Definition.Type == typedcolumn.ColumnTypeInt64 {
 					raw := scanned.Columns[col.Definition.Name]
+					if err := chargeMem(int64(len(raw)) * 8); err != nil {
+						return nil, 0, err
+					}
 					flts := make([]float64, len(raw))
 					for r, v := range raw {
 						if v < 0 || v > int64(^uint32(0)) {
@@ -401,6 +443,9 @@ func decodeTypedColumnSelectedRows(
 					continue
 				}
 				if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
+					if err := chargeMem(int64(nRows) * 8); err != nil {
+						return nil, 0, err
+					}
 					flts, granules, err := decodeSelectedFloat32Column(part.Part, col.Definition.Name, sortedRows)
 					if err != nil {
 						return nil, 0, err
@@ -415,6 +460,9 @@ func decodeTypedColumnSelectedRows(
 
 			case ColumnStoreValueBool:
 				raw := scanned.Columns[col.Definition.Name]
+				if err := chargeMem(int64(len(raw))); err != nil {
+					return nil, 0, err
+				}
 				bools := make([]bool, len(raw))
 				for r, v := range raw {
 					bools[r] = v != 0
@@ -427,13 +475,23 @@ func decodeTypedColumnSelectedRows(
 				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
 					if len(col.DictionaryValuesByCode) > 0 {
 						rawCodes := scanned.Columns[col.Definition.Name]
+						if err := chargeMem(int64(len(rawCodes)) * 16); err != nil {
+							return nil, 0, err
+						}
 						strs := make([]string, len(rawCodes))
 						var valid []bool
 						for r, code := range rawCodes {
 							if code >= 0 && int(code) < len(col.DictionaryValuesByCode) {
-								strs[r] = strings.Clone(col.DictionaryValuesByCode[code])
+								s := col.DictionaryValuesByCode[code]
+								if err := chargeMem(int64(len(s))); err != nil {
+									return nil, 0, err
+								}
+								strs[r] = strings.Clone(s)
 							} else {
 								if valid == nil {
+									if err := chargeMem(int64(len(rawCodes))); err != nil {
+										return nil, 0, err
+									}
 									valid = make([]bool, len(rawCodes))
 									for k := 0; k < r; k++ {
 										valid[k] = true
@@ -455,10 +513,16 @@ func decodeTypedColumnSelectedRows(
 					if err != nil {
 						return nil, 0, err
 					}
+					if err := chargeMem(int64(nRows) * 16); err != nil {
+						return nil, 0, err
+					}
 					strs := make([]string, nRows)
 					for r, rowIdx := range sortedRows {
 						rowBytes, err := bc.Row(rowIdx)
 						if err != nil {
+							return nil, 0, err
+						}
+						if err := chargeMem(int64(len(rowBytes))); err != nil {
 							return nil, 0, err
 						}
 						strs[r] = string(rowBytes)
@@ -473,10 +537,16 @@ func decodeTypedColumnSelectedRows(
 				if err != nil {
 					return nil, 0, err
 				}
+				if err := chargeMem(int64(nRows) * 24); err != nil {
+					return nil, 0, err
+				}
 				outBytes := make([][]byte, nRows)
 				for r, rowIdx := range sortedRows {
 					rowBytes, err := bc.Row(rowIdx)
 					if err != nil {
+						return nil, 0, err
+					}
+					if err := chargeMem(int64(len(rowBytes))); err != nil {
 						return nil, 0, err
 					}
 					outBytes[r] = bytes.Clone(rowBytes)
@@ -490,7 +560,7 @@ func decodeTypedColumnSelectedRows(
 		if field.Nullable {
 			partCol, pOK := part.Part.Columns[col.Definition.Name]
 			if pOK && partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 {
-				slice, granules, handled, err := decodeSelectedNullableInt64Column(col, partCol, field, sortedRows)
+				slice, granules, handled, err := decodeSelectedNullableInt64Column(col, partCol, field, sortedRows, chargeMem)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -517,6 +587,9 @@ func decodeTypedColumnSelectedRows(
 			if err != nil {
 				return nil, 0, err
 			}
+			if err := chargeMem(projectedColumnSliceApproxBytes(slice)); err != nil {
+				return nil, 0, err
+			}
 			cols[i] = slice
 			continue
 		}
@@ -535,6 +608,9 @@ func decodeTypedColumnSelectedRows(
 		}
 		slice, err := declaredValuesToProjectedSlice(name, field, selVals)
 		if err != nil {
+			return nil, 0, err
+		}
+		if err := chargeMem(projectedColumnSliceApproxBytes(slice)); err != nil {
 			return nil, 0, err
 		}
 		cols[i] = slice
@@ -632,6 +708,7 @@ func decodeSelectedNullableInt64Column(
 	partCol typedcolumn.ColumnPartColumn,
 	field TypedStorageField,
 	sortedRows []int,
+	chargeMem func(int64) error,
 ) (ProjectedColumnSlice, int, bool, error) {
 	nRows := len(sortedRows)
 	dst := ProjectedColumnSlice{
@@ -651,14 +728,26 @@ func decodeSelectedNullableInt64Column(
 
 	switch field.ValueType {
 	case ColumnStoreValueInt64:
+		if err := chargeMem(int64(nRows) * 8); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
 		ints = make([]int64, nRows)
 	case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+		if err := chargeMem(int64(nRows) * 8); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
 		flts = make([]float64, nRows)
 	case ColumnStoreValueBool:
+		if err := chargeMem(int64(nRows)); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
 		bools = make([]bool, nRows)
 	case ColumnStoreValueString:
 		if !field.Dictionary || len(col.DictionaryValuesByCode) == 0 {
 			return ProjectedColumnSlice{}, 0, false, nil
+		}
+		if err := chargeMem(int64(nRows) * 16); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
 		}
 		strs = make([]string, nRows)
 	default:
@@ -724,8 +813,12 @@ func decodeSelectedNullableInt64Column(
 				bools[k] = raw != 0
 			case ColumnStoreValueString:
 				if raw >= 0 && int(raw) < len(col.DictionaryValuesByCode) {
+					s := col.DictionaryValuesByCode[raw]
+					if err := chargeMem(int64(len(s))); err != nil {
+						return ProjectedColumnSlice{}, 0, false, err
+					}
 					valid[k] = true
-					strs[k] = strings.Clone(col.DictionaryValuesByCode[raw])
+					strs[k] = strings.Clone(s)
 				} else {
 					allValid = false
 				}
@@ -742,12 +835,40 @@ func decodeSelectedNullableInt64Column(
 	dst.Bools = bools
 	dst.Strings = strs
 	if !allValid {
+		if err := chargeMem(int64(nRows)); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
 		dst.Valid = valid
 	}
 	if anyMissing {
+		if err := chargeMem(int64(nRows)); err != nil {
+			return ProjectedColumnSlice{}, 0, false, err
+		}
 		dst.Missing = missing
 	}
 	return dst, granules, true, nil
+}
+
+func projectedColumnSliceApproxBytes(s ProjectedColumnSlice) int64 {
+	var total int64
+	total += int64(len(s.Int64s)) * 8
+	total += int64(len(s.Float64s)) * 8
+	total += int64(len(s.Bools))
+	total += int64(len(s.Valid))
+	total += int64(len(s.Missing))
+	if len(s.Strings) > 0 {
+		total += int64(len(s.Strings)) * 16
+		for _, v := range s.Strings {
+			total += int64(len(v))
+		}
+	}
+	if len(s.Bytes) > 0 {
+		total += int64(len(s.Bytes)) * 24
+		for _, v := range s.Bytes {
+			total += int64(len(v))
+		}
+	}
+	return total
 }
 
 func declaredValuesToProjectedSlice(name string, field TypedStorageField, vals []columnDeclaredValue) (ProjectedColumnSlice, error) {

@@ -500,6 +500,91 @@ func TestColumnarLateTopN_ParityAndSemantics(t *testing.T) {
 			t.Fatalf("expected ErrMemoryLimitExceeded, got %v", err)
 		}
 	})
+
+	// MaxMemoryBytes enforcement during Phase 2 when output expressions reduce
+	// large fetched column payloads (e.g. LENGTH(note) over large strings).
+	t.Run("max_memory_bytes_phase2_large_payload", func(t *testing.T) {
+		largeCols := []collections.ColumnStoreColumn{
+			{Name: "event_time", Path: "event_time", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+			{Name: "payload", Path: "payload", ValueType: collections.ColumnStoreValueString, Owner: collections.TypedStorageOwnerColumnPart},
+		}
+		largeOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+			DocumentFormat:      collections.DocumentFormatJSON,
+			Columns:             largeCols,
+			RetainedPayload:     collections.ColumnRetainedPayloadNonColumn,
+			ProfileSupport:      collections.ColumnStoreProfileBenchmarkRelaxed,
+			OmitPrimaryKeyIndex: true,
+		})
+		if err != nil {
+			t.Fatalf("NewColumnCollectionOptions large: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t_large_p2", Options: largeOpts}); err != nil {
+			t.Fatalf("CreateCollection t_large_p2: %v", err)
+		}
+		largeCol, err := mgr.OpenCollection("t_large_p2")
+		if err != nil {
+			t.Fatalf("OpenCollection t_large_p2: %v", err)
+		}
+		const nRows = 20
+		const payloadSize = 100 << 10 // 100 KiB per row -> ~2 MiB total in Phase 2
+		ids := make([][]byte, nRows)
+		docs := make([][]byte, nRows)
+		for i := 0; i < nRows; i++ {
+			ids[i] = []byte(fmt.Sprintf("lg-%04d", i))
+			b, err := json.Marshal(map[string]any{
+				"event_time": int64(1000 + i),
+				"payload":    strings.Repeat(string(rune('a'+i%26)), payloadSize),
+			})
+			if err != nil {
+				t.Fatalf("marshal large row: %v", err)
+			}
+			docs[i] = b
+		}
+		if _, err := largeCol.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch large: %v", err)
+		}
+
+		p := query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "event_time", Expr: query.Field("event_time")},
+				{Name: "plen", Expr: &query.Expr{Kind: query.ExprFunc, FuncName: "length", Args: []*query.Expr{query.Field("payload")}}},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "event_time", Desc: false}},
+			Limit:   nRows,
+		}
+
+		// Tight 10 KiB budget must fail with ErrMemoryLimitExceeded during Phase 2 fetch.
+		tightOpts := sqlOpts
+		tightOpts.MaxMemoryBytes = 10 << 10
+		cpTight, err := query.Compile(largeCol, mgr, p, tightOpts)
+		if err != nil {
+			t.Fatalf("compile tight phase2: %v", err)
+		}
+		if !i3ColTopNHasExplainNote(cpTight, "2-phase columnar late-materialized Top-N") {
+			t.Fatalf("expected 2-phase late-mat Top-N note, got %v", cpTight.Explain().Notes)
+		}
+		if _, err := cpTight.Execute(ctx); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for 10 KiB budget on 2 MiB Phase-2 payload, got %v", err)
+		}
+
+		// Generous budget must succeed and report retained Phase-2 buffers in MemoryBytesUsed.
+		okOpts := sqlOpts
+		okOpts.MaxMemoryBytes = 16 << 20
+		cpOK, err := query.Compile(largeCol, mgr, p, okOpts)
+		if err != nil {
+			t.Fatalf("compile ok phase2: %v", err)
+		}
+		resOK, err := cpOK.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec ok phase2: %v", err)
+		}
+		if len(resOK.Rows) != nRows {
+			t.Fatalf("rows=%d want %d", len(resOK.Rows), nRows)
+		}
+		if resOK.Stats.MemoryBytesUsed < int64(nRows*payloadSize) {
+			t.Fatalf("MemoryBytesUsed=%d want >= %d (Phase-2 fetched buffers must be accounted)", resOK.Stats.MemoryBytesUsed, nRows*payloadSize)
+		}
+	})
 }
 
 func TestColumnarLateTopN_Wide105ColumnsAndRace(t *testing.T) {

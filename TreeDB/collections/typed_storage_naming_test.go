@@ -1033,7 +1033,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/query/exec_columnar_planner_fold.go", classification: typedStorageLegacyCompatibility, matchingLines: 10, occurrences: 10},
 	{path: "TreeDB/query/exec_columnar_radix_groupby.go", classification: typedStorageLegacyCompatibility, matchingLines: 15, occurrences: 16},
 	{path: "TreeDB/query/exec_columnar_topn.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 2},
-	{path: "TreeDB/query/exec_columnar_topn_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 21, occurrences: 21},
+	{path: "TreeDB/query/exec_columnar_topn_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 25, occurrences: 25},
 	{path: "TreeDB/sql/pg_catalog.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 18},
 	{path: "TreeDB/sql/query_ready_dispatch.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "docs/benchmarks/treedb_jsonbench_canonical_contract.md", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},

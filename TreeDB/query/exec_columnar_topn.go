@@ -774,13 +774,36 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 		}
 	}
 
+	var winnersMem int64
+	for i := range winners {
+		winnersMem += winners[i].bytes
+	}
+	if maxMem > 0 && winnersMem > maxMem {
+		return nil, ErrMemoryLimitExceeded
+	}
+	// Release per-worker heaps now that winners are materialized.
+	workerHeaps = nil
+
 	var fetchedBatches []collections.ColumnarPartRowBatch
+	var fetchBytes int64
 	if len(spec.phase2Cols) > 0 {
+		var fetchMaxMem int64
+		if maxMem > 0 {
+			fetchMaxMem = maxMem - winnersMem
+			if fetchMaxMem <= 0 {
+				return nil, ErrMemoryLimitExceeded
+			}
+		}
+		var fetchStats collections.ColumnarRowFetchStats
 		var fErr error
-		fetchedBatches, _, fErr = cp.col.FetchProjectedColumnRows(ctx, spec.phase2Cols, partReqs, collections.ColumnarRowFetchOptions{
-			ReadIntegrity: collections.ColumnAssetReadIntegrityCachedVerify,
+		fetchedBatches, fetchStats, fErr = cp.col.FetchProjectedColumnRows(ctx, spec.phase2Cols, partReqs, collections.ColumnarRowFetchOptions{
+			ReadIntegrity:  collections.ColumnAssetReadIntegrityCachedVerify,
+			MaxMemoryBytes: fetchMaxMem,
 		})
 		if fErr != nil {
+			if errors.Is(fErr, collections.ErrColumnRowFetchMemoryLimitExceeded) {
+				return nil, ErrMemoryLimitExceeded
+			}
 			if errors.Is(fErr, collections.ErrColumnPartNotFound) || errors.Is(fErr, collections.ErrColumnQueryPlanUnsupported) {
 				// Concurrent compaction replaced a part between Phase 1 and Phase 2;
 				// fall back fail-closed to single-phase execColumnarRows.
@@ -788,6 +811,7 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 			}
 			return nil, fErr
 		}
+		fetchBytes = fetchStats.BytesAllocated
 	}
 
 	outScratch := AcquireExecutorScratch(maxMem)
@@ -795,7 +819,10 @@ func (cp *CompiledPlan) execColumnarLateTopN(
 	outScratch.EnsureTuple(cp.totalRowSlots)
 
 	rows := make([]Row, 0, len(winners))
-	var outMem int64
+	outMem := winnersMem + fetchBytes
+	if maxMem > 0 && outMem > maxMem {
+		return nil, ErrMemoryLimitExceeded
+	}
 	for wi, w := range winners {
 		if err := ctx.Err(); err != nil {
 			return nil, err
