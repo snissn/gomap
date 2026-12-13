@@ -1097,7 +1097,7 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 			case 's':
 				if !isNull {
 					contentBytes = len(raw)
-					contentRunes = utf8.RuneCountInString(raw)
+					contentRunes = fastRuneCountString(raw)
 				}
 			case 'I':
 				if isNull {
@@ -1107,7 +1107,7 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 					quoteIdent = true
 					quotes := strings.Count(raw, "\"")
 					contentBytes = len(raw) + quotes + 2
-					contentRunes = utf8.RuneCountInString(raw) + quotes + 2
+					contentRunes = fastRuneCountString(raw) + quotes + 2
 				} else {
 					contentBytes = len(raw)
 					contentRunes = len(raw)
@@ -1124,7 +1124,7 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 						ePrefix = 1
 					}
 					contentBytes = len(raw) + quotes + backslashes + 2 + ePrefix
-					contentRunes = utf8.RuneCountInString(raw) + quotes + backslashes + 2 + ePrefix
+					contentRunes = fastRuneCountString(raw) + quotes + backslashes + 2 + ePrefix
 				}
 			}
 
@@ -4825,18 +4825,9 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	}
 
 	// Advance to 1-based rune index `start` without allocating []rune.
-	startByte := 0
-	var runeIdx int64 = 1
-	for runeIdx < start {
-		if startByte >= len(s) {
-			return Int64Value(0), nil
-		}
-		_, sz := utf8.DecodeRuneInString(s[startByte:])
-		if sz <= 0 {
-			sz = 1
-		}
-		startByte += sz
-		runeIdx++
+	startByte, ok := fastAdvanceRunesString(s, start-1)
+	if !ok {
+		return Int64Value(0), nil
 	}
 
 	// Even zero-width patterns can match at most len(s)+1 times.
@@ -4874,7 +4865,7 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 	if endOpt == 1 {
 		targetByte = loc[pairIdx+1]
 	}
-	pos := start + int64(utf8.RuneCountInString(s[startByte:targetByte]))
+	pos := start + int64(fastRuneCountString(s[startByte:targetByte]))
 	return Int64Value(pos), nil
 }
 
