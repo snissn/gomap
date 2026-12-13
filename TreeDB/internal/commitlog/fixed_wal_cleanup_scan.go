@@ -93,6 +93,10 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		fixedWALCleanupScanChunkPool.Put(chunk)
 	}()
 
+	if workers > 1 && len(mapped) >= 1<<20 {
+		prefaultMappedReadOnly(mapped, workers)
+	}
+
 	pos := int64(fixedWALHeaderSize)
 	logical := int64(0)
 	var lastLSN uint64
@@ -105,7 +109,7 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 			probe := mapped[pos : pos+count]
 			if probe[0] == 0 && allZeroBytes(probe) {
 				rem := mapped[pos+count : capacity]
-				if len(rem) > 0 && bytes.Count(rem, []byte{0}) != len(rem) {
+				if len(rem) > 0 && !allZeroBytesParallel(rem, workers) {
 					return 0, false, false, nil
 				}
 				hitEOF = true
@@ -236,4 +240,88 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 	}
 
 	return logical, logical == 0, true, nil
+}
+
+// allZeroBytesParallel verifies that every byte in p is zero, using parallel
+// 32-byte word-OR scans with early exit for large zeroed fixed-WAL tails.
+func allZeroBytesParallel(p []byte, workers int) bool {
+	const (
+		minParallelBytes = 256 << 10
+		subChunkBytes    = 128 << 10
+	)
+	if len(p) == 0 {
+		return true
+	}
+	if workers <= 1 || len(p) < minParallelBytes {
+		return allZeroBytes(p)
+	}
+	wCount := min(workers, len(p)/subChunkBytes)
+	if wCount <= 1 {
+		return allZeroBytes(p)
+	}
+	var nonZero atomic.Bool
+	var wg sync.WaitGroup
+	chunkLen := (len(p) + wCount - 1) / wCount
+	chunkLen = (chunkLen + 31) &^ 31
+	for w := 0; w < wCount; w++ {
+		lo := w * chunkLen
+		if lo >= len(p) {
+			break
+		}
+		hi := min(lo+chunkLen, len(p))
+		wg.Add(1)
+		go func(slice []byte) {
+			defer wg.Done()
+			for off := 0; off < len(slice); off += subChunkBytes {
+				if nonZero.Load() {
+					return
+				}
+				end := min(off+subChunkBytes, len(slice))
+				if !allZeroBytes(slice[off:end]) {
+					nonZero.Store(true)
+					return
+				}
+			}
+		}(p[lo:hi])
+	}
+	wg.Wait()
+	return !nonZero.Load()
+}
+
+var prefaultMappedSink atomic.Uint64
+
+// prefaultMappedReadOnly touches one byte per OS page across workers so
+// read-only mmap page-table installation runs in parallel before the serial
+// fixed-WAL extent walk.
+func prefaultMappedReadOnly(mapped []byte, workers int) {
+	pageSize := os.Getpagesize()
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	wCount := min(workers, len(mapped)/(256<<10))
+	if wCount <= 1 {
+		return
+	}
+	chunkLen := ((len(mapped) + wCount - 1) / wCount)
+	chunkLen = ((chunkLen + pageSize - 1) / pageSize) * pageSize
+	var wg sync.WaitGroup
+	for w := 0; w < wCount; w++ {
+		lo := w * chunkLen
+		if lo >= len(mapped) {
+			break
+		}
+		hi := min(lo+chunkLen, len(mapped))
+		wg.Add(1)
+		go func(slice []byte) {
+			defer wg.Done()
+			var acc uint64
+			for off := 0; off < len(slice); off += pageSize {
+				acc += uint64(slice[off])
+			}
+			if acc == ^uint64(0) {
+				prefaultMappedSink.Store(acc)
+			}
+		}(mapped[lo:hi])
+	}
+	wg.Wait()
 }
