@@ -117,11 +117,13 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		g.projection == nil &&
 		len(g.templateRecords) == 0 &&
 		!bsonSetFieldsMayTouchAnyIndexPtr(&g.probe.meta, bsonItems)
+	skipOpeningClone := false
 	if primaryOnlyBSONSet && !(mode == updateBatchModeNoSecondaryUniqueIndexes && collectionMetaPtrHasSecondaryUniqueIndex(&g.probe.meta)) {
 		if len(bsonItems) == 0 {
 			return nil, true, nil
 		}
-		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDst("", bsonItems, resultDst)
+		skipOpeningClone = len(bsonItems) > 1 && len(g.probe.meta.Indexes) == 0 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
+		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDstWithOptions("", bsonItems, resultDst, skipOpeningClone)
 	} else {
 		if bsonItems != nil {
 			items, err = tx.prepareNativeBSONSetItems(c.name, bsonItems)
@@ -189,6 +191,12 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		tx.structuredBSONUpdate = bsonItems != nil
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		defer c.manager.exitChangeStreamCommit(csExclusive)
+		if csCaptured && skipOpeningClone {
+			// A change stream activated concurrently after we elided row.opening
+			// cloning; retry before committing so full PriorDocument pre-images
+			// are preserved for the change event.
+			return nil, false, backenddb.ErrConcurrentModification
+		}
 		var csDrafts []changeEventDraft
 		if csCaptured {
 			if bsonItems != nil {
@@ -405,14 +413,13 @@ func (t *NativeJSONTxn) setPrimaryOnlyNativePlan(g *nativeJSONTxnBinding) (bool,
 		effects   []txnhistory.Effect
 		plan      *nativeJSONLogicalInsert
 	)
+	plan = &g.singlePlan
 	if n == 1 {
 		mutations = g.singleMutation[:1]
 		effects = g.singleEffect[:1]
-		plan = &g.singlePlan
 	} else {
-		mutations = make([]memtable.COWMutation, n)
-		effects = make([]txnhistory.Effect, n)
-		plan = &nativeJSONLogicalInsert{}
+		mutations = t.allocBatchMutations(n)
+		effects = t.allocBatchEffects(n)
 	}
 	primaryNS := g.namespace()
 	j := 0

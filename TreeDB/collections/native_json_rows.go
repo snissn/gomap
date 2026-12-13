@@ -817,6 +817,8 @@ func (t *NativeJSONTxn) prefetchNativeOwnedUpdateBatchRows(g *nativeJSONTxnBindi
 	return t.prefetchNativeBatchRows(g, len(items), func(i int) []byte { return items[i].DocumentID })
 }
 
+var nonNilEmptyOpeningSentinel = []byte{}
+
 const nativePrefetchWorkerIdleTTL = 100 * time.Millisecond
 
 type nativePrefetchJob struct {
@@ -1016,8 +1018,12 @@ func (t *NativeJSONTxn) prefetchNativeBatchRows(g *nativeJSONTxnBinding, n int, 
 			} else if entry.Flags&node.FlagPointer != 0 {
 				ptrTasks = append(ptrTasks, nativePtrReadTask{itemIdx: i, ptr: entry.ValuePtr})
 			} else {
-				if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, entry.Value, true, false); err != nil {
+				row, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, entry.Value, true, false)
+				if err != nil {
 					return true, err
+				}
+				if row != nil && entry.Value != nil {
+					row.currentExclusive = true
 				}
 			}
 			continue
@@ -1176,6 +1182,10 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchInto(name string, input []B
 }
 
 func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input []BSONSetUpdateBatchItem, resultDst []UpdateBatchResult) (result []UpdateBatchResult, resultErr error) {
+	return t.updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name, input, resultDst, false)
+}
+
+func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name string, input []BSONSetUpdateBatchItem, resultDst []UpdateBatchResult, allowSkipOpeningClone bool) (result []UpdateBatchResult, resultErr error) {
 	if t == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -1261,6 +1271,16 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 			return nil, err
 		}
 	}
+	// On pooled multi-doc primary-only BSON updates with no secondary/text/
+	// vector indexes, no typed storage, no active change streams, and no RLS,
+	// row.opening bytes are never read — only row.opening != nil is checked
+	// for existence/docCountDelta. Preserve existence with a static sentinel
+	// instead of cloning the full document before in-place BSON patching.
+	skipOpeningClone := allowSkipOpeningClone && t.pooled && len(input) > 1 &&
+		len(g.probe.meta.Indexes) == 0 &&
+		len(g.probe.meta.TextIndexes) == 0 &&
+		len(g.probe.meta.VectorIndexes) == 0 &&
+		nativeBSONSetMeta(&g.probe.meta)
 	for i := range input {
 		var row *nativeJSONRow
 		if prefetched {
@@ -1279,7 +1299,11 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 		triedSameShape := false
 		if row.currentExclusive && len(row.current) >= 4 && int(binary.LittleEndian.Uint32(row.current[:4])) == len(row.current) {
 			if len(row.opening) > 0 && &row.opening[0] == &row.current[0] {
-				row.opening = bytes.Clone(row.opening)
+				if skipOpeningClone {
+					row.opening = nonNilEmptyOpeningSentinel
+				} else {
+					row.opening = bytes.Clone(row.opening)
+				}
 			}
 			triedSameShape = true
 			modified, sameShape, patchErr := callBSONSetUpdatePatchInPlace(spec, row.current)
@@ -1961,14 +1985,13 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 				effects   []txnhistory.Effect
 				plan      *nativeJSONLogicalInsert
 			)
+			plan = &g.singlePlan
 			if n == 1 {
 				mutations = g.singleMutation[:1]
 				effects = g.singleEffect[:1]
-				plan = &g.singlePlan
 			} else {
-				mutations = make([]memtable.COWMutation, n)
-				effects = make([]txnhistory.Effect, n)
-				plan = &nativeJSONLogicalInsert{}
+				mutations = t.allocBatchMutations(n)
+				effects = t.allocBatchEffects(n)
 			}
 			primaryNS := g.namespace()
 			for j, row := range g.rows.rows {
@@ -2083,12 +2106,11 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 			plan      *nativeJSONLogicalInsert
 			mutations []memtable.COWMutation
 		)
+		plan = &g.singlePlan
 		if len(direct.primaryEntries) == 1 {
-			plan = &g.singlePlan
 			mutations = g.singleMutation[:1]
 		} else {
-			plan = &nativeJSONLogicalInsert{}
-			mutations = make([]memtable.COWMutation, len(direct.primaryEntries))
+			mutations = t.allocBatchMutations(len(direct.primaryEntries))
 		}
 		*plan = nativeJSONLogicalInsert{name: g.name, incarnation: g.incarnation, bootstrap: t.imported, custody: t.custody, primaryPolicy: nativeInsertRootPolicy(direct, direct.primaryRootName), mutations: mutations}
 		g.plan = plan

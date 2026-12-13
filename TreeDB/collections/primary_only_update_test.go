@@ -1,14 +1,17 @@
 package collections
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openPrimaryOnlyTestDB(tb testing.TB, dir string, profile treedb.Profile) (*treedb.DB, *backenddb.DB, *CollectionManager) {
@@ -609,5 +612,176 @@ func BenchmarkPrimaryOnlyMutateDocument(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrimaryOnlyBSONBatchMemtableInPlaceAndChangeStreamPreImage(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	owner, _, mgr := openPrimaryOnlyTestDB(t, dir, treedb.ProfileCommandWALRelaxed)
+	defer func() { _ = owner.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bson_u7",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bson_u7")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const nDocs = 16
+	ids := make([][]byte, nDocs)
+	for i := 0; i < nDocs; i++ {
+		id := fmt.Sprintf("doc-%04d", i)
+		ids[i] = []byte(id)
+		doc, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: id},
+			{Key: "seq", Value: int64(0)},
+			{Key: "tag", Value: "init-tag"},
+			{Key: "pad", Value: "0123456789abcdef0123456789abcdef"},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := col.Insert(ids[i], doc); err != nil {
+			t.Fatalf("Insert(%s): %v", id, err)
+		}
+	}
+
+	// Wave 1 (no change stream, memtable-resident docs -> skipOpeningClone + in-place patch).
+	items := make([]BSONSetUpdateBatchItem, nDocs)
+	for i := 0; i < nDocs; i++ {
+		items[i] = BSONSetUpdateBatchItem{
+			DocumentID: ids[i],
+			Fields: []BSONSetField{
+				{Key: "seq", Value: mustBSONRawValue(t, int64(100+i))},
+			},
+		}
+	}
+	results, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
+	if err != nil || !batched {
+		t.Fatalf("UpdateBSONSetBatch wave 1: batched=%v err=%v", batched, err)
+	}
+	if len(results) != nDocs {
+		t.Fatalf("wave 1 len=%d want %d", len(results), nDocs)
+	}
+	for i, r := range results {
+		if !r.Matched || !r.Modified {
+			t.Fatalf("wave 1[%d]=%+v want matched+modified", i, r)
+		}
+	}
+
+	// Wave 2 (after checkpoint, disk-resident docs -> skipOpeningClone + in-place patch).
+	if err := owner.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	diskItems := []BSONSetUpdateBatchItem{
+		{DocumentID: ids[0], Fields: []BSONSetField{{Key: "seq", Value: mustBSONRawValue(t, int64(203))}}},
+		{DocumentID: ids[1], Fields: []BSONSetField{{Key: "seq", Value: mustBSONRawValue(t, int64(204))}}},
+		{DocumentID: ids[2], Fields: []BSONSetField{{Key: "seq", Value: mustBSONRawValue(t, int64(205))}}},
+	}
+	diskRes, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(diskItems)
+	if err != nil || !batched {
+		t.Fatalf("UpdateBSONSetBatch disk wave: batched=%v err=%v", batched, err)
+	}
+	for i, r := range diskRes {
+		if !r.Matched || !r.Modified {
+			t.Fatalf("disk wave[%d]=%+v want matched+modified", i, r)
+		}
+	}
+	raw0, err := col.Get(ids[0])
+	if err != nil {
+		t.Fatalf("Get(doc-0000): %v", err)
+	}
+	var m0 bson.M
+	if err := bson.Unmarshal(raw0, &m0); err != nil {
+		t.Fatalf("bson.Unmarshal: %v", err)
+	}
+	if got := m0["seq"].(int64); got != 203 {
+		t.Fatalf("doc-0000 seq=%d want 203", got)
+	}
+
+	// Wave 3 (with active change stream: prior document pre-image must be preserved, not sentinel).
+	stream, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection: "bson_u7",
+	})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	csItems := []BSONSetUpdateBatchItem{
+		{DocumentID: ids[0], Fields: []BSONSetField{{Key: "seq", Value: mustBSONRawValue(t, int64(301))}}},
+		{DocumentID: ids[1], Fields: []BSONSetField{{Key: "seq", Value: mustBSONRawValue(t, int64(302))}}},
+	}
+	if _, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(csItems); err != nil || !batched {
+		t.Fatalf("UpdateBSONSetBatch with change stream: batched=%v err=%v", batched, err)
+	}
+	ev := nextChangeEventWithTimeout(t, stream, 2*time.Second)
+	if len(ev.PriorDocument) == 0 {
+		t.Fatalf("expected non-empty PriorDocument when change stream is active")
+	}
+	var mb bson.M
+	if err := bson.Unmarshal(ev.PriorDocument, &mb); err != nil {
+		t.Fatalf("bson.Unmarshal(before): %v", err)
+	}
+	if got := mb["seq"].(int64); got != 203 {
+		t.Fatalf("change stream before seq=%d want 203", got)
+	}
+}
+
+func BenchmarkPrimaryOnlyBSONBatchUpdate16(b *testing.B) {
+	dir := b.TempDir()
+	owner, _, mgr := openPrimaryOnlyTestDB(b, dir, treedb.ProfileCommandWALRelaxed)
+	defer func() { _ = owner.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bench_bson",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bench_bson")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	const nDocs = 1024
+	ids := make([][]byte, nDocs)
+	for i := 0; i < nDocs; i++ {
+		id := fmt.Sprintf("doc-%06d", i)
+		ids[i] = []byte(id)
+		doc, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: id},
+			{Key: "seq", Value: int64(0)},
+			{Key: "status", Value: "active"},
+			{Key: "payload", Value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+		})
+		if err != nil {
+			b.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := col.Insert(ids[i], doc); err != nil {
+			b.Fatalf("Insert: %v", err)
+		}
+	}
+	items := make([]BSONSetUpdateBatchItem, 16)
+	for i := range items {
+		items[i] = BSONSetUpdateBatchItem{
+			DocumentID: ids[i*17],
+			Fields:     []BSONSetField{{Key: "seq", Value: mustBSONRawValue(b, int64(1))}},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v := mustBSONRawValue(b, int64(i+2))
+		for j := range items {
+			items[j].Fields[0].Value = v
+		}
+		res, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
+		if err != nil || !batched || len(res) != 16 {
+			b.Fatalf("UpdateBSONSetBatch: batched=%v len=%d err=%v", batched, len(res), err)
+		}
 	}
 }
