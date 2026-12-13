@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -1705,7 +1706,7 @@ func decodeTypedColumnPreparedDenseDictionariesSection(raw []byte, modes map[str
 	if err != nil {
 		return typedColumnPreparedDecodedDictionaries{}, err
 	}
-	if version != 1 {
+	if version != 1 && version != 2 {
 		return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared dense dictionaries unsupported version %d", version)
 	}
 	reserved, err := dec.u16()
@@ -1718,6 +1719,9 @@ func decodeTypedColumnPreparedDenseDictionariesSection(raw []byte, modes map[str
 	count, err := dec.u32()
 	if err != nil {
 		return typedColumnPreparedDecodedDictionaries{}, err
+	}
+	if version == 2 {
+		return decodeTypedColumnPreparedIndexedDictionariesSection(raw, &dec, count, modes)
 	}
 	if uint64(int(count)) != uint64(count) || int(count) > len(raw)/8+1 {
 		return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared dense dictionaries count=%d exceeds section bytes=%d", count, len(raw))
@@ -1799,6 +1803,249 @@ func decodeTypedColumnPreparedDenseDictionariesSection(raw []byte, modes map[str
 	return out, nil
 }
 
+const (
+	typedColumnPreparedDictIndexedFlagDense     uint16 = 1 << 0
+	typedColumnPreparedDictIndexedMinEntryBytes        = 36
+)
+
+type typedColumnPreparedIndexedDictionaryEntry struct {
+	name          string
+	entryCount    int
+	flags         uint16
+	codec         typedcolumn.Compression
+	offset        int
+	compressedLen int
+	rawLen        int
+}
+
+func decodeTypedColumnPreparedIndexedDictionariesSection(
+	raw []byte,
+	dec *typedColumnPreparedDictionaryDecoder,
+	count uint32,
+	modes map[string]typedColumnPreparedDictionaryRequestMode,
+) (typedColumnPreparedDecodedDictionaries, error) {
+	if uint64(int(count)) != uint64(count) || uint64(count)*typedColumnPreparedDictIndexedMinEntryBytes > uint64(len(raw)-dec.off) {
+		return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionaries count=%d exceeds remaining bytes=%d", count, len(raw)-dec.off)
+	}
+	entries := make([]typedColumnPreparedIndexedDictionaryEntry, 0, int(count))
+	seenNames := make(map[string]struct{}, int(count))
+	for i := 0; i < int(count); i++ {
+		name, err := dec.str()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		if _, exists := seenNames[name]; exists {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared duplicate dictionary %s", name)
+		}
+		seenNames[name] = struct{}{}
+		entryCountU32, err := dec.u32()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		if uint64(int(entryCountU32)) != uint64(entryCountU32) {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s entry count=%d overflows int", name, entryCountU32)
+		}
+		entryCount := int(entryCountU32)
+		flags, err := dec.u16()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		if flags&^typedColumnPreparedDictIndexedFlagDense != 0 {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s unsupported flags=0x%x", name, flags)
+		}
+		codecU16, err := dec.u16()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		if codecU16 > math.MaxUint8 {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s unsupported compression code=%d", name, codecU16)
+		}
+		codec := typedcolumn.Compression(codecU16)
+		switch codec {
+		case typedcolumn.CompressionNone,
+			typedcolumn.CompressionSnappy,
+			typedcolumn.CompressionLZ4,
+			typedcolumn.CompressionZSTD,
+			typedcolumn.CompressionMinLZ:
+		default:
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s unsupported compression=%s", name, codec)
+		}
+		offsetU64, err := dec.u64()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		compLenU64, err := dec.u64()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		rawLenU64, err := dec.u64()
+		if err != nil {
+			return typedColumnPreparedDecodedDictionaries{}, err
+		}
+		if offsetU64 > uint64(maxCollectionInt) || compLenU64 > uint64(maxCollectionInt) || rawLenU64 > uint64(maxCollectionInt) {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s lengths exceed host int", name)
+		}
+		offset := int(offsetU64)
+		compLen := int(compLenU64)
+		rawLen := int(rawLenU64)
+		if codec == typedcolumn.CompressionNone {
+			if compLen != rawLen {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s uncompressed len=%d raw=%d mismatch", name, compLen, rawLen)
+			}
+		} else {
+			if compLen == 0 || rawLen == 0 {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s compressed/raw len=(%d,%d) invalid", name, compLen, rawLen)
+			}
+			if rawLen > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s raw bytes=%d exceeds max=%d", name, rawLen, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
+			}
+		}
+		entryMinBytes := uint64(12)
+		if flags&typedColumnPreparedDictIndexedFlagDense != 0 {
+			entryMinBytes = 4
+		}
+		if uint64(entryCount)*entryMinBytes > uint64(rawLen) {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s entries=%d exceeds raw bytes=%d", name, entryCount, rawLen)
+		}
+		entries = append(entries, typedColumnPreparedIndexedDictionaryEntry{
+			name:          name,
+			entryCount:    entryCount,
+			flags:         flags,
+			codec:         codec,
+			offset:        offset,
+			compressedLen: compLen,
+			rawLen:        rawLen,
+		})
+	}
+	expectedOffset := dec.off
+	for _, entry := range entries {
+		if entry.offset != expectedOffset {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s offset=%d want %d", entry.name, entry.offset, expectedOffset)
+		}
+		if entry.compressedLen > len(raw)-expectedOffset {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s offset=%d len=%d exceeds section bytes=%d", entry.name, entry.offset, entry.compressedLen, len(raw))
+		}
+		expectedOffset += entry.compressedLen
+	}
+	if expectedOffset != len(raw) {
+		return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionaries trailing bytes=%d", len(raw)-expectedOffset)
+	}
+
+	out := typedColumnPreparedDecodedDictionaries{
+		Forward:      make(map[string]map[string]int64, typedColumnPreparedDictionaryDecodeCapacity(int(count), modes, func(mode typedColumnPreparedDictionaryRequestMode) bool { return mode.Forward })),
+		Reverse:      make(map[string]map[int64]string, typedColumnPreparedDictionaryDecodeCapacity(int(count), modes, func(mode typedColumnPreparedDictionaryRequestMode) bool { return mode.Reverse })),
+		ValuesByCode: make(map[string][]string, typedColumnPreparedDictionaryDecodeCapacity(int(count), modes, func(mode typedColumnPreparedDictionaryRequestMode) bool { return mode.ValuesByCode })),
+	}
+
+	for _, entry := range entries {
+		mode := typedColumnPreparedDictionaryModeFor(modes, entry.name)
+		if !typedColumnPreparedDictionaryModeRequested(mode) {
+			continue
+		}
+		var blockBytes []byte
+		if entry.rawLen == 0 {
+			if entry.codec != typedcolumn.CompressionNone || entry.compressedLen != 0 || entry.entryCount != 0 {
+				return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s empty block invalid codec=%s comp=%d entries=%d", entry.name, entry.codec, entry.compressedLen, entry.entryCount)
+			}
+		} else {
+			var err error
+			blockBytes, err = decodeTypedColumnPreparedDictionarySectionBytes(typedcolumn.ColumnPartImageSection{
+				Compression: entry.codec,
+				Length:      entry.compressedLen,
+				RawBytes:    entry.rawLen,
+			}, raw[entry.offset:entry.offset+entry.compressedLen])
+			if err != nil {
+				return typedColumnPreparedDecodedDictionaries{}, err
+			}
+		}
+		blockDec := typedColumnPreparedDictionaryDecoder{data: blockBytes}
+		isDense := entry.flags&typedColumnPreparedDictIndexedFlagDense != 0
+		var values map[string]int64
+		if mode.Forward {
+			values = make(map[string]int64, entry.entryCount)
+		}
+		var codes map[int64]string
+		if mode.Reverse || (!isDense && mode.Forward) {
+			codes = make(map[int64]string, entry.entryCount)
+		}
+		var valuesByCode []string
+		var valuesByCodeSeen []bool
+		if mode.ValuesByCode {
+			valuesByCode = make([]string, entry.entryCount)
+			if !isDense {
+				valuesByCodeSeen = make([]bool, entry.entryCount)
+			}
+		}
+		if isDense {
+			for j := 0; j < entry.entryCount; j++ {
+				value, err := blockDec.str()
+				if err != nil {
+					return typedColumnPreparedDecodedDictionaries{}, err
+				}
+				if mode.Forward {
+					if _, exists := values[value]; exists {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared duplicate dictionary value %s in %s", value, entry.name)
+					}
+					values[value] = int64(j)
+				}
+				if mode.Reverse {
+					codes[int64(j)] = value
+				}
+				if valuesByCode != nil {
+					valuesByCode[j] = value
+				}
+			}
+		} else {
+			for j := 0; j < entry.entryCount; j++ {
+				code, err := blockDec.i64()
+				if err != nil {
+					return typedColumnPreparedDecodedDictionaries{}, err
+				}
+				value, err := blockDec.str()
+				if err != nil {
+					return typedColumnPreparedDecodedDictionaries{}, err
+				}
+				if mode.Forward {
+					if _, exists := values[value]; exists {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared duplicate dictionary value %s in %s", value, entry.name)
+					}
+					values[value] = code
+				}
+				if codes != nil {
+					if previous, exists := codes[code]; exists {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared duplicate dictionary code %d in %s for %q and %q", code, entry.name, previous, value)
+					}
+					codes[code] = value
+				}
+				if valuesByCode != nil {
+					if code < 0 || uint64(code) >= uint64(len(valuesByCode)) {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared dictionary code %d in %s outside cardinality=%d", code, entry.name, len(valuesByCode))
+					}
+					codeIdx := int(code)
+					if valuesByCodeSeen[codeIdx] {
+						return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared duplicate dictionary code %d in %s", code, entry.name)
+					}
+					valuesByCodeSeen[codeIdx] = true
+					valuesByCode[codeIdx] = value
+				}
+			}
+		}
+		if blockDec.off != len(blockBytes) {
+			return typedColumnPreparedDecodedDictionaries{}, fmt.Errorf("collections: typed-column prepared indexed dictionary %s trailing bytes=%d", entry.name, len(blockBytes)-blockDec.off)
+		}
+		if mode.Forward {
+			out.Forward[entry.name] = values
+		}
+		if mode.Reverse {
+			out.Reverse[entry.name] = codes
+		}
+		if mode.ValuesByCode {
+			out.ValuesByCode[entry.name] = valuesByCode
+		}
+	}
+	return out, nil
+}
+
 func typedColumnPreparedDictionaryModesFromNames(requested map[string]struct{}) map[string]typedColumnPreparedDictionaryRequestMode {
 	if requested == nil {
 		return nil
@@ -1857,6 +2104,15 @@ func (d *typedColumnPreparedDictionaryDecoder) i64() (int64, error) {
 		return 0, fmt.Errorf("collections: typed-column prepared dictionary truncated i64 at offset=%d", d.off)
 	}
 	v := int64(binary.LittleEndian.Uint64(d.data[d.off:]))
+	d.off += 8
+	return v, nil
+}
+
+func (d *typedColumnPreparedDictionaryDecoder) u64() (uint64, error) {
+	if len(d.data)-d.off < 8 {
+		return 0, fmt.Errorf("collections: typed-column prepared dictionary truncated u64 at offset=%d", d.off)
+	}
+	v := binary.LittleEndian.Uint64(d.data[d.off:])
 	d.off += 8
 	return v, nil
 }

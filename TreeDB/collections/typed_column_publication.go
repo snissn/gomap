@@ -591,7 +591,10 @@ func buildTypedColumnPartImageFromPreparedBatchWithCodec(prepared *typedColumnAd
 		PartBuild:          part.Metrics.PartBuild,
 	}
 	imageStart := time.Now()
-	image, err := part.buildImage()
+	if part == nil || part.Part == nil {
+		return typedColumnPartImageBuildResult{}, errors.New("collections: nil typed-column adapter part")
+	}
+	image, err := typedcolumn.BuildColumnPartImage(part.Part, typedColumnPublicationImageOptions(part))
 	if err != nil {
 		return typedColumnPartImageBuildResult{}, err
 	}
@@ -641,7 +644,7 @@ func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPr
 		PartBuild:          part.Metrics.PartBuild,
 	}
 	imageStart := time.Now()
-	img, err := typedcolumn.PrepareColumnPartImage(part.Part, part.imageOptions())
+	img, err := typedcolumn.PrepareColumnPartImage(part.Part, typedColumnPublicationImageOptions(part))
 	if err != nil {
 		return nil, err
 	}
@@ -677,6 +680,31 @@ func (p *preparedTypedColumnPartImage) finalize(partID uint64) (typedColumnPartI
 		Metrics:                   metrics,
 		ordinaryGraphSourceCodecs: p.ordinaryGraphSourceCodecs,
 	}, nil
+}
+
+func typedColumnPublicationImageOptions(part *typedColumnAdapterPart) typedcolumn.ColumnPartImageOptions {
+	imageOpts := part.imageOptions()
+	if typedColumnPublicationShouldUsePerColumnDictBlocks(part) {
+		imageOpts.PerColumnDictionaryBlocks = true
+	}
+	return imageOpts
+}
+
+func typedColumnPublicationShouldUsePerColumnDictBlocks(part *typedColumnAdapterPart) bool {
+	if part == nil || len(part.Dictionary) < 2 {
+		return false
+	}
+	dataDictCols := 0
+	for name := range part.Dictionary {
+		if name == typedColumnAdapterMetadataDictionary {
+			continue
+		}
+		dataDictCols++
+		if dataDictCols >= 2 {
+			return true
+		}
+	}
+	return false
 }
 
 func typedColumnPublicationDictionaryModes(fields []TypedStorageField) map[string]typedColumnAdapterDictionaryMode {
