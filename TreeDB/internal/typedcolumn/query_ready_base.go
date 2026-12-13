@@ -272,6 +272,9 @@ func EstimateQueryReadyGlobalDictUpperBound(image ColumnPartImage) int64 {
 		if raw < 0 {
 			raw = 0
 		}
+		if v2Raw, ok := indexedDictionarySectionUncompressedBytes(image, sec); ok && v2Raw > raw {
+			raw = v2Raw
+		}
 		// Each serialized dictionary entry occupies at least 4 bytes (offset/len)
 		// in RawBytes, so codeCount*4 <= raw. QRGD stores unique string bytes +
 		// 4-byte end offsets (<= raw) plus a 4-byte local-to-global remap per
@@ -279,6 +282,45 @@ func EstimateQueryReadyGlobalDictUpperBound(image ColumnPartImage) int64 {
 		total += raw*2 + 256
 	}
 	return total
+}
+
+func indexedDictionarySectionUncompressedBytes(image ColumnPartImage, sec ColumnPartImageSection) (int64, bool) {
+	if sec.Encoding != EncodingDictionaryDense || sec.Compression != CompressionNone {
+		return 0, false
+	}
+	if sec.Offset < 0 || sec.Length < dictionaryIndexedHeaderBytes || sec.Offset > len(image.Bytes) || sec.Length > len(image.Bytes)-sec.Offset {
+		return 0, false
+	}
+	payload := image.Bytes[sec.Offset : sec.Offset+sec.Length]
+	dec := columnPartImageDecoder{data: payload}
+	magic, err := dec.u32()
+	if err != nil || magic != dictionaryDenseMagic {
+		return 0, false
+	}
+	version, err := dec.u16()
+	if err != nil || version != dictionaryIndexedVersion {
+		return 0, false
+	}
+	reserved, err := dec.u16()
+	if err != nil || reserved != 0 {
+		return 0, false
+	}
+	count, err := dec.u32()
+	if err != nil {
+		return 0, false
+	}
+	table, err := parseIndexedDictionaryTable(payload, &dec, count)
+	if err != nil {
+		return 0, false
+	}
+	total := int64(dec.offset)
+	for _, entry := range table {
+		if int64(entry.rawLen) > math.MaxInt64-total {
+			return math.MaxInt64, true
+		}
+		total += int64(entry.rawLen)
+	}
+	return total, true
 }
 
 type QueryReadyBaseStreamingPlanner struct {

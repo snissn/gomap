@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
@@ -377,8 +378,17 @@ func TestI4bDictV2PreparedStateDecode(t *testing.T) {
 }
 
 func TestI4bDictV2PublishedCollectionMultiColumnDefaultAndSelectiveDecompression(t *testing.T) {
-	db := openTypedColumnInt64ScanDB(t)
-	defer func() { _ = db.Close() }()
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	db := openCollectionCommandWALDB(t, dir)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
 
 	mgr := NewCollectionManager(db)
 
@@ -572,5 +582,56 @@ func TestI4bDictV2PublishedCollectionMultiColumnDefaultAndSelectiveDecompression
 		if len(sSecBytes) >= 6 && binary.LittleEndian.Uint16(sSecBytes[4:6]) == 2 {
 			t.Fatalf("single-dictionary-column part unexpectedly used v2 indexed format")
 		}
+	}
+
+	// 3. Verify native read capacity preflight inspects v2 per-column raw_len
+	// (strictly > stored compressed section length for compressible strings).
+	v2RawBound, v2EntryCount, isV2, err := nativeTypedIndexedDictionarySectionBounds(rawPart, sec)
+	if err != nil {
+		t.Fatalf("nativeTypedIndexedDictionarySectionBounds: %v", err)
+	}
+	if !isV2 {
+		t.Fatalf("expected isV2=true for published multi-column dictionary section")
+	}
+	if v2RawBound <= uint64(sec.Length) {
+		t.Fatalf("v2RawBound=%d want > stored section length=%d for compressible dictionaries", v2RawBound, sec.Length)
+	}
+	if v2EntryCount < uint64(totalRows) {
+		t.Fatalf("v2EntryCount=%d want >= %d", v2EntryCount, totalRows)
+	}
+
+	// 4. Close and reopen the database to verify persisted v2 dictionary layout
+	// survives restart and serves dictionary-backed metadata and point queries.
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close before reopen: %v", err)
+	}
+	closed = true
+
+	reopenedDB := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = reopenedDB.Close() }()
+	reopenedMgr := NewCollectionManager(reopenedDB)
+	reopenedCol, err := reopenedMgr.OpenCollection("events_v2_multi")
+	if err != nil {
+		t.Fatalf("OpenCollection(multi) after reopen: %v", err)
+	}
+	resAfterReopen, err := reopenedCol.QueryColumnMetadataAggregates(context.Background(), specs)
+	if err != nil {
+		t.Fatalf("QueryColumnMetadataAggregates after reopen: %v", err)
+	}
+	if resAfterReopen.Values[0].String != "ap-south" || resAfterReopen.Values[1].String != "us-west" {
+		t.Fatalf("reopened region min/max=(%q,%q) want (ap-south,us-west)", resAfterReopen.Values[0].String, resAfterReopen.Values[1].String)
+	}
+	if resAfterReopen.Values[2].String != "click" || resAfterReopen.Values[3].String != "view" {
+		t.Fatalf("reopened category min/max=(%q,%q) want (click,view)", resAfterReopen.Values[2].String, resAfterReopen.Values[3].String)
+	}
+	if resAfterReopen.Values[4].Int64 != totalRows {
+		t.Fatalf("reopened count(*)=%d want %d", resAfterReopen.Values[4].Int64, totalRows)
+	}
+	gotDoc, err := reopenedCol.Get(ids[totalRows-1])
+	if err != nil {
+		t.Fatalf("Get after reopen: %v", err)
+	}
+	if string(gotDoc) != string(docs[totalRows-1]) {
+		t.Fatalf("Get after reopen=%s want %s", gotDoc, docs[totalRows-1])
 	}
 }
