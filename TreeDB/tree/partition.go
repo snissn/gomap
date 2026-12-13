@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 
+	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -19,11 +20,22 @@ const (
 	maxPartitionInternalPages = 256
 )
 
-type partitionInterval struct {
+type partitionSpan struct {
 	start    []byte // nil means unbounded below (-inf)
 	end      []byte // nil means unbounded above (+inf)
+	node     node.Node
+	hasNode  bool
+	loIdx    int // inclusive child index in node (valid when hasNode)
+	hiIdx    int // exclusive child index in node (valid when hasNode)
 	childRef page.ChildRef
 	isLeaf   bool
+}
+
+func (s *partitionSpan) units() int {
+	if s.hasNode {
+		return s.hiIdx - s.loIdx
+	}
+	return 1
 }
 
 func normalizeKeyBound(b []byte) []byte {
@@ -63,6 +75,46 @@ func isEmptyKeyInterval(lo, hi []byte) bool {
 	return len(lo) > 0 && len(hi) > 0 && bytes.Compare(lo, hi) >= 0
 }
 
+// internalChildIndexRange finds the half-open child index range [loIdx, hiIdx)
+// of internal node n whose key intervals overlap [start, end). It uses O(log N)
+// binary search and decodes at most one separator key instead of materializing
+// all entries of the internal page.
+func internalChildIndexRange(n *node.Node, start, end []byte) (loIdx, hiIdx int, err error) {
+	count := int(n.Count())
+	if count == 0 {
+		return 0, 0, nil
+	}
+	if count == 1 {
+		return 0, 1, nil
+	}
+	loIdx = 0
+	if len(start) > 0 {
+		idx, _ := n.SearchInternal(start)
+		loIdx = int(idx)
+	}
+	hiIdx = count
+	if len(end) > 0 {
+		idx, _ := n.SearchInternal(end)
+		if idx == 0 {
+			hiIdx = 1
+		} else {
+			sep, _, entryErr := n.GetInternalEntryRefView(idx)
+			if entryErr != nil {
+				return 0, 0, entryErr
+			}
+			if bytes.Compare(sep, end) >= 0 {
+				hiIdx = int(idx)
+			} else {
+				hiIdx = int(idx) + 1
+			}
+		}
+	}
+	if loIdx >= hiIdx {
+		return 0, 0, nil
+	}
+	return loIdx, hiIdx, nil
+}
+
 // PartitionKeyRanges splits [start, end) into at most maxPartitions contiguous,
 // non-empty KeyRanges by inspecting only internal routing pages (never reading
 // outer-leaf / leaf-vlog pages). The union of the returned ranges covers every
@@ -96,142 +148,227 @@ func (t *Tree) PartitionKeyRanges(start, end []byte, maxPartitions int) ([]KeyRa
 		return nil, errors.New("invalid page type")
 	}
 
-	targetIntervals := maxPartitions * 2
-	if targetIntervals < maxPartitions {
-		// Overflow guard for extreme maxPartitions.
-		targetIntervals = maxPartitions
+	rootLo, rootHi, err := internalChildIndexRange(&rootNode, normStart, normEnd)
+	if err != nil {
+		return nil, err
+	}
+	if rootHi <= rootLo {
+		return nil, nil
 	}
 
-	level := []partitionInterval{{
+	visited := make(map[uint64]struct{}, 16)
+	visited[t.rootPageID] = struct{}{}
+	internalPagesRead := 1
+
+	frontier := []partitionSpan{{
 		start:    normStart,
 		end:      normEnd,
+		node:     rootNode,
+		hasNode:  true,
+		loIdx:    rootLo,
+		hiIdx:    rootHi,
 		childRef: page.PageChildRef(t.rootPageID),
 	}}
-	visited := make(map[uint64]struct{}, 16)
-	internalPagesRead := 0
+	totalUnits := rootHi - rootLo
 
-	for depth := 0; depth < maxPartitionBFSDepth; depth++ {
-		if len(level) >= targetIntervals || internalPagesRead >= maxPartitionInternalPages {
-			break
-		}
-		nextLevel := make([]partitionInterval, 0, len(level)*2)
+	// Expand BFS levels only while the frontier has fewer child slots than
+	// maxPartitions. Because totalUnits < maxPartitions on every expanded level,
+	// we only ever inspect at most maxPartitions-1 child internal pages per
+	// level, and we never decode all separator keys of the final level's nodes.
+	for depth := 1; depth < maxPartitionBFSDepth && totalUnits < maxPartitions && internalPagesRead < maxPartitionInternalPages; depth++ {
+		nextFrontier := make([]partitionSpan, 0, totalUnits)
+		nextTotal := 0
 		expandedAny := false
-		for i := 0; i < len(level); i++ {
-			item := level[i]
-			if item.isLeaf || item.childRef.Kind != page.ChildRefPage || item.childRef.Page == 0 {
-				nextLevel = append(nextLevel, item)
-				continue
-			}
-			if internalPagesRead >= maxPartitionInternalPages {
-				nextLevel = append(nextLevel, level[i:]...)
-				break
-			}
-			if _, seen := visited[item.childRef.Page]; seen {
-				item.isLeaf = true
-				nextLevel = append(nextLevel, item)
+
+		for i := 0; i < len(frontier); i++ {
+			sp := &frontier[i]
+			if !sp.hasNode || sp.isLeaf {
+				nextFrontier = append(nextFrontier, *sp)
+				nextTotal += sp.units()
 				continue
 			}
 
-			n := rootNode
-			if !(depth == 0 && i == 0 && item.childRef.Page == t.rootPageID) {
-				var loadErr error
-				n, loadErr = t.loadNodeView(item.childRef.Page, verifyAlways)
-				if loadErr != nil {
-					return nil, loadErr
-				}
-			}
-			switch n.Type() {
-			case page.PageTypeLeaf, page.PageTypePrimaryDirectory:
-				item.isLeaf = true
-				nextLevel = append(nextLevel, item)
-				continue
-			case page.PageTypeInternal:
-				// Expand below.
-			default:
-				return nil, errors.New("invalid page type")
-			}
-
-			visited[item.childRef.Page] = struct{}{}
-			internalPagesRead++
-
-			count := int(n.Count())
-			if count == 0 {
-				item.isLeaf = true
-				nextLevel = append(nextLevel, item)
-				continue
-			}
-
-			// Decode and clone all entries up front because InternalBaseDelta
-			// views reuse a per-node scratch buffer across calls.
-			seps := make([][]byte, count)
-			refs := make([]page.ChildRef, count)
-			for idx := 0; idx < count; idx++ {
-				keyView, childRef, entryErr := n.GetInternalEntryRefView(uint16(idx))
+			spanLen := sp.hiIdx - sp.loIdx
+			// Decode only the active [loIdx, hiIdx) slice of this internal node
+			// (total across the entire level is < maxPartitions).
+			seps := make([][]byte, spanLen)
+			refs := make([]page.ChildRef, spanLen)
+			for off := 0; off < spanLen; off++ {
+				idx := sp.loIdx + off
+				keyView, childRef, entryErr := sp.node.GetInternalEntryRefView(uint16(idx))
 				if entryErr != nil {
 					return nil, entryErr
 				}
 				if idx > 0 {
-					seps[idx] = bytes.Clone(keyView)
+					seps[off] = bytes.Clone(keyView)
 				}
-				refs[idx] = childRef
+				refs[off] = childRef
 			}
 
-			expandedAny = true
-			for idx := 0; idx < count; idx++ {
+			for off := 0; off < spanLen; off++ {
+				idx := sp.loIdx + off
 				var childLow []byte
 				if idx == 0 {
-					childLow = item.start
+					childLow = sp.start
 				} else {
-					childLow = seps[idx]
+					childLow = seps[off]
 				}
 				var childHigh []byte
-				if idx < count-1 {
-					childHigh = seps[idx+1]
+				if off+1 < spanLen {
+					childHigh = seps[off+1]
+				} else if sp.hiIdx < int(sp.node.Count()) {
+					nextKey, _, entryErr := sp.node.GetInternalEntryRefView(uint16(sp.hiIdx))
+					if entryErr != nil {
+						return nil, entryErr
+					}
+					childHigh = bytes.Clone(nextKey)
 				} else {
-					childHigh = item.end
+					childHigh = sp.end
 				}
 
-				lo := maxLowerBound(childLow, item.start)
-				hi := minUpperBound(childHigh, item.end)
+				lo := maxLowerBound(childLow, sp.start)
+				hi := minUpperBound(childHigh, sp.end)
 				if isEmptyKeyInterval(lo, hi) {
 					continue
 				}
-				nextLevel = append(nextLevel, partitionInterval{
+
+				ref := refs[off]
+				if ref.Kind != page.ChildRefPage || ref.Page == 0 || internalPagesRead >= maxPartitionInternalPages {
+					nextFrontier = append(nextFrontier, partitionSpan{
+						start:    lo,
+						end:      hi,
+						childRef: ref,
+						isLeaf:   true,
+					})
+					nextTotal++
+					continue
+				}
+				if _, seen := visited[ref.Page]; seen {
+					nextFrontier = append(nextFrontier, partitionSpan{
+						start:    lo,
+						end:      hi,
+						childRef: ref,
+						isLeaf:   true,
+					})
+					nextTotal++
+					continue
+				}
+
+				childNode, loadErr := t.loadNodeView(ref.Page, verifyAlways)
+				if loadErr != nil {
+					return nil, loadErr
+				}
+				switch childNode.Type() {
+				case page.PageTypeLeaf, page.PageTypePrimaryDirectory:
+					nextFrontier = append(nextFrontier, partitionSpan{
+						start:    lo,
+						end:      hi,
+						childRef: ref,
+						isLeaf:   true,
+					})
+					nextTotal++
+					continue
+				case page.PageTypeInternal:
+					// Expand lazily via [cLo, cHi) without decoding all entries.
+				default:
+					return nil, errors.New("invalid page type")
+				}
+
+				visited[ref.Page] = struct{}{}
+				internalPagesRead++
+				if childNode.Count() == 0 {
+					nextFrontier = append(nextFrontier, partitionSpan{
+						start:    lo,
+						end:      hi,
+						childRef: ref,
+						isLeaf:   true,
+					})
+					nextTotal++
+					continue
+				}
+
+				cLo, cHi, rangeErr := internalChildIndexRange(&childNode, lo, hi)
+				if rangeErr != nil {
+					return nil, rangeErr
+				}
+				if cHi <= cLo {
+					continue
+				}
+				expandedAny = true
+				nextFrontier = append(nextFrontier, partitionSpan{
 					start:    lo,
 					end:      hi,
-					childRef: refs[idx],
-					isLeaf:   refs[idx].Kind != page.ChildRefPage,
+					node:     childNode,
+					hasNode:  true,
+					loIdx:    cLo,
+					hiIdx:    cHi,
+					childRef: ref,
 				})
+				nextTotal += cHi - cLo
 			}
 		}
-		level = nextLevel
-		if !expandedAny || len(level) == 0 {
+
+		frontier = nextFrontier
+		totalUnits = nextTotal
+		if !expandedAny || len(frontier) == 0 || totalUnits == 0 {
 			break
 		}
 	}
 
-	if len(level) == 0 {
+	if len(frontier) == 0 || totalUnits == 0 {
 		return nil, nil
 	}
-	if len(level) <= maxPartitions {
-		out := make([]KeyRange, len(level))
-		for i, iv := range level {
-			out[i] = KeyRange{
-				Start: bytes.Clone(iv.start),
-				End:   bytes.Clone(iv.end),
-			}
-		}
-		return out, nil
+
+	numParts := totalUnits
+	if numParts > maxPartitions {
+		numParts = maxPartitions
+	}
+	if numParts <= 1 {
+		return []KeyRange{{Start: normStart, End: normEnd}}, nil
 	}
 
-	out := make([]KeyRange, maxPartitions)
-	for g := 0; g < maxPartitions; g++ {
-		from := (g * len(level)) / maxPartitions
-		to := ((g + 1) * len(level)) / maxPartitions
-		out[g] = KeyRange{
-			Start: bytes.Clone(level[from].start),
-			End:   bytes.Clone(level[to-1].end),
+	out := make([]KeyRange, 0, numParts)
+	prev := normStart
+	fIdx := 0
+	fStartUnit := 0
+
+	for g := 1; g < numParts; g++ {
+		targetUnit := (g * totalUnits) / numParts
+		for fIdx < len(frontier) {
+			u := frontier[fIdx].units()
+			if targetUnit < fStartUnit+u {
+				break
+			}
+			fStartUnit += u
+			fIdx++
 		}
+		if fIdx >= len(frontier) {
+			break
+		}
+		sp := &frontier[fIdx]
+		local := targetUnit - fStartUnit
+		var splitKey []byte
+		if local == 0 {
+			splitKey = bytes.Clone(sp.start)
+		} else {
+			childIdx := sp.loIdx + local
+			keyView, _, entryErr := sp.node.GetInternalEntryRefView(uint16(childIdx))
+			if entryErr != nil {
+				return nil, entryErr
+			}
+			clamped := maxLowerBound(keyView, sp.start)
+			clamped = minUpperBound(clamped, sp.end)
+			splitKey = bytes.Clone(clamped)
+		}
+		if isEmptyKeyInterval(prev, splitKey) {
+			continue
+		}
+		out = append(out, KeyRange{Start: prev, End: splitKey})
+		prev = splitKey
+	}
+
+	if len(out) == 0 || !isEmptyKeyInterval(prev, normEnd) {
+		out = append(out, KeyRange{Start: prev, End: normEnd})
 	}
 	return out, nil
 }

@@ -523,6 +523,90 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 	return nil, false, nil, false
 }
 
+// readBatchAppend resolves all pointers in ptrs (all targeting the same grouped
+// frame at start) from the decoded grouped-frame cache, pinning the backing
+// buffer so slot.mu.RLock is released before copying/decoding each value.
+func (c *groupedFrameCache) readBatchAppend(
+	start int64,
+	verifyCRC bool,
+	expectedK int,
+	expectedOffsets *[MaxFrameK + 1]uint32,
+	expectedRawLen uint32,
+	ptrs []page.ValuePtr,
+	dst [][]byte,
+	f *File,
+) (hit bool, err error) {
+	if c == nil || c.capacity <= 0 || len(c.shards) == 0 || len(ptrs) == 0 || len(dst) < len(ptrs) {
+		return false, nil
+	}
+	if expectedK <= 0 || expectedK > MaxFrameK {
+		return true, ErrCorrupt
+	}
+	s := c.shardFor(start, verifyCRC)
+	if s == nil || s.cap <= 0 {
+		return false, nil
+	}
+	if !s.allocated.Load() {
+		c.recordMiss(start)
+		return false, nil
+	}
+	slots := s.slots
+	wantFP := groupedFrameCacheHash(start, verifyCRC) | 1
+	var (
+		raw    []byte
+		pinned *groupedFrameRawBuf
+		found  bool
+	)
+	for i := range slots {
+		slot := &slots[i]
+		if slot.fp.Load() != wantFP {
+			continue
+		}
+		slot.mu.RLock()
+		if slot.fp.Load() != wantFP || !slot.valid || slot.start != start || slot.verifyCRC != verifyCRC || slot.k != expectedK || slot.rawLen != expectedRawLen || !groupedFrameOffsetsEqual(&slot.offsets, expectedOffsets, expectedK) {
+			slot.mu.RUnlock()
+			continue
+		}
+		if uint32(len(slot.raw)) != expectedRawLen || slot.offsets[slot.k] != expectedRawLen {
+			slot.mu.RUnlock()
+			c.recordHit(start)
+			return true, ErrCorrupt
+		}
+		raw = slot.raw
+		if len(raw) > 0 {
+			pinned = slot.buf
+			if pinned == nil {
+				slot.mu.RUnlock()
+				c.recordMiss(start)
+				return false, nil
+			}
+			pinned.refs.Add(1)
+		}
+		slot.mu.RUnlock()
+		c.recordHit(start)
+		found = true
+		break
+	}
+	if !found {
+		c.recordMiss(start)
+		return false, nil
+	}
+	if pinned != nil {
+		defer c.releaseRawBuf(pinned, false)
+	}
+	for i, ptr := range ptrs {
+		subIndex := int(page.ValuePtrSubIndex(ptr))
+		valStart := expectedOffsets[subIndex]
+		valEnd := expectedOffsets[subIndex+1]
+		out, valErr := f.appendGroupedBatchValue(dst[i][:0], raw[valStart:valEnd])
+		if valErr != nil {
+			return true, valErr
+		}
+		dst[i] = out
+	}
+	return true, nil
+}
+
 // readByOffsetTo satisfies unverified (!verifyCRC) non-mmap grouped-frame reads
 // directly from the cache before issuing a file ReadAt. Verified reads must
 // validate the on-disk record CRC32 first and then use readTo to skip decode.

@@ -1059,7 +1059,7 @@ func nativeParRunRanges(
 						needAdvance = false
 					}
 					for curIt.Valid() {
-						value, ptr, flags, _ := iterator.UnsafeEntryWithRevision(curIt)
+						value, ptr, flags := curIt.UnsafeEntry()
 						if err := curIt.Error(); err != nil {
 							_ = closeCur()
 							return BorrowedDocumentRecord{}, false, err
@@ -1500,7 +1500,7 @@ func nativeParRunPartitions(
 					needAdvance = false
 				}
 				for curIt.Valid() {
-					value, ptr, flags, _ := iterator.UnsafeEntryWithRevision(curIt)
+					value, ptr, flags := curIt.UnsafeEntry()
 					if err := curIt.Error(); err != nil {
 						done = true
 						return BorrowedDocumentRecord{}, false, err

@@ -418,32 +418,33 @@ func (s *combinedLeafKeyState) rebuildAt(index uint16) (key []byte, flags byte, 
 }
 
 type Iterator struct {
-	owned             bool
-	nodeKeyScratch    []byte
-	ownedStack        []CursorItem
-	boundedLeafReader func(page.LeafLogPtr, []byte) ([]byte, error)
-	tree              *Tree
-	stack             []CursorItem
-	stackBuf          [16]CursorItem
-	leafState         combinedLeafKeyState
-	start             []byte
-	end               []byte
-	valid             bool
-	err               error
-	currKey           []byte
-	currVal           []byte
-	currPtr           page.ValuePtr
-	flags             byte
-	valOK             bool
-	ptrOK             bool
-	ptrScratch        []byte
-	leafRefScratch    []byte
-	leafSession       LeafLogReadAheadSession
-	vlogAppender      vlogUnsafeAppender
-	vlogBatcher       vlogUnsafeBatchAppender
-	vlogKeyReader     vlogUnsafeKeyReader
-	vlogKeyAppender   vlogUnsafeKeyAppender
-	vlogKeyBatcher    vlogUnsafeKeyBatchAppender
+	owned               bool
+	nodeKeyScratch      []byte
+	ownedStack          []CursorItem
+	boundedLeafReader   func(page.LeafLogPtr, []byte) ([]byte, error)
+	tree                *Tree
+	stack               []CursorItem
+	stackBuf            [16]CursorItem
+	leafState           combinedLeafKeyState
+	internalChildCursor node.InternalChildCursor
+	start               []byte
+	end                 []byte
+	valid               bool
+	err                 error
+	currKey             []byte
+	currVal             []byte
+	currPtr             page.ValuePtr
+	flags               byte
+	valOK               bool
+	ptrOK               bool
+	ptrScratch          []byte
+	leafRefScratch      []byte
+	leafSession         LeafLogReadAheadSession
+	vlogAppender        vlogUnsafeAppender
+	vlogBatcher         vlogUnsafeBatchAppender
+	vlogKeyReader       vlogUnsafeKeyReader
+	vlogKeyAppender     vlogUnsafeKeyAppender
+	vlogKeyBatcher      vlogUnsafeKeyBatchAppender
 
 	prefetchRef        page.ChildRef
 	prefetchStart      int
@@ -623,6 +624,7 @@ func (it *Iterator) seekRightMost() {
 	it.resetPointerPrefetch()
 	it.prefetchArmed = false
 	it.leafState.resetPage()
+	it.internalChildCursor.Reset()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
 	it.valid = false
@@ -666,6 +668,7 @@ func (it *Iterator) seek(key []byte) {
 	it.resetPointerPrefetch()
 	it.prefetchArmed = false
 	it.leafState.resetPage()
+	it.internalChildCursor.Reset()
 	it.leafEndBound = -1
 	it.leafSamePageSteps = 0
 	it.valid = false
@@ -858,7 +861,7 @@ func (it *Iterator) stepForward() {
 				return
 			}
 
-			childRef, err := top.Node.GetInternalChildRef(uint16(top.Index))
+			childRef, err := it.internalChildCursor.ChildRef(&top.Node, top.PageID, uint16(top.Index))
 			if err != nil {
 				it.err = err
 				it.valid = false
@@ -916,7 +919,7 @@ func (it *Iterator) stepBackward() {
 				return
 			}
 
-			childRef, err := top.Node.GetInternalChildRef(uint16(top.Index))
+			childRef, err := it.internalChildCursor.ChildRef(&top.Node, top.PageID, uint16(top.Index))
 			if err != nil {
 				it.err = err
 				it.valid = false
@@ -1239,6 +1242,7 @@ func (it *Iterator) Close() error {
 	it.boundedLeafReader = nil
 	it.tree = nil
 	it.leafState.resetPage()
+	it.internalChildCursor.Reset()
 	it.leafState.fixedScratch = false
 	it.start = nil
 	it.end = nil
@@ -1665,7 +1669,10 @@ func (it *Iterator) prefetchPointerRun() bool {
 	it.prefetchKeys = it.prefetchKeys[:0]
 	it.prefetchKeysArena = it.prefetchKeysArena[:0]
 	needsKeys := it.vlogKeyBatcher != nil || it.vlogKeyAppender != nil || it.vlogKeyReader != nil
-	needsBoundsKey := (!it.reverse && it.end != nil) || (it.reverse && it.start != nil)
+	needsBoundsKey := (!it.reverse && it.end != nil && it.leafEndBound < 0) || (it.reverse && it.start != nil)
+	if !it.reverse && it.leafEndBound >= 0 && it.leafEndBound < count {
+		count = it.leafEndBound
+	}
 	useLeafState := !needsKeys && !needsBoundsKey && it.leafState.valid && sameChildRef(it.leafState.ref, top.Ref)
 
 	// Reconstruct lookahead keys on an isolated Node view backed by

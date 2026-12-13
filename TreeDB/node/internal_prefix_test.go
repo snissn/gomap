@@ -455,3 +455,65 @@ func TestInternalPrefixCorruptVarintLengthOverflow(t *testing.T) {
 		t.Fatalf("ForEachInternalChildID overflow: got %v, want ErrCorruptedNode", err)
 	}
 }
+
+func TestInternalChildCursor_MatchesGetInternalChildRef(t *testing.T) {
+	for _, leafLog := range []bool{false, true} {
+		t.Run(fmt.Sprintf("leafLog=%t", leafLog), func(t *testing.T) {
+			buf := make([]byte, page.PageSize)
+			b := NewBuilderWithOptions(buf, page.PageTypeInternal, BuilderOptions{
+				InternalPrefixCompression: true,
+				InternalCompactChildRefs:  true,
+			})
+			const pageID = uint64(42)
+			b.SetPageID(pageID)
+			const count = 40 // spans multiple 16-entry restart blocks
+			for i := 0; i < count; i++ {
+				k := []byte(fmt.Sprintf("shared/prefix/key-%04d", i))
+				var ref page.ChildRef
+				if leafLog {
+					ref = page.LeafLogChildRef(page.LogRecordRef{
+						FileID:           uint32(1 + (i % 3)),
+						Offset:           uint64((i + 1) * 4096),
+						RecordLengthHint: 4096,
+					})
+				} else {
+					ref = page.PageChildRef(uint64(1000 + i*3))
+				}
+				if err := b.AddInternalChildRef(k, ref); err != nil {
+					t.Fatalf("AddInternalChildRef(%d): %v", i, err)
+				}
+			}
+			n := b.Finish()
+
+			var cur InternalChildCursor
+			// Sequential forward walk across restart boundaries.
+			for i := 0; i < count; i++ {
+				want, err := n.GetInternalChildRef(uint16(i))
+				if err != nil {
+					t.Fatalf("GetInternalChildRef(%d): %v", i, err)
+				}
+				got, err := cur.ChildRef(n, pageID, uint16(i))
+				if err != nil {
+					t.Fatalf("ChildRef(%d): %v", i, err)
+				}
+				if got != want {
+					t.Fatalf("sequential ChildRef(%d) = %+v, want %+v", i, got, want)
+				}
+			}
+			// Non-sequential jump + resume forward.
+			for _, i := range []int{7, 8, 9, 31, 32, 33, 0, 1} {
+				want, err := n.GetInternalChildRef(uint16(i))
+				if err != nil {
+					t.Fatalf("GetInternalChildRef(%d): %v", i, err)
+				}
+				got, err := cur.ChildRef(n, pageID, uint16(i))
+				if err != nil {
+					t.Fatalf("ChildRef(%d): %v", i, err)
+				}
+				if got != want {
+					t.Fatalf("jump ChildRef(%d) = %+v, want %+v", i, got, want)
+				}
+			}
+		})
+	}
+}
