@@ -19476,7 +19476,7 @@ func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64
 			if est < 0 {
 				est = 0
 			}
-			if est > 0 && w.Size() > maxBytes-est {
+			if est > 0 && w.Size() > 0 && w.Size() > maxBytes-est {
 				if rotateErr := db.rotateValueLogMuHeldCapture(l, capture); rotateErr != nil {
 					l.vlogMu.Unlock()
 					return nil, nil, rotateErr
@@ -19512,7 +19512,7 @@ func (db *DB) appendValueLogInternalObservedWithAutoFlush(l *lane, dictID uint64
 		ptrs = cowValueLogPtrs(len(records), observer)
 		for fi := range preparedDictFrames {
 			pf := &preparedDictFrames[fi]
-			if maxBytes := db.valueLogMaxSegmentBytesForLane(l); maxBytes > 0 && len(pf.body) > 0 && w.Size() > maxBytes-int64(len(pf.body)) {
+			if maxBytes := db.valueLogMaxSegmentBytesForLane(l); maxBytes > 0 && w.Size() > 0 && len(pf.body) > 0 && (w.Size() > maxBytes || (maxBytes > int64(len(pf.body)) && w.Size() > maxBytes-int64(len(pf.body)))) {
 				if delta := w.Size() - segmentStartSize; delta > 0 {
 					bytesWrittenTotal += delta
 				}
