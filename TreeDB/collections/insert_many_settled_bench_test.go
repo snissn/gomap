@@ -347,18 +347,30 @@ func TestMSDRadixSortSecondaryRootEntriesMatchesSortFunc(t *testing.T) {
 		})
 	}
 
-	// Verify zero heap allocations on a 1024-key sort.
+	// Verify 1024-key sort correctness and zero heap allocations.
 	sample := make([]directBufferedSecondaryRootEntry, 1024)
 	base := make([]directBufferedSecondaryRootEntry, 1024)
 	for i := range base {
 		base[i] = directBufferedSecondaryRootEntry{key: []byte(fmt.Sprintf("\x14user-%06d@example.com", (i*7919)%1024))}
 	}
-	allocs := testing.AllocsPerRun(5, func() {
+	if !collectionsRaceEnabled {
+		// Under -race, sync.Pool.Put intentionally drops ~25% of entries, making
+		// AllocsPerRun non-deterministic for secondaryRadixScratchPool.
+		allocs := testing.AllocsPerRun(5, func() {
+			copy(sample, base)
+			sortDirectBufferedSecondaryRootEntriesPureInsert(sample)
+		})
+		if allocs != 0 {
+			t.Fatalf("sortDirectBufferedSecondaryRootEntriesPureInsert allocs=%v want 0", allocs)
+		}
+	} else {
 		copy(sample, base)
 		sortDirectBufferedSecondaryRootEntriesPureInsert(sample)
-	})
-	if allocs != 0 {
-		t.Fatalf("sortDirectBufferedSecondaryRootEntriesPureInsert allocs=%v want 0", allocs)
+	}
+	for i := 1; i < len(sample); i++ {
+		if bytes.Compare(sample[i-1].key, sample[i].key) > 0 {
+			t.Fatalf("1024-key sample out of order at %d: %q > %q", i, sample[i-1].key, sample[i].key)
+		}
 	}
 }
 
