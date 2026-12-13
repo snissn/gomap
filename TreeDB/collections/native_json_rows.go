@@ -1215,7 +1215,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 	}
 	var docIDCharge uint64
 	for _, item := range input {
-		n, err := nativeTypedCheckedMul(uint64(len(item.Fields)), uint64(unsafe.Sizeof(BSONSetField{}))+preparedSemanticStreamMapEntryReserveBytes+2)
+		n, err := nativeTypedCheckedMul(uint64(item.fieldCount()), uint64(unsafe.Sizeof(BSONSetField{}))+preparedSemanticStreamMapEntryReserveBytes+2)
 		if err != nil {
 			return nil, err
 		}
@@ -1236,7 +1236,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 	if err := t.admitRowControlsAndExtra(g, len(input), extraCharge); err != nil {
 		return nil, err
 	}
-	var specsBuf [32]bsonSetUpdate
+	var specsBuf [64]bsonSetUpdate
 	var specs []bsonSetUpdate
 	if len(input) <= len(specsBuf) {
 		specs = specsBuf[:0]
@@ -1257,7 +1257,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 	} else {
 		result = make([]UpdateBatchResult, len(input))
 	}
-	var inlineDocs [32]commitlog.CollectionDocument
+	var inlineDocs [64]commitlog.CollectionDocument
 	var docs []commitlog.CollectionDocument
 	if len(input) <= len(inlineDocs) {
 		docs = inlineDocs[:0]

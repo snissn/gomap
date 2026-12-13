@@ -2031,6 +2031,7 @@ type mongoUpdateItem struct {
 	updateDoc             wire.Document
 	setFields             map[string]struct{}
 	bsonSetFields         []collections.BSONSetField
+	bsonSetSpec           collections.BSONSetUpdateSpec
 	setFieldsOK           bool
 	bsonSetFieldsOK       bool
 	bsonSetNestingChecked bool
@@ -3470,6 +3471,7 @@ func (s *Server) runMongoUpdateCoalesced(name string, col *collections.Collectio
 		return coalescer.submitFastPath(col, update)
 	}
 
+	prepareMongoUpdateItemBSONSetSpec(col, &update)
 	done := getMongoUpdateResultChan()
 	if !coalescer.enqueue(mongoUpdateCoalescerRequest{col: col, item: update, done: done}) {
 		putMongoUpdateResultChan(done)
@@ -3499,8 +3501,37 @@ func (c *mongoUpdateCoalescer) canParallelNativeBSONSet(col *collections.Collect
 	return canUseBSONSet && col.CanParallelNativeBSONSet()
 }
 
+func prepareMongoUpdateItemBSONSetSpec(col *collections.Collection, update *mongoUpdateItem) {
+	if update == nil || !update.exactID || !update.bsonSetFieldsOK || update.bsonSetSpec.Prepared() {
+		return
+	}
+	canUseBSONSet := update.canUseBSONSetCached
+	if !update.metaCapabilitiesSet {
+		if !mongoUpdateCanUseBSONSet(col, *update) {
+			return
+		}
+		canUseBSONSet = true
+	}
+	if !canUseBSONSet {
+		return
+	}
+	if !update.bsonSetNestingChecked {
+		update.bsonSetNeedsNesting = mongoBSONSetFieldsNeedNestingValidation(update.bsonSetFields)
+		update.bsonSetNestingChecked = true
+	}
+	if update.bsonSetNeedsNesting {
+		return
+	}
+	if spec, err := collections.PrepareBSONSetUpdateSpec(update.bsonSetFields); err == nil {
+		update.bsonSetSpec = spec
+	}
+}
+
 func (c *mongoUpdateCoalescer) submitFastPath(col *collections.Collection, update mongoUpdateItem) (bool, bool, error) {
 	parallelEligible := c.canParallelNativeBSONSet(col, update)
+	if inFlight := c.inFlight.Load(); inFlight > 1 && (!parallelEligible || inFlight > fastParallelUpdateMaxInFlight) {
+		prepareMongoUpdateItemBSONSetSpec(col, &update)
+	}
 	for {
 		c.lfMu.Lock()
 		if c.lfStopped {
@@ -4769,6 +4800,7 @@ func (c *mongoUpdateCoalescer) runBatch(batch []mongoUpdateCoalescerRequest) {
 			items[i] = collections.BSONSetUpdateBatchItem{
 				DocumentID: batch[i].item.key,
 				Fields:     batch[i].item.bsonSetFields,
+				Spec:       batch[i].item.bsonSetSpec,
 			}
 		}
 		if budget := batch[0].item.budget; budget != nil {
