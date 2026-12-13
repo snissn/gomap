@@ -20970,13 +20970,17 @@ func (db *DB) maintainCOWGenerationPressure() (retry bool, allocation *cowGenera
 
 const (
 	// cowGenerationDurableBurstQuietWindow paces opportunistic COW generation
-	// drains during active write bursts across all standalone COW durability
-	// profiles (command_wal_durable, command_wal_relaxed, and no_wal_fast)
-	// while total/retired bytes stay below soft pressure (<75%) and in-flight,
+	// drains during active write bursts for durable foreground-fdatasync
+	// command-WAL profiles (db.externalCommandWAL && !db.relaxedSync) while
+	// total/retired bytes stay below soft pressure (<75%) and in-flight,
 	// source, and generation budgets retain >50% headroom, avoiding mid-burst
-	// fsync/fdatasync contention and finish-line Checkpoint() races. Only
-	// large-generation/standalone-sized budgets (>=128 MiB generation and
-	// >=1 GiB total) defer; tight-generation configs retain prompt progress.
+	// fsync/fdatasync contention and finish-line Checkpoint() races. Deferral
+	// is intentionally disabled for command_wal_relaxed and no_wal_fast, where
+	// foreground writes issue zero fdatasync calls and deferring frozen COW
+	// generation drains causes a non-monotonic fg_vlog=0 finish-line
+	// checkpoint cliff. Only large-generation/standalone-sized budgets
+	// (>=128 MiB generation and >=1 GiB total) defer; tight-generation configs
+	// retain prompt progress.
 	cowGenerationDurableBurstQuietWindow        = 250 * time.Millisecond
 	cowGenerationDurableBurstMinDelay           = 10 * time.Millisecond
 	cowGenerationDurableBurstMinGenerationBytes = 128 << 20
@@ -21028,6 +21032,9 @@ func cowGenerationDurableBurstPressureAllowsDeferral(observed cowNativePressureS
 
 func cowGenerationDurableBurstDeferRemaining(db *DB) (time.Duration, bool) {
 	if db == nil || db.cow == nil || db.cow.budget == nil || db.closing.Load() {
+		return 0, false
+	}
+	if !db.externalCommandWAL || db.relaxedSync {
 		return 0, false
 	}
 	if db.cow.refreshRequired.Load() {
