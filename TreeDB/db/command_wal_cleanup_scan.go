@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -148,6 +149,120 @@ func (p *CommandWALClosedSegmentPreScan) Close() {
 	})
 }
 
+func (db *DB) scanPreScannedClosedWALEntry(entry *preScannedClosedWALEntry, maxSegmentBytes int64, seenLSNFloor uint64, maxWorkers int) {
+	opts := commitlog.Options{
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
+		Cipher:         db.frameCipher,
+		LaneID:         uint32(entry.segment.lane),
+		SegmentID:      uint32(entry.segment.seq),
+	}
+	if entry.fixed && db.frameCipher == nil {
+		var (
+			localSeen    commandWALSeenLSNSet
+			lastLSN      uint64
+			runFirst     uint64
+			runLast      uint64
+			frames       uint64
+			minLSN       uint64
+			maxLSN       uint64
+			scannedBytes int64
+			typed        bool
+		)
+		flushRun := func() error {
+			if runFirst == 0 {
+				return nil
+			}
+			first, last := runFirst, runLast
+			runFirst, runLast = 0, 0
+			if _, ok := localSeen.addRange(first, last); !ok {
+				typed = true
+				return commitlog.ErrCommandWALDuplicateLSN
+			}
+			return nil
+		}
+		logicalSize, emptyFixed, handled, err := commitlog.TryScanFixedWALFileLSNs(entry.file, opts, maxWorkers, func(lsn uint64, logicalEnd int64) error {
+			scannedBytes = logicalEnd
+			if lastLSN != 0 && lsn <= lastLSN {
+				typed = true
+				return commitlog.ErrCommandWALDuplicateLSN
+			}
+			if seenLSNFloor == 0 || lsn > seenLSNFloor {
+				if runFirst == 0 {
+					runFirst, runLast = lsn, lsn
+				} else if runLast < math.MaxUint64 && lsn == runLast+1 {
+					runLast = lsn
+				} else {
+					if dupErr := flushRun(); dupErr != nil {
+						return dupErr
+					}
+					runFirst, runLast = lsn, lsn
+				}
+			}
+			lastLSN = lsn
+			typed = true
+			frames++
+			if minLSN == 0 || lsn < minLSN {
+				minLSN = lsn
+			}
+			if lsn > maxLSN {
+				maxLSN = lsn
+			}
+			return nil
+		})
+		if handled {
+			if err == nil {
+				err = flushRun()
+			}
+			if err != nil {
+				entry.err = err
+				return
+			}
+			entry.logicalSize = logicalSize
+			entry.scannedBytes = scannedBytes
+			entry.frames = frames
+			entry.minLSN = minLSN
+			entry.maxLSN = maxLSN
+			entry.typed = typed
+			entry.emptyFixed = emptyFixed
+			entry.extraLSNs = localSeen
+			return
+		}
+	}
+
+	var readBuffer *commitlog.CleanupReadBuffer
+	if !entry.fixed {
+		readBuffer = new(commitlog.CleanupReadBuffer)
+	}
+	r, err := readBuffer.Open(entry.file, opts)
+	if err != nil {
+		entry.err = err
+		return
+	}
+	defer r.Close()
+	logicalSize, fixed := r.FixedLogicalSize()
+	if !fixed {
+		logicalSize = entry.info.Size()
+	}
+	var localSeen commandWALSeenLSNSet
+	res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
+		seenLSNs:          &localSeen,
+		seenLSNAppliedLSN: seenLSNFloor,
+		maxWorkers:        maxWorkers,
+	})
+	if err != nil {
+		entry.err = err
+		return
+	}
+	entry.logicalSize = logicalSize
+	entry.scannedBytes = res.scannedBytes
+	entry.frames = res.frames
+	entry.minLSN = res.minLSN
+	entry.maxLSN = res.maxLSN
+	entry.typed = res.typed
+	entry.emptyFixed = res.emptyFixed
+	entry.extraLSNs = localSeen
+}
+
 // StartCommandWALClosedSegmentPreScan opportunistically starts validating
 // already-closed immutable command-WAL segments in the background so the scan
 // overlaps with checkpoint fallback convergence I/O. Returns nil when not
@@ -236,44 +351,9 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			}
 			return
 		}
+		scanWorkers := max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged))
 		scanOne := func(entry *preScannedClosedWALEntry) {
-			var readBuffer *commitlog.CleanupReadBuffer
-			if !entry.fixed {
-				readBuffer = new(commitlog.CleanupReadBuffer)
-			}
-			r, err := readBuffer.Open(entry.file, commitlog.Options{
-				MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
-				Cipher:         db.frameCipher,
-				LaneID:         uint32(entry.segment.lane),
-				SegmentID:      uint32(entry.segment.seq),
-			})
-			if err != nil {
-				entry.err = err
-				return
-			}
-			defer r.Close()
-			logicalSize, fixed := r.FixedLogicalSize()
-			if !fixed {
-				logicalSize = entry.info.Size()
-			}
-			var localSeen commandWALSeenLSNSet
-			res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
-				seenLSNs:          &localSeen,
-				seenLSNAppliedLSN: pre.seenLSNFloor,
-				maxWorkers:        max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged)),
-			})
-			if err != nil {
-				entry.err = err
-				return
-			}
-			entry.logicalSize = logicalSize
-			entry.scannedBytes = res.scannedBytes
-			entry.frames = res.frames
-			entry.minLSN = res.minLSN
-			entry.maxLSN = res.maxLSN
-			entry.typed = res.typed
-			entry.emptyFixed = res.emptyFixed
-			entry.extraLSNs = localSeen
+			db.scanPreScannedClosedWALEntry(entry, maxSegmentBytes, pre.seenLSNFloor, scanWorkers)
 		}
 		if len(staged) == 1 {
 			scanOne(&staged[0])
@@ -412,44 +492,9 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 			}
 			return
 		}
+		scanWorkers := max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged))
 		scanOne := func(entry *preScannedClosedWALEntry) {
-			var readBuffer *commitlog.CleanupReadBuffer
-			if !entry.fixed {
-				readBuffer = new(commitlog.CleanupReadBuffer)
-			}
-			r, err := readBuffer.Open(entry.file, commitlog.Options{
-				MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
-				Cipher:         db.frameCipher,
-				LaneID:         uint32(entry.segment.lane),
-				SegmentID:      uint32(entry.segment.seq),
-			})
-			if err != nil {
-				entry.err = err
-				return
-			}
-			defer r.Close()
-			logicalSize, fixed := r.FixedLogicalSize()
-			if !fixed {
-				logicalSize = entry.info.Size()
-			}
-			var localSeen commandWALSeenLSNSet
-			res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
-				seenLSNs:          &localSeen,
-				seenLSNAppliedLSN: pre.seenLSNFloor,
-				maxWorkers:        max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged)),
-			})
-			if err != nil {
-				entry.err = err
-				return
-			}
-			entry.logicalSize = logicalSize
-			entry.scannedBytes = res.scannedBytes
-			entry.frames = res.frames
-			entry.minLSN = res.minLSN
-			entry.maxLSN = res.maxLSN
-			entry.typed = res.typed
-			entry.emptyFixed = res.emptyFixed
-			entry.extraLSNs = localSeen
+			db.scanPreScannedClosedWALEntry(entry, maxSegmentBytes, pre.seenLSNFloor, scanWorkers)
 		}
 		if len(staged) == 1 {
 			scanOne(&staged[0])
