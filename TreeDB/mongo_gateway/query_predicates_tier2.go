@@ -354,13 +354,26 @@ func nextUTF8PrefixBound(prefix string) (string, bool) {
 }
 
 type findTier2Spec struct {
-	regex     *compiledRegexEntry
-	elemMatch *findElemMatchSpec
-	size      int64
-	typeMask  uint32
-	allItems  []findAllItem
-	modDiv    int64
-	modRem    int64
+	regex          *compiledRegexEntry
+	elemMatch      *findElemMatchSpec
+	size           int64
+	typeMask       uint32
+	allItems       []findAllItem
+	allPureStrings bool
+	modDiv         int64
+	modRem         int64
+}
+
+func allItemsArePureStrings(items []findAllItem) bool {
+	if len(items) == 0 || len(items) > 64 {
+		return false
+	}
+	for i := range items {
+		if items[i].kind != findAllItemValue || items[i].value.Type != bson.TypeString || len(items[i].value.Value) < 5 {
+			return false
+		}
+	}
+	return true
 }
 
 type findElemMatchSpec struct {
@@ -1113,7 +1126,7 @@ func valueMatchesTier2Predicate(value bson.RawValue, pred findPredicate, remaini
 		return valueMatchesElemMatch(value, spec.elemMatch, remainingDecimal128Normalizations)
 
 	case findPredicateAll:
-		return valueMatchesAll(value, spec.allItems, remainingDecimal128Normalizations)
+		return valueMatchesAllSpec(value, spec, remainingDecimal128Normalizations)
 
 	default:
 		return false, errors.New("Mongo gateway internal unknown Tier 2 predicate")
@@ -1130,7 +1143,27 @@ func valueMatchesSize(value bson.RawValue, want int64) (bool, error) {
 	}
 	var count int64
 	for len(contents) != 0 {
-		_, next, ok := bsoncore.ReadElement(contents)
+		if len(contents) < 2 {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		t := bson.Type(contents[0])
+		rem := contents[1:]
+		// Fast inline skip for short array index keys ("0".."99").
+		var nul int
+		if rem[0] == 0 {
+			nul = 0
+		} else if len(rem) > 1 && rem[1] == 0 {
+			nul = 1
+		} else if len(rem) > 2 && rem[2] == 0 {
+			nul = 2
+		} else {
+			nul = bytes.IndexByte(rem, 0)
+			if nul < 0 {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+		}
+		valRem := rem[nul+1:]
+		vlen, ok := rawBSONValueLenFast(t, valRem)
 		if !ok {
 			return false, errors.New("Mongo gateway invalid BSON array")
 		}
@@ -1138,7 +1171,7 @@ func valueMatchesSize(value bson.RawValue, want int64) (bool, error) {
 		if count > want {
 			return false, nil
 		}
-		contents = next
+		contents = valRem[vlen:]
 	}
 	return count == want, nil
 }
@@ -1617,6 +1650,73 @@ func arrayOrElementMatchesType(arrayVal bson.RawValue, mask uint32) (bool, error
 		contents = next
 	}
 	return false, nil
+}
+
+func valueMatchesAllSpec(value bson.RawValue, spec *findTier2Spec, remainingDecimal128Normalizations *int) (bool, error) {
+	if spec == nil {
+		return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+	}
+	if spec.allPureStrings && value.Type == bson.TypeArray {
+		return valueMatchesAllPureStringsArray(value, spec.allItems)
+	}
+	return valueMatchesAll(value, spec.allItems, remainingDecimal128Normalizations)
+}
+
+func valueMatchesAllPureStringsArray(value bson.RawValue, items []findAllItem) (bool, error) {
+	contents, ok := rawBSONContainerContents(value)
+	if !ok {
+		return false, errors.New("Mongo gateway invalid BSON array")
+	}
+	nItems := len(items)
+	var wantMask uint64
+	if nItems == 64 {
+		wantMask = ^uint64(0)
+	} else {
+		wantMask = (uint64(1) << uint(nItems)) - 1
+	}
+	var matchedMask uint64
+	for len(contents) != 0 {
+		if len(contents) < 2 {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		t := bson.Type(contents[0])
+		rem := contents[1:]
+		var nul int
+		if rem[0] == 0 {
+			nul = 0
+		} else if len(rem) > 1 && rem[1] == 0 {
+			nul = 1
+		} else if len(rem) > 2 && rem[2] == 0 {
+			nul = 2
+		} else {
+			nul = bytes.IndexByte(rem, 0)
+			if nul < 0 {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+		}
+		valRem := rem[nul+1:]
+		vlen, ok := rawBSONValueLenFast(t, valRem)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		if t == bson.TypeString {
+			elemBytes := valRem[:vlen]
+			for j := range items {
+				bit := uint64(1) << uint(j)
+				if matchedMask&bit != 0 {
+					continue
+				}
+				if bytes.Equal(elemBytes, items[j].value.Value) {
+					matchedMask |= bit
+					if matchedMask == wantMask {
+						return true, nil
+					}
+				}
+			}
+		}
+		contents = valRem[vlen:]
+	}
+	return matchedMask == wantMask, nil
 }
 
 func valueMatchesAll(value bson.RawValue, items []findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
