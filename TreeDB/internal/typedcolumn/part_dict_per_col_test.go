@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -488,6 +490,112 @@ func TestI4PerColDictZeroDecompressForUnrequestedColumns(t *testing.T) {
 		"col_wide_00": {ValuesByCode: true},
 	}); err == nil {
 		t.Fatal("expected corrupted col_wide_00 to fail closed when requested")
+	}
+}
+
+func TestI4PerColDictPersistAndReopenFromDisk(t *testing.T) {
+	part, dicts := i4PerColDictBuildWidePart(t, 6, 128, 120, 16)
+	dicts["extra_sparse"] = map[string]int64{"alpha": 7, "beta": 42, "gamma": 1001}
+	dicts["extra_empty"] = map[string]int64{}
+
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		Dictionaries:              dicts,
+		SectionCompression:        CompressionZSTD,
+		PerColumnDictionaryBlocks: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	tcs1Bytes, _, err := EncodeTCS1ColumnPartImage(img)
+	if err != nil {
+		t.Fatalf("EncodeTCS1ColumnPartImage: %v", err)
+	}
+
+	dir := t.TempDir()
+	rawPath := filepath.Join(dir, "part_v2.tcim")
+	tcs1Path := filepath.Join(dir, "part_v2.tcs1")
+
+	writeAndSync := func(path string, data []byte) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatalf("open %s: %v", path, err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			t.Fatalf("sync %s: %v", path, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", path, err)
+		}
+	}
+	writeAndSync(rawPath, img.Bytes)
+	writeAndSync(tcs1Path, tcs1Bytes)
+
+	// Reopen raw TCIM image from disk.
+	reopenedRaw, err := os.ReadFile(rawPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", rawPath, err)
+	}
+	parsedRaw, err := ParseColumnPartImage(reopenedRaw)
+	if err != nil {
+		t.Fatalf("ParseColumnPartImage(reopened): %v", err)
+	}
+	if _, err := ColumnPartFromImage(parsedRaw); err != nil {
+		t.Fatalf("ColumnPartFromImage(reopened): %v", err)
+	}
+	if _, err := CertifyColumnPartLayoutContractFromImage(parsedRaw); err != nil {
+		t.Fatalf("CertifyColumnPartLayoutContractFromImage(reopened): %v", err)
+	}
+
+	// Reopen persisted TCS1 container from disk and verify selective decoding.
+	reopenedTCS1, err := os.ReadFile(tcs1Path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", tcs1Path, err)
+	}
+	reopenedImg, _, err := DecodeTCS1ColumnPartImage(reopenedTCS1)
+	if err != nil {
+		t.Fatalf("DecodeTCS1ColumnPartImage(reopened): %v", err)
+	}
+
+	beforeBlocks := indexedDictionaryBlocksDecoded.Load()
+	gotSel, err := reopenedImg.DictionariesForModes(map[string]DictionaryDecodeMode{
+		"col_small":    {Forward: true, ValuesByCode: true},
+		"extra_sparse": {Forward: true, Reverse: true},
+	})
+	if err != nil {
+		t.Fatalf("DictionariesForModes(reopened): %v", err)
+	}
+	if decodedBlocks := indexedDictionaryBlocksDecoded.Load() - beforeBlocks; decodedBlocks != 2 {
+		t.Fatalf("reopened selective decode touched %d blocks, want 2", decodedBlocks)
+	}
+	if !reflect.DeepEqual(gotSel.Forward["col_small"], dicts["col_small"]) {
+		t.Fatalf("reopened col_small forward mismatch")
+	}
+	if gotSel.ValuesByCode["col_small"][5] != "sm_0005" {
+		t.Fatalf("reopened col_small[5]=%q want sm_0005", gotSel.ValuesByCode["col_small"][5])
+	}
+	if !reflect.DeepEqual(gotSel.Forward["extra_sparse"], dicts["extra_sparse"]) || gotSel.Reverse["extra_sparse"][42] != "beta" {
+		t.Fatalf("reopened extra_sparse mismatch: fwd=%+v rev=%+v", gotSel.Forward["extra_sparse"], gotSel.Reverse["extra_sparse"])
+	}
+	vals, err := reopenedImg.DictionaryValuesAtCodes(map[string]int64{"col_small": 3, "extra_sparse": 1001})
+	if err != nil || vals["col_small"] != "sm_0003" || vals["extra_sparse"] != "gamma" {
+		t.Fatalf("reopened DictionaryValuesAtCodes=%+v err=%v", vals, err)
+	}
+
+	// Simulated crash truncation on disk must fail closed on reopen.
+	truncPath := filepath.Join(dir, "part_v2_truncated.tcs1")
+	writeAndSync(truncPath, tcs1Bytes[:len(tcs1Bytes)-17])
+	truncBytes, err := os.ReadFile(truncPath)
+	if err != nil {
+		t.Fatalf("ReadFile(truncated): %v", err)
+	}
+	if _, _, err := DecodeTCS1ColumnPartImage(truncBytes); err == nil {
+		t.Fatal("expected truncated persisted TCS1 file to fail closed on reopen")
 	}
 }
 
