@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 const (
@@ -120,18 +121,179 @@ func hashColumnBlockCacheKey(k columnBlockCacheKey) uint64 {
 // columnBlockCachedDict holds immutable, strictly read-only decoded per-column
 // dictionary representations for a verified typed_column_part. Callers must
 // never mutate any returned slice or map.
+//
+// For dictionaries whose total string bytes fit in uint32 (<= 4 GiB), entries
+// are stored in pointer-free flat form (dictArena + dictOffsets) so Go GC
+// does not scan per-entry string/slice headers and ~2-3x more dictionaries fit
+// within the same byte budget.
 type columnBlockCachedDict struct {
-	valuesByCode []string
-	dictBytes    [][]byte
 	dictArena    []byte
-	dictOffsets  []uint32
+	dictOffsets  []uint32 // len == N+1 when flat; entry i is dictArena[dictOffsets[i]:dictOffsets[i+1]]
+	valuesByCode []string // fallback only when totalBytes > math.MaxUint32
 	forward      map[string]int64
 	reverse      map[int64]string
 	approxBytes  int64
 }
 
-func newColumnBlockCachedDict(
-	valuesByCode []string,
+func (d *columnBlockCachedDict) count() int {
+	if d == nil {
+		return 0
+	}
+	if len(d.dictOffsets) > 1 {
+		return len(d.dictOffsets) - 1
+	}
+	return len(d.valuesByCode)
+}
+
+func (d *columnBlockCachedDict) valueAt(code int) (string, bool) {
+	if d == nil || code < 0 {
+		return "", false
+	}
+	if len(d.dictOffsets) > 1 {
+		if code >= len(d.dictOffsets)-1 {
+			return "", false
+		}
+		start, end := d.dictOffsets[code], d.dictOffsets[code+1]
+		if start == end {
+			return "", true
+		}
+		return unsafe.String(&d.dictArena[start], int(end-start)), true
+	}
+	if code < len(d.valuesByCode) {
+		return d.valuesByCode[code], true
+	}
+	return "", false
+}
+
+func (d *columnBlockCachedDict) bytesAt(code int) ([]byte, bool) {
+	if d == nil || code < 0 {
+		return nil, false
+	}
+	if len(d.dictOffsets) > 1 {
+		if code >= len(d.dictOffsets)-1 {
+			return nil, false
+		}
+		start, end := d.dictOffsets[code], d.dictOffsets[code+1]
+		if start == end {
+			return nil, true
+		}
+		return d.dictArena[start:end:end], true
+	}
+	if code < len(d.valuesByCode) {
+		if s := d.valuesByCode[code]; len(s) > 0 {
+			return []byte(s), true
+		}
+		return nil, true
+	}
+	return nil, false
+}
+
+// materializeProjectedSlices fills worker-local reusable dict and dictBytes
+// slices from the cached flat arena without copying any string bytes.
+func (d *columnBlockCachedDict) materializeProjectedSlices(
+	prevDict []string,
+	prevDictBytes [][]byte,
+) ([]string, [][]byte, []byte, []uint32) {
+	if d == nil {
+		return nil, nil, nil, nil
+	}
+	if len(d.dictOffsets) > 1 {
+		n := len(d.dictOffsets) - 1
+		dict := prevDict
+		if cap(dict) < n {
+			dict = make([]string, n)
+		} else {
+			dict = dict[:n]
+		}
+		dictBytes := prevDictBytes
+		if cap(dictBytes) < n {
+			dictBytes = make([][]byte, n)
+		} else {
+			dictBytes = dictBytes[:n]
+		}
+		arena := d.dictArena
+		offsets := d.dictOffsets
+		for code := 0; code < n; code++ {
+			start := offsets[code]
+			end := offsets[code+1]
+			if start < end {
+				dictBytes[code] = arena[start:end:end]
+				dict[code] = unsafe.String(&arena[start], int(end-start))
+			} else {
+				dictBytes[code] = nil
+				dict[code] = ""
+			}
+		}
+		return dict, dictBytes, arena, offsets
+	}
+	if n := len(d.valuesByCode); n > 0 {
+		dict := prevDict
+		if cap(dict) < n {
+			dict = make([]string, n)
+		} else {
+			dict = dict[:n]
+		}
+		copy(dict, d.valuesByCode)
+		dictBytes := prevDictBytes
+		if cap(dictBytes) < n {
+			dictBytes = make([][]byte, n)
+		} else {
+			dictBytes = dictBytes[:n]
+		}
+		for code, s := range dict {
+			if len(s) > 0 {
+				b := []byte(s)
+				dictBytes[code] = b[:len(b):len(b)]
+			} else {
+				dictBytes[code] = nil
+			}
+		}
+		return dict, dictBytes, nil, nil
+	}
+	return nil, nil, nil, nil
+}
+
+// buildForwardMap constructs a forward lookup map directly from the cached
+// flat representation, avoiding redundant section decompression when upgrading
+// a cached ValuesByCode entry to ValuesByCode|Forward.
+func (d *columnBlockCachedDict) buildForwardMap() map[string]int64 {
+	if d == nil {
+		return nil
+	}
+	if d.forward != nil {
+		return d.forward
+	}
+	n := d.count()
+	if n == 0 {
+		return nil
+	}
+	fwd := make(map[string]int64, n)
+	if len(d.dictOffsets) > 1 {
+		arena := d.dictArena
+		offsets := d.dictOffsets
+		for i := 0; i < n; i++ {
+			start, end := offsets[i], offsets[i+1]
+			var s string
+			if start < end {
+				s = unsafe.String(&arena[start], int(end-start))
+			}
+			fwd[s] = int64(i)
+		}
+		return fwd
+	}
+	for i, s := range d.valuesByCode {
+		fwd[s] = int64(i)
+	}
+	return fwd
+}
+
+// newColumnBlockCachedDictFromFlat admits an already-decoded immutable flat
+// dictionary into the block cache with zero byte copying and zero per-entry
+// GC pointers (when forward and reverse are nil).
+func newColumnBlockCachedDictFromFlat(
+	arena []byte,
+	offsets []uint32,
+	fallbackValuesByCode []string,
 	forward map[string]int64,
 	reverse map[int64]string,
 ) *columnBlockCachedDict {
@@ -140,53 +302,31 @@ func newColumnBlockCachedDict(
 		reverse: reverse,
 	}
 	approx := columnBlockCacheEntryOverheadBytes
+	hasByCode := false
 
-	if len(valuesByCode) > 0 {
-		n := len(valuesByCode)
+	if len(offsets) > 1 {
+		hasByCode = true
+		if len(arena) > 0 {
+			d.dictArena = arena[:len(arena):len(arena)]
+		}
+		d.dictOffsets = offsets[:len(offsets):len(offsets)]
+		approx += int64(len(d.dictArena)) + int64(len(d.dictOffsets))*4
+	} else if len(fallbackValuesByCode) > 0 {
+		hasByCode = true
+		n := len(fallbackValuesByCode)
 		vals := make([]string, n)
-		copy(vals, valuesByCode)
+		copy(vals, fallbackValuesByCode)
 		d.valuesByCode = vals[:n:n]
-
 		totalBytes := 0
 		for _, s := range vals {
 			totalBytes += len(s)
 		}
 		approx += int64(n)*16 + int64(totalBytes)
-
-		dictBytes := make([][]byte, n)
-		if totalBytes <= math.MaxUint32 {
-			arena := make([]byte, totalBytes)
-			offsets := make([]uint32, n+1)
-			pos := 0
-			for code, s := range vals {
-				offsets[code] = uint32(pos)
-				if len(s) > 0 {
-					copy(arena[pos:pos+len(s)], s)
-					end := pos + len(s)
-					dictBytes[code] = arena[pos:end:end]
-					pos = end
-				}
-			}
-			offsets[n] = uint32(pos)
-			d.dictArena = arena[:totalBytes:totalBytes]
-			d.dictOffsets = offsets[: n+1 : n+1]
-			d.dictBytes = dictBytes[:n:n]
-			approx += int64(totalBytes) + int64(n+1)*4 + int64(n)*24
-		} else {
-			for code, s := range vals {
-				if len(s) > 0 {
-					b := []byte(s)
-					dictBytes[code] = b[:len(b):len(b)]
-				}
-			}
-			d.dictBytes = dictBytes[:n:n]
-			approx += int64(totalBytes) + int64(n)*24
-		}
 	}
 
 	if len(forward) > 0 {
 		approx += int64(len(forward)) * columnBlockCacheMapEntryBytes
-		if len(valuesByCode) == 0 {
+		if !hasByCode {
 			for k := range forward {
 				approx += int64(len(k))
 			}
@@ -194,7 +334,7 @@ func newColumnBlockCachedDict(
 	}
 	if len(reverse) > 0 {
 		approx += int64(len(reverse)) * columnBlockCacheMapEntryBytes
-		if len(valuesByCode) == 0 && len(forward) == 0 {
+		if !hasByCode && len(forward) == 0 {
 			for _, v := range reverse {
 				approx += int64(len(v))
 			}
@@ -205,6 +345,39 @@ func newColumnBlockCachedDict(
 	}
 	d.approxBytes = approx
 	return d
+}
+
+func newColumnBlockCachedDict(
+	valuesByCode []string,
+	forward map[string]int64,
+	reverse map[int64]string,
+) *columnBlockCachedDict {
+	if len(valuesByCode) == 0 {
+		return newColumnBlockCachedDictFromFlat(nil, nil, nil, forward, reverse)
+	}
+	n := len(valuesByCode)
+	totalBytes := 0
+	for _, s := range valuesByCode {
+		totalBytes += len(s)
+	}
+	if totalBytes > math.MaxUint32 {
+		return newColumnBlockCachedDictFromFlat(nil, nil, valuesByCode, forward, reverse)
+	}
+	var arena []byte
+	if totalBytes > 0 {
+		arena = make([]byte, totalBytes)
+	}
+	offsets := make([]uint32, n+1)
+	pos := 0
+	for code, s := range valuesByCode {
+		offsets[code] = uint32(pos)
+		if len(s) > 0 {
+			copy(arena[pos:pos+len(s)], s)
+			pos += len(s)
+		}
+	}
+	offsets[n] = uint32(pos)
+	return newColumnBlockCachedDictFromFlat(arena, offsets, nil, forward, reverse)
 }
 
 // columnBlockCachedGranule holds immutable, strictly read-only decoded values
@@ -529,6 +702,22 @@ func (c *columnBlockCache) getDict(part columnBlockPartKey, colName string, mode
 	c.misses.Add(1)
 	c.dictMisses.Add(1)
 	return nil, false
+}
+
+// lookupDictFlatForUpgrade checks if a flat ValuesByCode entry is already
+// cached for (part, colName) so a caller needing Forward can build the map
+// in memory without re-decompressing the dictionary section.
+func (c *columnBlockCache) lookupDictFlatForUpgrade(part columnBlockPartKey, colName string) (*columnBlockCachedDict, bool) {
+	if !c.enabled() {
+		return nil, false
+	}
+	key := columnBlockCacheKey{
+		part:     part,
+		colName:  colName,
+		kind:     columnBlockCacheKindDict,
+		dictMode: columnBlockDictModeValuesByCode,
+	}
+	return c.lookupDict(key)
 }
 
 func (c *columnBlockCache) putDict(part columnBlockPartKey, colName string, mode uint8, dict *columnBlockCachedDict) bool {

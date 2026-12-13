@@ -2571,16 +2571,66 @@ func decodeDenseDictionarySectionForColumnInto(dictionaryBytes []byte, target st
 	return nil, scratch, false, nil
 }
 
+// FlatDictionary stores an immutable, pointer-free dictionary as a single
+// contiguous byte arena plus N+1 uint32 offsets where entry j is
+// Arena[Offsets[j]:Offsets[j+1]].
+type FlatDictionary struct {
+	Arena   []byte
+	Offsets []uint32
+}
+
+// Len returns the number of dictionary entries stored in f.
+func (f FlatDictionary) Len() int {
+	if len(f.Offsets) <= 1 {
+		return 0
+	}
+	return len(f.Offsets) - 1
+}
+
+func buildFlatDictionaryFromValuesByCode(vals []string) (FlatDictionary, bool) {
+	n := len(vals)
+	if n == 0 {
+		return FlatDictionary{}, true
+	}
+	totalBytes := 0
+	for _, s := range vals {
+		totalBytes += len(s)
+	}
+	if totalBytes > math.MaxUint32 {
+		return FlatDictionary{}, false
+	}
+	var arena []byte
+	if totalBytes > 0 {
+		arena = make([]byte, totalBytes)
+	}
+	offsets := make([]uint32, n+1)
+	pos := 0
+	for i, s := range vals {
+		offsets[i] = uint32(pos)
+		if len(s) > 0 {
+			copy(arena[pos:pos+len(s)], s)
+			pos += len(s)
+		}
+	}
+	offsets[n] = uint32(pos)
+	return FlatDictionary{
+		Arena:   arena[:totalBytes:totalBytes],
+		Offsets: offsets[: n+1 : n+1],
+	}, true
+}
+
 type DictionaryDecodeMode struct {
-	Forward      bool
-	Reverse      bool
-	ValuesByCode bool
+	Forward          bool
+	Reverse          bool
+	ValuesByCode     bool
+	FlatValuesByCode bool
 }
 
 type DecodedDictionaries struct {
-	Forward      map[string]map[string]int64
-	Reverse      map[string]map[int64]string
-	ValuesByCode map[string][]string
+	Forward          map[string]map[string]int64
+	Reverse          map[string]map[int64]string
+	ValuesByCode     map[string][]string
+	FlatValuesByCode map[string]FlatDictionary
 }
 
 func (i ColumnPartImage) DictionariesForModes(modes map[string]DictionaryDecodeMode) (DecodedDictionaries, error) {
@@ -2929,9 +2979,10 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 		return DecodedDictionaries{}, err
 	}
 	out := DecodedDictionaries{
-		Forward:      make(map[string]map[string]int64),
-		Reverse:      make(map[string]map[int64]string),
-		ValuesByCode: make(map[string][]string),
+		Forward:          make(map[string]map[string]int64),
+		Reverse:          make(map[string]map[int64]string),
+		ValuesByCode:     make(map[string][]string),
+		FlatValuesByCode: make(map[string]FlatDictionary),
 	}
 	seenNames := make(map[string]struct{}, total)
 	for idx := 0; idx < total; idx++ {
@@ -2953,7 +3004,8 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 		}
 		cardinality, isLowCard := lowCardinality[name]
 		mode := dictionaryDecodeModeFor(modes, name)
-		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+		needByCode := mode.ValuesByCode || mode.FlatValuesByCode
+		if !mode.Forward && !mode.Reverse && !needByCode {
 			if isLowCard && uint64(entries) != uint64(cardinality) {
 				return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
 			}
@@ -2967,7 +3019,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 			}
 			continue
 		}
-		if !mode.Forward && !mode.Reverse && mode.ValuesByCode {
+		if !mode.Forward && !mode.Reverse && needByCode {
 			targetCard := entries
 			if isLowCard {
 				if uint64(entries) != uint64(cardinality) {
@@ -2996,6 +3048,32 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 				totalStrBytes += len(rawStr)
 			}
 			colEnd := dec.offset
+			if inOrder && mode.FlatValuesByCode && !mode.ValuesByCode && totalStrBytes <= math.MaxUint32 {
+				var arena []byte
+				if totalStrBytes > 0 {
+					arena = make([]byte, totalStrBytes)
+				}
+				offsets := make([]uint32, targetCard+1)
+				pos := 0
+				scan := columnPartImageDecoder{data: dictionaryBytes[:colEnd], offset: colStart}
+				for j := 0; j < entries; j++ {
+					_, _ = scan.i64()
+					rawStr, _ := scan.strBytes()
+					offsets[j] = uint32(pos)
+					if len(rawStr) > 0 {
+						copy(arena[pos:pos+len(rawStr)], rawStr)
+						pos += len(rawStr)
+					}
+				}
+				for j := entries; j <= targetCard; j++ {
+					offsets[j] = uint32(pos)
+				}
+				out.FlatValuesByCode[name] = FlatDictionary{
+					Arena:   arena[:totalStrBytes:totalStrBytes],
+					Offsets: offsets[: targetCard+1 : targetCard+1],
+				}
+				continue
+			}
 			valuesByCode := make([]string, targetCard)
 			var arena []byte
 			if totalStrBytes > 0 {
@@ -3025,7 +3103,16 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 					pos += len(rawStr)
 				}
 			}
-			out.ValuesByCode[name] = valuesByCode
+			if mode.FlatValuesByCode {
+				if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+					out.FlatValuesByCode[name] = flat
+				} else {
+					out.ValuesByCode[name] = valuesByCode
+				}
+			}
+			if mode.ValuesByCode {
+				out.ValuesByCode[name] = valuesByCode
+			}
 			continue
 		}
 		if isLowCard && uint64(entries) != uint64(cardinality) {
@@ -3057,7 +3144,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 			reverse = make(map[int64]string, entries)
 		}
 		var valuesByCode []string
-		if mode.ValuesByCode {
+		if needByCode {
 			valuesByCode = make([]string, entries)
 		}
 		seenDense := make([]bool, entries)
@@ -3081,10 +3168,10 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 				return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s value %q code %d outside cardinality %d", name, value, code, cardinality)
 			}
 			if mode.Forward {
-				if _, exists := values[value]; exists {
+				values[value] = code
+				if len(values) != j+1 {
 					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
 				}
-				values[value] = code
 			}
 			if code >= 0 && int64(entries) > code {
 				codeIdx := int(code)
@@ -3106,7 +3193,7 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 					denseValues[codeIdx] = value
 				}
 			} else {
-				if mode.ValuesByCode {
+				if needByCode {
 					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, code, entries)
 				}
 				if seenSparse == nil {
@@ -3133,6 +3220,13 @@ func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string
 		}
 		if mode.Reverse {
 			out.Reverse[name] = reverse
+		}
+		if mode.FlatValuesByCode {
+			if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+				out.FlatValuesByCode[name] = flat
+			} else {
+				out.ValuesByCode[name] = valuesByCode
+			}
 		}
 		if mode.ValuesByCode {
 			out.ValuesByCode[name] = valuesByCode
@@ -3182,9 +3276,10 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 		return DecodedDictionaries{}, err
 	}
 	out := DecodedDictionaries{
-		Forward:      make(map[string]map[string]int64),
-		Reverse:      make(map[string]map[int64]string),
-		ValuesByCode: make(map[string][]string),
+		Forward:          make(map[string]map[string]int64),
+		Reverse:          make(map[string]map[int64]string),
+		ValuesByCode:     make(map[string][]string),
+		FlatValuesByCode: make(map[string]FlatDictionary),
 	}
 	seenNames := make(map[string]struct{}, total)
 	for idx := 0; idx < total; idx++ {
@@ -3209,7 +3304,7 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
 		}
 		mode := dictionaryDecodeModeFor(modes, name)
-		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && !mode.FlatValuesByCode {
 			for j := 0; j < entries; j++ {
 				if _, err := dec.strBytes(); err != nil {
 					return DecodedDictionaries{}, err
@@ -3239,25 +3334,35 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 		if mode.Reverse {
 			reverse = make(map[int64]string, entries)
 		}
+		wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
+		var offsets []uint32
+		if wantFlat {
+			offsets = make([]uint32, entries+1)
+		}
 		var valuesByCode []string
-		if mode.ValuesByCode {
+		if mode.ValuesByCode || (mode.FlatValuesByCode && !wantFlat) {
 			valuesByCode = make([]string, entries)
 		}
 		pos := 0
 		scan := columnPartImageDecoder{data: dictionaryBytes[:colEnd], offset: colStart}
 		for j := 0; j < entries; j++ {
 			rawStr, _ := scan.strBytes()
+			if wantFlat {
+				offsets[j] = uint32(pos)
+			}
 			var value string
 			if len(rawStr) > 0 {
 				copy(arena[pos:pos+len(rawStr)], rawStr)
-				value = unsafe.String(&arena[pos], len(rawStr))
+				if mode.Forward || reverse != nil || valuesByCode != nil {
+					value = unsafe.String(&arena[pos], len(rawStr))
+				}
 				pos += len(rawStr)
 			}
 			if mode.Forward {
-				if _, exists := values[value]; exists {
+				values[value] = int64(j)
+				if len(values) != j+1 {
 					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
 				}
-				values[value] = int64(j)
 			}
 			if reverse != nil {
 				reverse[int64(j)] = value
@@ -3266,13 +3371,20 @@ func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[stri
 				valuesByCode[j] = value
 			}
 		}
+		if wantFlat {
+			offsets[entries] = uint32(pos)
+			out.FlatValuesByCode[name] = FlatDictionary{
+				Arena:   arena[:totalStrBytes:totalStrBytes],
+				Offsets: offsets[: entries+1 : entries+1],
+			}
+		}
 		if mode.Forward {
 			out.Forward[name] = values
 		}
 		if mode.Reverse {
 			out.Reverse[name] = reverse
 		}
-		if mode.ValuesByCode {
+		if valuesByCode != nil {
 			out.ValuesByCode[name] = valuesByCode
 		}
 	}
@@ -3752,14 +3864,15 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 		}
 	}
 	out := DecodedDictionaries{
-		Forward:      make(map[string]map[string]int64),
-		Reverse:      make(map[string]map[int64]string),
-		ValuesByCode: make(map[string][]string),
+		Forward:          make(map[string]map[string]int64),
+		Reverse:          make(map[string]map[int64]string),
+		ValuesByCode:     make(map[string][]string),
+		FlatValuesByCode: make(map[string]FlatDictionary),
 	}
 	var scratch []byte
 	for _, col := range table {
 		mode := dictionaryDecodeModeFor(modes, col.name)
-		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && !mode.FlatValuesByCode {
 			continue
 		}
 		blockBytes, nextScratch, err := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, scratch)
@@ -3782,22 +3895,50 @@ func decodeIndexedDictionarySectionForModes(dictionaryBytes []byte, dec *columnP
 }
 
 func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entries int, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
-	dec := columnPartImageDecoder{data: blockBytes}
-	totalStrBytes := 0
-	for j := 0; j < entries; j++ {
-		rawStr, err := dec.strBytes()
-		if err != nil {
-			return err
-		}
-		totalStrBytes += len(rawStr)
+	nData := len(blockBytes)
+	if entries < 0 || uint64(entries)*4 > uint64(nData) {
+		return fmt.Errorf("typedcolumn: truncated column part image: need %d bytes for %d entries, have %d", uint64(entries)*4, entries, nData)
 	}
-	if err := dec.finish(); err != nil {
-		return err
-	}
+	totalStrBytes := nData - entries*4
 	var arena []byte
 	if totalStrBytes > 0 {
 		arena = make([]byte, totalStrBytes)
 	}
+	wantFlat := mode.FlatValuesByCode && totalStrBytes <= math.MaxUint32
+
+	// Ultra-fast single-pass flat path: zero []string, zero map, zero unsafe.String.
+	if !mode.Forward && !mode.Reverse && !mode.ValuesByCode && wantFlat {
+		offsets := make([]uint32, entries+1)
+		off := 0
+		pos := 0
+		for j := 0; j < entries; j++ {
+			strLenU32 := binary.LittleEndian.Uint32(blockBytes[off : off+4])
+			off += 4
+			if uint64(strLenU32) > uint64(maxColumnPartImageStringBytes) {
+				return fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
+			}
+			strLen := int(strLenU32)
+			if strLen > totalStrBytes-pos {
+				return fmt.Errorf("typedcolumn: truncated column part image: need %d bytes at offset %d, have %d", strLen, off, nData)
+			}
+			offsets[j] = uint32(pos)
+			if strLen > 0 {
+				copy(arena[pos:pos+strLen], blockBytes[off:off+strLen])
+				pos += strLen
+				off += strLen
+			}
+		}
+		if off != nData {
+			return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+		}
+		offsets[entries] = uint32(pos)
+		out.FlatValuesByCode[name] = FlatDictionary{
+			Arena:   arena[:totalStrBytes:totalStrBytes],
+			Offsets: offsets[: entries+1 : entries+1],
+		}
+		return nil
+	}
+
 	var values map[string]int64
 	if mode.Forward {
 		values = make(map[string]int64, entries)
@@ -3806,25 +3947,41 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 	if mode.Reverse {
 		reverse = make(map[int64]string, entries)
 	}
+	var offsets []uint32
+	if wantFlat {
+		offsets = make([]uint32, entries+1)
+	}
 	var valuesByCode []string
-	if mode.ValuesByCode {
+	if mode.ValuesByCode || (mode.FlatValuesByCode && !wantFlat) {
 		valuesByCode = make([]string, entries)
 	}
+	off := 0
 	pos := 0
-	scan := columnPartImageDecoder{data: blockBytes}
 	for j := 0; j < entries; j++ {
-		rawStr, _ := scan.strBytes()
+		strLenU32 := binary.LittleEndian.Uint32(blockBytes[off : off+4])
+		off += 4
+		if uint64(strLenU32) > uint64(maxColumnPartImageStringBytes) {
+			return fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", strLenU32, maxColumnPartImageStringBytes)
+		}
+		strLen := int(strLenU32)
+		if strLen > totalStrBytes-pos {
+			return fmt.Errorf("typedcolumn: truncated column part image: need %d bytes at offset %d, have %d", strLen, off, nData)
+		}
+		if wantFlat {
+			offsets[j] = uint32(pos)
+		}
 		var value string
-		if len(rawStr) > 0 {
-			copy(arena[pos:pos+len(rawStr)], rawStr)
-			value = unsafe.String(&arena[pos], len(rawStr))
-			pos += len(rawStr)
+		if strLen > 0 {
+			copy(arena[pos:pos+strLen], blockBytes[off:off+strLen])
+			value = unsafe.String(&arena[pos], strLen)
+			pos += strLen
+			off += strLen
 		}
 		if mode.Forward {
-			if _, exists := values[value]; exists {
+			values[value] = int64(j)
+			if len(values) != j+1 {
 				return fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
 			}
-			values[value] = int64(j)
 		}
 		if reverse != nil {
 			reverse[int64(j)] = value
@@ -3833,13 +3990,23 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 			valuesByCode[j] = value
 		}
 	}
+	if off != nData {
+		return fmt.Errorf("typedcolumn: trailing bytes=%d", nData-off)
+	}
+	if wantFlat {
+		offsets[entries] = uint32(pos)
+		out.FlatValuesByCode[name] = FlatDictionary{
+			Arena:   arena[:totalStrBytes:totalStrBytes],
+			Offsets: offsets[: entries+1 : entries+1],
+		}
+	}
 	if mode.Forward {
 		out.Forward[name] = values
 	}
 	if mode.Reverse {
 		out.Reverse[name] = reverse
 	}
-	if mode.ValuesByCode {
+	if valuesByCode != nil {
 		out.ValuesByCode[name] = valuesByCode
 	}
 	return nil
@@ -3847,7 +4014,8 @@ func decodeIndexedDenseColumnBlockForMode(name string, blockBytes []byte, entrie
 
 func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries int, isLowCard bool, cardinality uint32, mode DictionaryDecodeMode, out *DecodedDictionaries) error {
 	dec := columnPartImageDecoder{data: blockBytes}
-	if !mode.Forward && !mode.Reverse && mode.ValuesByCode {
+	needByCode := mode.ValuesByCode || mode.FlatValuesByCode
+	if !mode.Forward && !mode.Reverse && needByCode {
 		targetCard := entries
 		if isLowCard {
 			targetCard = int(cardinality)
@@ -3873,6 +4041,32 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 		}
 		if err := dec.finish(); err != nil {
 			return err
+		}
+		if inOrder && mode.FlatValuesByCode && !mode.ValuesByCode && totalStrBytes <= math.MaxUint32 {
+			var arena []byte
+			if totalStrBytes > 0 {
+				arena = make([]byte, totalStrBytes)
+			}
+			offsets := make([]uint32, targetCard+1)
+			pos := 0
+			scan := columnPartImageDecoder{data: blockBytes}
+			for j := 0; j < entries; j++ {
+				_, _ = scan.i64()
+				rawStr, _ := scan.strBytes()
+				offsets[j] = uint32(pos)
+				if len(rawStr) > 0 {
+					copy(arena[pos:pos+len(rawStr)], rawStr)
+					pos += len(rawStr)
+				}
+			}
+			for j := entries; j <= targetCard; j++ {
+				offsets[j] = uint32(pos)
+			}
+			out.FlatValuesByCode[name] = FlatDictionary{
+				Arena:   arena[:totalStrBytes:totalStrBytes],
+				Offsets: offsets[: targetCard+1 : targetCard+1],
+			}
+			return nil
 		}
 		valuesByCode := make([]string, targetCard)
 		var arena []byte
@@ -3903,7 +4097,16 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 				pos += len(rawStr)
 			}
 		}
-		out.ValuesByCode[name] = valuesByCode
+		if mode.FlatValuesByCode {
+			if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+				out.FlatValuesByCode[name] = flat
+			} else {
+				out.ValuesByCode[name] = valuesByCode
+			}
+		}
+		if mode.ValuesByCode {
+			out.ValuesByCode[name] = valuesByCode
+		}
 		return nil
 	}
 	totalStrBytes := 0
@@ -3933,7 +4136,7 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 		reverse = make(map[int64]string, entries)
 	}
 	var valuesByCode []string
-	if mode.ValuesByCode {
+	if needByCode {
 		valuesByCode = make([]string, entries)
 	}
 	seenDense := make([]bool, entries)
@@ -3957,10 +4160,10 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 			return fmt.Errorf("typedcolumn: dictionary %s value %q code %d outside cardinality %d", name, value, code, cardinality)
 		}
 		if mode.Forward {
-			if _, exists := values[value]; exists {
+			values[value] = code
+			if len(values) != j+1 {
 				return fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
 			}
-			values[value] = code
 		}
 		if code >= 0 && int64(entries) > code {
 			codeIdx := int(code)
@@ -3982,7 +4185,7 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 				denseValues[codeIdx] = value
 			}
 		} else {
-			if mode.ValuesByCode {
+			if needByCode {
 				return fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, code, entries)
 			}
 			if seenSparse == nil {
@@ -4009,6 +4212,13 @@ func decodeIndexedRawColumnBlockForMode(name string, blockBytes []byte, entries 
 	}
 	if mode.Reverse {
 		out.Reverse[name] = reverse
+	}
+	if mode.FlatValuesByCode {
+		if flat, ok := buildFlatDictionaryFromValuesByCode(valuesByCode); ok {
+			out.FlatValuesByCode[name] = flat
+		} else {
+			out.ValuesByCode[name] = valuesByCode
+		}
 	}
 	if mode.ValuesByCode {
 		out.ValuesByCode[name] = valuesByCode

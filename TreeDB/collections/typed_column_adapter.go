@@ -334,6 +334,10 @@ type typedColumnAdapterPart struct {
 	Part       *typedcolumn.ColumnPart
 	Dictionary map[string]map[string]int64
 	Metrics    typedColumnAdapterBuildMetrics
+
+	headerCacheKey    columnPartHeaderCacheKey
+	hasHeaderCacheKey bool
+	cachedBaseZoneMap *typedcolumn.PartZoneMap
 }
 
 // typedColumnAdapterPreparedBatch contains only schema-bound row values and
@@ -7895,7 +7899,13 @@ func decodeTypedColumnAdapterValue(column typedColumnAdapterColumn, raw int64) (
 	case ColumnStoreValueDouble:
 		value.Double = math.Float64frombits(uint64(raw))
 	case ColumnStoreValueString:
-		if len(column.DictionaryValuesByCode) > 0 {
+		if column.cachedProjectedDict.count() > 0 {
+			text, ok := column.cachedProjectedDict.valueAt(int(raw))
+			if !ok || raw < 0 {
+				return columnDeclaredValue{}, fmt.Errorf("missing dictionary value for code %d", raw)
+			}
+			value.String = text
+		} else if len(column.DictionaryValuesByCode) > 0 {
 			if raw < 0 || raw >= int64(len(column.DictionaryValuesByCode)) {
 				return columnDeclaredValue{}, fmt.Errorf("missing dictionary value for code %d", raw)
 			}
@@ -8276,6 +8286,9 @@ func typedColumnAdapterDictionaryValuesByCodeFromForward(dict map[string]int64, 
 }
 
 func typedColumnAdapterDictionaryValueByCode(column typedColumnAdapterColumn, code int) (string, bool) {
+	if column.cachedProjectedDict.count() > 0 {
+		return column.cachedProjectedDict.valueAt(code)
+	}
 	if code >= 0 && code < len(column.DictionaryValuesByCode) {
 		return column.DictionaryValuesByCode[code], true
 	}
@@ -8334,6 +8347,30 @@ func validateTypedColumnAdapterStringDictionaryValuesByCode(column typedColumnAd
 		if valuesByCode[code-1] >= valuesByCode[code] {
 			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q >= %q)", column.Definition.Name, code, valuesByCode[code-1], valuesByCode[code])
 		}
+	}
+	return nil
+}
+
+func validateTypedColumnAdapterStringDictionaryFlat(column typedColumnAdapterColumn, cardinality uint32, flat typedcolumn.FlatDictionary) error {
+	n := flat.Len()
+	if cardinality == 0 {
+		if column.Field.Nullable && n == 0 {
+			return nil
+		}
+		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
+	}
+	if uint64(n) != uint64(cardinality) {
+		return fmt.Errorf("collections: typed-column adapter image dictionary cardinality mismatch for %q: got %d want %d", column.Definition.Name, n, cardinality)
+	}
+	arena := flat.Arena
+	offsets := flat.Offsets
+	prev := arena[offsets[0]:offsets[1]]
+	for code := 1; code < n; code++ {
+		cur := arena[offsets[code]:offsets[code+1]]
+		if bytes.Compare(prev, cur) >= 0 {
+			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q >= %q)", column.Definition.Name, code, string(prev), string(cur))
+		}
+		prev = cur
 	}
 	return nil
 }
@@ -10558,6 +10595,12 @@ func typedColumnAdapterParseProjectedPartMetadataCached(
 		Columns: columns,
 		Part:    cp,
 	}
+	if cacheable {
+		if hk, ok := columnPartHeaderCacheKeyForRef(rootDir, ref); ok {
+			part.headerCacheKey = hk
+			part.hasHeaderCacheKey = true
+		}
+	}
 	return typedColumnAdapterProjectedPart{
 		part:         part,
 		image:        image,
@@ -10631,7 +10674,7 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 
 		if cached, ok := cache.getDict(partKey, name, mask); ok {
 			columns[i].cachedProjectedDict = cached
-			if mode.ValuesByCode {
+			if mode.ValuesByCode && len(cached.valuesByCode) > 0 {
 				columns[i].DictionaryValuesByCode = cached.valuesByCode
 			}
 			if mode.Forward {
@@ -10647,14 +10690,41 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			continue
 		}
 
+		// If Forward was requested and a flat ValuesByCode entry is already
+		// cached in memory, build the forward map directly from the cached
+		// arena without re-decompressing the dictionary section.
+		if mode.Forward && !mode.Reverse {
+			if flatCached, ok := cache.lookupDictFlatForUpgrade(partKey, name); ok && flatCached.count() > 0 {
+				fwd := flatCached.buildForwardMap()
+				upgraded := newColumnBlockCachedDictFromFlat(
+					flatCached.dictArena,
+					flatCached.dictOffsets,
+					flatCached.valuesByCode,
+					fwd,
+					nil,
+				)
+				cache.putDict(partKey, name, columnBlockDictModeValuesByCode|columnBlockDictModeForward, upgraded)
+				columns[i].cachedProjectedDict = upgraded
+				if mode.ValuesByCode && len(upgraded.valuesByCode) > 0 {
+					columns[i].DictionaryValuesByCode = upgraded.valuesByCode
+				}
+				columns[i].Dictionary = upgraded.forward
+				if forwardOut == nil {
+					forwardOut = make(map[string]map[string]int64, len(adapterOpts.DictionaryModes))
+				}
+				forwardOut[name] = upgraded.forward
+				continue
+			}
+		}
+
 		if missModes == nil {
 			missModes = make(map[string]typedcolumn.DictionaryDecodeMode, len(adapterOpts.DictionaryModes)+1)
 			missModes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
 		}
 		missModes[name] = typedcolumn.DictionaryDecodeMode{
-			Forward:      mode.Forward,
-			Reverse:      mode.Reverse,
-			ValuesByCode: mode.ValuesByCode,
+			Forward:          mode.Forward,
+			Reverse:          mode.Reverse,
+			FlatValuesByCode: mode.ValuesByCode,
 		}
 		missIndices = append(missIndices, i)
 	}
@@ -10680,17 +10750,29 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 		mask := columnBlockDictModeMask(mode)
 
 		var (
+			flat         typedcolumn.FlatDictionary
 			valuesByCode []string
 			fwd          map[string]int64
 			rev          map[int64]string
 		)
 		if mode.ValuesByCode {
-			valuesByCode = decoded.ValuesByCode[name]
-			if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
-				return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
-			}
-			if err := validateTypedColumnAdapterStringDictionaryValuesByCode(columns[i], partColumn.Definition.Cardinality, valuesByCode); err != nil {
-				return err
+			var hasFlat bool
+			flat, hasFlat = decoded.FlatValuesByCode[name]
+			if hasFlat {
+				if flat.Len() == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+					return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+				}
+				if err := validateTypedColumnAdapterStringDictionaryFlat(columns[i], partColumn.Definition.Cardinality, flat); err != nil {
+					return err
+				}
+			} else {
+				valuesByCode = decoded.ValuesByCode[name]
+				if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+					return fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+				}
+				if err := validateTypedColumnAdapterStringDictionaryValuesByCode(columns[i], partColumn.Definition.Cardinality, valuesByCode); err != nil {
+					return err
+				}
 			}
 			if mode.Forward {
 				fwd = decoded.Forward[name]
@@ -10719,10 +10801,10 @@ func typedColumnAdapterDecodeProjectedPartDictionariesCached(
 			}
 		}
 
-		cached := newColumnBlockCachedDict(valuesByCode, fwd, rev)
+		cached := newColumnBlockCachedDictFromFlat(flat.Arena, flat.Offsets, valuesByCode, fwd, rev)
 		cache.putDict(partKey, name, mask, cached)
 		columns[i].cachedProjectedDict = cached
-		if mode.ValuesByCode {
+		if mode.ValuesByCode && len(cached.valuesByCode) > 0 {
 			columns[i].DictionaryValuesByCode = cached.valuesByCode
 		}
 		if mode.Forward {
@@ -10754,7 +10836,7 @@ func typedColumnAdapterComputeBlockMask(
 	for _, pred := range preds {
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)
-			if !ok || !col.Field.Dictionary || col.Field.Nullable || col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 || len(col.Dictionary) == 0 {
+			if !ok || !col.Field.Dictionary || col.Field.Nullable || col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 || (len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0) {
 				continue
 			}
 			pc, ok := part.Part.Columns[col.Definition.Name]
@@ -10770,9 +10852,16 @@ func typedColumnAdapterComputeBlockMask(
 			} else if len(pc.Blocks) != totalBlocks {
 				continue
 			}
+			lookupCode := func(target string) (int64, bool) {
+				if len(col.Dictionary) > 0 {
+					c, exists := col.Dictionary[target]
+					return c, exists
+				}
+				return typedColumnAdapterLookupDictCode(col, target)
+			}
 			switch pred.Op {
 			case ColumnZoneOpEq:
-				code, exists := col.Dictionary[pred.StrVal]
+				code, exists := lookupCode(pred.StrVal)
 				if !exists {
 					for i := range keepBlock {
 						keepBlock[i] = false
@@ -10793,7 +10882,7 @@ func typedColumnAdapterComputeBlockMask(
 				}
 				var codes []int64
 				for _, cand := range pred.StrSet {
-					if code, exists := col.Dictionary[cand]; exists {
+					if code, exists := lookupCode(cand); exists {
 						codes = append(codes, code)
 					}
 				}
@@ -10903,6 +10992,10 @@ func populateProjectedDictSlices(
 	col typedColumnAdapterColumn,
 	prev ProjectedColumnSlice,
 ) (dict []string, dictBytes [][]byte, dictArena []byte, dictOffsets []uint32, ok bool) {
+	if col.cachedProjectedDict.count() > 0 {
+		dict, dictBytes, dictArena, dictOffsets = col.cachedProjectedDict.materializeProjectedSlices(prev.Dict, prev.DictBytes)
+		return dict, dictBytes, dictArena, dictOffsets, true
+	}
 	need := 0
 	totalBytes := 0
 	if len(col.DictionaryValuesByCode) > 0 {
@@ -11943,7 +12036,7 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 					canCacheGranules = true
 				case ColumnStoreValueString:
 					canCacheGranules = field.Dictionary &&
-						((col.cachedProjectedDict != nil && len(col.cachedProjectedDict.valuesByCode) > 0) || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0)
+						(col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0 || len(col.Dictionary) > 0)
 				}
 			}
 		}
@@ -11951,12 +12044,14 @@ func typedColumnAdapterDecodeProjectedBatchWithCache(
 		if canCacheGranules {
 			// Populate dictionary slices for dictionary-encoded string columns.
 			if field.ValueType == ColumnStoreValueString {
-				if col.cachedProjectedDict != nil && len(col.cachedProjectedDict.valuesByCode) > 0 {
-					cd := col.cachedProjectedDict
-					dst.Dict = cd.valuesByCode
-					dst.DictBytes = cd.dictBytes
-					dst.DictArena = cd.dictArena
-					dst.DictOffsets = cd.dictOffsets
+				if col.cachedProjectedDict.count() > 0 {
+					dict, dictBytes, dictArena, dictOffsets := col.cachedProjectedDict.materializeProjectedSlices(colScratch.dict, colScratch.dictBytes)
+					colScratch.dict = dict
+					colScratch.dictBytes = dictBytes
+					dst.Dict = dict
+					dst.DictBytes = dictBytes
+					dst.DictArena = dictArena
+					dst.DictOffsets = dictOffsets
 				} else {
 					prevDict := ProjectedColumnSlice{
 						Dict:        colScratch.dict,
@@ -12357,44 +12452,13 @@ func typedColumnAdapterPartMatchesZone(
 	for _, pred := range preds {
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)
-			if !ok || !col.Field.Dictionary || len(col.Dictionary) == 0 {
+			if !ok || !col.Field.Dictionary || (len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0) {
 				continue
 			}
 			if col.Field.Nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
 				continue
 			}
-			matched := false
-			for s := range col.Dictionary {
-				var okMatch bool
-				switch pred.Op {
-				case ColumnZoneOpEq:
-					okMatch = s == pred.StrVal
-				case ColumnZoneOpNeq:
-					okMatch = s != pred.StrVal
-				case ColumnZoneOpIn:
-					for _, cand := range pred.StrSet {
-						if s == cand {
-							okMatch = true
-							break
-						}
-					}
-					if pred.Negated {
-						okMatch = !okMatch
-					}
-				case ColumnZoneOpLike:
-					okMatch = matchSimpleLike(s, pred.StrVal, pred.CaseInsensitive)
-					if pred.Negated {
-						okMatch = !okMatch
-					}
-				default:
-					okMatch = true
-				}
-				if okMatch {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+			if !evalStringColumnZonePredicate(col, pred) {
 				return false
 			}
 			continue
@@ -14179,21 +14243,260 @@ func ZoneMapPredicateFromColumnZonePredicates(preds []ColumnZonePredicate) *type
 	return typedcolumn.ZMAnd(children...)
 }
 
+// typedColumnAdapterLookupDictCode finds target in a sorted flat or slice
+// dictionary via O(log N) binary search with zero allocations.
+func typedColumnAdapterLookupDictCode(col typedColumnAdapterColumn, target string) (int64, bool) {
+	if len(col.Dictionary) > 0 {
+		code, ok := col.Dictionary[target]
+		return code, ok
+	}
+	if cd := col.cachedProjectedDict; cd != nil && len(cd.dictOffsets) > 1 {
+		n := len(cd.dictOffsets) - 1
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			s, _ := cd.valueAt(mid)
+			if s < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n {
+			if s, ok := cd.valueAt(lo); ok && s == target {
+				return int64(lo), true
+			}
+		}
+		return 0, false
+	}
+	if n := len(col.DictionaryValuesByCode); n > 0 {
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if col.DictionaryValuesByCode[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n && col.DictionaryValuesByCode[lo] == target {
+			return int64(lo), true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// evalStringColumnZonePredicate evaluates a single string ColumnZonePredicate
+// directly against col's cached flat dictionary, DictionaryValuesByCode, or
+// forward map with zero slice allocations.
+func evalStringColumnZonePredicate(col typedColumnAdapterColumn, pred ColumnZonePredicate) bool {
+	// Fast O(1) / O(log N) paths for sorted flat or slice dictionaries.
+	nSorted := 0
+	var getSorted func(int) string
+	if cd := col.cachedProjectedDict; cd.count() > 0 {
+		nSorted = cd.count()
+		getSorted = func(i int) string {
+			s, _ := cd.valueAt(i)
+			return s
+		}
+	} else if len(col.DictionaryValuesByCode) > 0 {
+		nSorted = len(col.DictionaryValuesByCode)
+		getSorted = func(i int) string {
+			return col.DictionaryValuesByCode[i]
+		}
+	}
+
+	if nSorted > 0 {
+		op := pred.Op
+		neg := pred.Negated
+		if neg {
+			switch op {
+			case ColumnZoneOpEq:
+				op, neg = ColumnZoneOpNeq, false
+			case ColumnZoneOpNeq:
+				op, neg = ColumnZoneOpEq, false
+			case ColumnZoneOpLt:
+				op, neg = ColumnZoneOpGte, false
+			case ColumnZoneOpLte:
+				op, neg = ColumnZoneOpGt, false
+			case ColumnZoneOpGt:
+				op, neg = ColumnZoneOpLte, false
+			case ColumnZoneOpGte:
+				op, neg = ColumnZoneOpLt, false
+			}
+		}
+		switch op {
+		case ColumnZoneOpEq:
+			_, ok := typedColumnAdapterLookupDictCode(col, pred.StrVal)
+			return ok
+		case ColumnZoneOpNeq:
+			if nSorted > 1 {
+				return true
+			}
+			return getSorted(0) != pred.StrVal
+		case ColumnZoneOpLt:
+			return getSorted(0) < pred.StrVal
+		case ColumnZoneOpLte:
+			return getSorted(0) <= pred.StrVal
+		case ColumnZoneOpGt:
+			return getSorted(nSorted-1) > pred.StrVal
+		case ColumnZoneOpGte:
+			return getSorted(nSorted-1) >= pred.StrVal
+		case ColumnZoneOpIn:
+			if !neg {
+				for _, cand := range pred.StrSet {
+					if _, ok := typedColumnAdapterLookupDictCode(col, cand); ok {
+						return true
+					}
+				}
+				return false
+			}
+			for i := 0; i < nSorted; i++ {
+				s := getSorted(i)
+				inSet := false
+				for _, cand := range pred.StrSet {
+					if s == cand {
+						inSet = true
+						break
+					}
+				}
+				if !inSet {
+					return true
+				}
+			}
+			return false
+		case ColumnZoneOpLike:
+			for i := 0; i < nSorted; i++ {
+				okMatch := matchSimpleLike(getSorted(i), pred.StrVal, pred.CaseInsensitive)
+				if neg {
+					okMatch = !okMatch
+				}
+				if okMatch {
+					return true
+				}
+			}
+			return false
+		default:
+			return true
+		}
+	}
+
+	if len(col.Dictionary) == 0 {
+		return true
+	}
+	for s := range col.Dictionary {
+		var okMatch bool
+		switch pred.Op {
+		case ColumnZoneOpEq:
+			okMatch = s == pred.StrVal
+		case ColumnZoneOpNeq:
+			okMatch = s != pred.StrVal
+		case ColumnZoneOpLt:
+			okMatch = s < pred.StrVal
+		case ColumnZoneOpLte:
+			okMatch = s <= pred.StrVal
+		case ColumnZoneOpGt:
+			okMatch = s > pred.StrVal
+		case ColumnZoneOpGte:
+			okMatch = s >= pred.StrVal
+		case ColumnZoneOpIn:
+			for _, cand := range pred.StrSet {
+				if s == cand {
+					okMatch = true
+					break
+				}
+			}
+		case ColumnZoneOpLike:
+			okMatch = matchSimpleLike(s, pred.StrVal, pred.CaseInsensitive)
+		default:
+			okMatch = true
+		}
+		if pred.Negated {
+			okMatch = !okMatch
+		}
+		if okMatch {
+			return true
+		}
+	}
+	return false
+}
+
+// partBaseZoneMapFromTypedColumnAdapterPart returns the immutable base
+// typedcolumn.PartZoneMap (all non-dictionary columns + per-granule zone maps),
+// hitting the per-part cache and globalColumnPartHeaderCache so repeat queries
+// perform zero zone-map rebuilds or allocations. Callers must NEVER mutate the
+// returned PartZoneMap or its maps/slices.
+func partBaseZoneMapFromTypedColumnAdapterPart(part *typedColumnAdapterPart) *typedcolumn.PartZoneMap {
+	if part == nil || part.Part == nil {
+		return nil
+	}
+	if part.cachedBaseZoneMap != nil {
+		return part.cachedBaseZoneMap
+	}
+	if part.hasHeaderCacheKey {
+		if zm, ok := globalColumnPartHeaderCache.getBaseZoneMap(part.headerCacheKey); ok && zm != nil {
+			part.cachedBaseZoneMap = zm
+			return zm
+		}
+	}
+	built := typedcolumn.BuildPartZoneMapFromColumnPart(part.Part)
+	zm := &built
+	part.cachedBaseZoneMap = zm
+	if part.hasHeaderCacheKey {
+		globalColumnPartHeaderCache.putBaseZoneMap(part.headerCacheKey, zm)
+	}
+	return zm
+}
+
 // PartZoneMapFromTypedColumnAdapterPart extracts a typedcolumn.PartZoneMap
 // (including string dictionary vocabularies and integer/bool min-max & null
 // counts) from an active typedColumnAdapterPart.
 func PartZoneMapFromTypedColumnAdapterPart(part *typedColumnAdapterPart) typedcolumn.PartZoneMap {
-	if part == nil || part.Part == nil {
+	baseZM := partBaseZoneMapFromTypedColumnAdapterPart(part)
+	if baseZM == nil {
 		return typedcolumn.PartZoneMap{}
 	}
-	zm := typedcolumn.BuildPartZoneMapFromColumnPart(part.Part)
-	if zm.Columns == nil {
-		zm.Columns = make(map[string]typedcolumn.ColumnZoneMap, len(part.Columns))
+	hasDecodedStringDict := false
+	for _, col := range part.Columns {
+		if col.Field.Dictionary && (len(col.Dictionary) > 0 || col.cachedProjectedDict.count() > 0 || len(col.DictionaryValuesByCode) > 0) {
+			hasDecodedStringDict = true
+			break
+		}
+	}
+	if !hasDecodedStringDict {
+		return *baseZM
+	}
+
+	zm := *baseZM
+	zm.Columns = make(map[string]typedcolumn.ColumnZoneMap, len(baseZM.Columns)+len(part.Columns))
+	for k, v := range baseZM.Columns {
+		zm.Columns[k] = v
 	}
 	for _, col := range part.Columns {
-		if col.Field.Dictionary && len(col.Dictionary) > 0 {
-			dict := make([]string, 0, len(col.Dictionary))
-			minS, maxS := "", ""
+		if !col.Field.Dictionary {
+			continue
+		}
+		var (
+			dict []string
+			minS string
+			maxS string
+		)
+		if cd := col.cachedProjectedDict; cd.count() > 0 {
+			n := cd.count()
+			dict = make([]string, n)
+			for i := 0; i < n; i++ {
+				s, _ := cd.valueAt(i)
+				dict[i] = s
+			}
+			minS = dict[0]
+			maxS = dict[n-1]
+		} else if n := len(col.DictionaryValuesByCode); n > 0 {
+			dict = col.DictionaryValuesByCode
+			minS = dict[0]
+			maxS = dict[n-1]
+		} else if len(col.Dictionary) > 0 {
+			dict = make([]string, 0, len(col.Dictionary))
 			for s := range col.Dictionary {
 				if len(dict) == 0 {
 					minS, maxS = s, s
@@ -14207,26 +14510,28 @@ func PartZoneMapFromTypedColumnAdapterPart(part *typedColumnAdapterPart) typedco
 				}
 				dict = append(dict, s)
 			}
-			nullCount := 0
-			if col.Field.Nullable {
-				nullCount = -1 // unknown exact null count unless tracked
-			}
-			colZM := typedcolumn.ColumnZoneMap{
-				Column:     col.Field.Name,
-				Kind:       typedcolumn.ZoneMapKindString,
-				RowCount:   zm.RowCount,
-				NullCount:  nullCount,
-				HasMinMax:  len(dict) > 0,
-				Min:        typedcolumn.ZoneMapString(minS),
-				Max:        typedcolumn.ZoneMapString(maxS),
-				Dictionary: dict,
-			}
-			zm.Columns[col.Field.Name] = colZM
-			if col.Field.Path != "" && col.Field.Path != col.Field.Name {
-				cp := colZM
-				cp.Column = col.Field.Path
-				zm.Columns[col.Field.Path] = cp
-			}
+		} else {
+			continue
+		}
+		nullCount := 0
+		if col.Field.Nullable {
+			nullCount = -1 // unknown exact null count unless tracked
+		}
+		colZM := typedcolumn.ColumnZoneMap{
+			Column:     col.Field.Name,
+			Kind:       typedcolumn.ZoneMapKindString,
+			RowCount:   zm.RowCount,
+			NullCount:  nullCount,
+			HasMinMax:  len(dict) > 0,
+			Min:        typedcolumn.ZoneMapString(minS),
+			Max:        typedcolumn.ZoneMapString(maxS),
+			Dictionary: dict,
+		}
+		zm.Columns[col.Field.Name] = colZM
+		if col.Field.Path != "" && col.Field.Path != col.Field.Name {
+			cp := colZM
+			cp.Column = col.Field.Path
+			zm.Columns[col.Field.Path] = cp
 		}
 	}
 	return zm
@@ -14239,20 +14544,40 @@ func EvalTypedColumnAdapterPartZoneMap(part *typedColumnAdapterPart, preds []Col
 	if part == nil || part.Part == nil || len(preds) == 0 {
 		return true
 	}
-	safe := make([]ColumnZonePredicate, 0, len(preds))
+	baseZM := partBaseZoneMapFromTypedColumnAdapterPart(part)
+	if baseZM == nil || baseZM.RowCount <= 0 {
+		return false
+	}
+	var nonStringPreds []ColumnZonePredicate
 	for _, pred := range preds {
 		if pred.Op == ColumnZoneOpNeq || pred.Negated {
 			if col, ok := part.columnByName(pred.Column); ok && col.Field.Nullable {
 				continue
 			}
 		}
-		safe = append(safe, pred)
+		if pred.IsString {
+			col, ok := part.columnByName(pred.Column)
+			if !ok || !col.Field.Dictionary || (len(col.Dictionary) == 0 && col.cachedProjectedDict.count() == 0 && len(col.DictionaryValuesByCode) == 0) {
+				continue
+			}
+			if !evalStringColumnZonePredicate(col, pred) {
+				return false
+			}
+			continue
+		}
+		if nonStringPreds == nil {
+			nonStringPreds = make([]ColumnZonePredicate, 0, len(preds))
+		}
+		nonStringPreds = append(nonStringPreds, pred)
 	}
-	zmPred := ZoneMapPredicateFromColumnZonePredicates(safe)
+	if len(nonStringPreds) == 0 {
+		return true
+	}
+	zmPred := ZoneMapPredicateFromColumnZonePredicates(nonStringPreds)
 	if zmPred == nil {
 		return true
 	}
-	return typedcolumn.EvalPartZoneMap(PartZoneMapFromTypedColumnAdapterPart(part), zmPred)
+	return typedcolumn.EvalPartZoneMap(*baseZM, zmPred)
 }
 
 // PruneTypedColumnAdapterBlocksByZoneMap computes a per-block keep mask and
@@ -14271,8 +14596,8 @@ func PruneTypedColumnAdapterBlocksByZoneMap(
 	if zmPred == nil {
 		return nil, stats, false
 	}
-	partZM := PartZoneMapFromTypedColumnAdapterPart(part)
-	if len(partZM.Granules) == 0 {
+	partZM := partBaseZoneMapFromTypedColumnAdapterPart(part)
+	if partZM == nil || len(partZM.Granules) == 0 {
 		return nil, stats, false
 	}
 	keptIdx, gStats := typedcolumn.PruneGranulesByZoneMaps(partZM.Granules, zmPred, orderBy)

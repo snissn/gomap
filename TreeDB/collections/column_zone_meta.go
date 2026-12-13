@@ -2025,11 +2025,13 @@ type columnPartHeaderCacheSnapshot struct {
 
 type columnPartHeaderCacheEntry struct {
 	key         columnPartHeaderCacheKey
+	hasHeader   bool
 	imageHeader typedcolumn.ColumnPartImage
 	statsParsed bool
 	hasIntStats bool
 	partStats   typedcolumn.ColumnPartStats
 	intMeta     map[string]typedColumnAdapterInt64MetaStat
+	baseZoneMap *typedcolumn.PartZoneMap
 	lruElem     *list.Element
 }
 
@@ -2085,7 +2087,7 @@ func (c *columnPartHeaderCache) get(key columnPartHeaderCacheKey) (columnPartHea
 	}
 	c.mu.Lock()
 	entry := c.entries[key]
-	if entry == nil {
+	if entry == nil || !entry.hasHeader {
 		c.misses++
 		c.mu.Unlock()
 		return columnPartHeaderCacheSnapshot{}, false
@@ -2114,6 +2116,7 @@ func (c *columnPartHeaderCache) putHeader(key columnPartHeaderCacheKey, imageHea
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing := c.entries[key]; existing != nil {
+		existing.hasHeader = true
 		existing.imageHeader = imageHeader
 		if existing.lruElem != nil {
 			c.lru.MoveToFront(existing.lruElem)
@@ -2122,6 +2125,7 @@ func (c *columnPartHeaderCache) putHeader(key columnPartHeaderCacheKey, imageHea
 	}
 	entry := &columnPartHeaderCacheEntry{
 		key:         key,
+		hasHeader:   true,
 		imageHeader: imageHeader,
 	}
 	entry.lruElem = c.lru.PushFront(entry)
@@ -2143,6 +2147,7 @@ func (c *columnPartHeaderCache) putHeaderAndStats(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing := c.entries[key]; existing != nil {
+		existing.hasHeader = true
 		existing.imageHeader = imageHeader
 		existing.statsParsed = true
 		existing.hasIntStats = hasIntStats
@@ -2155,11 +2160,54 @@ func (c *columnPartHeaderCache) putHeaderAndStats(
 	}
 	entry := &columnPartHeaderCacheEntry{
 		key:         key,
+		hasHeader:   true,
 		imageHeader: imageHeader,
 		statsParsed: true,
 		hasIntStats: hasIntStats,
 		partStats:   partStats,
 		intMeta:     intMeta,
+	}
+	entry.lruElem = c.lru.PushFront(entry)
+	c.entries[key] = entry
+	c.evictLocked()
+}
+
+func (c *columnPartHeaderCache) getBaseZoneMap(key columnPartHeaderCacheKey) (*typedcolumn.PartZoneMap, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	entry := c.entries[key]
+	if entry == nil || entry.baseZoneMap == nil {
+		c.misses++
+		c.mu.Unlock()
+		return nil, false
+	}
+	c.hits++
+	if entry.lruElem != nil {
+		c.lru.MoveToFront(entry.lruElem)
+	}
+	zm := entry.baseZoneMap
+	c.mu.Unlock()
+	return zm, true
+}
+
+func (c *columnPartHeaderCache) putBaseZoneMap(key columnPartHeaderCacheKey, zm *typedcolumn.PartZoneMap) {
+	if c == nil || zm == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing := c.entries[key]; existing != nil {
+		existing.baseZoneMap = zm
+		if existing.lruElem != nil {
+			c.lru.MoveToFront(existing.lruElem)
+		}
+		return
+	}
+	entry := &columnPartHeaderCacheEntry{
+		key:         key,
+		baseZoneMap: zm,
 	}
 	entry.lruElem = c.lru.PushFront(entry)
 	c.entries[key] = entry
