@@ -1825,3 +1825,313 @@ func BenchmarkTreeIteratorPrefixSeek_RouteCache(b *testing.B) {
 		})
 	}
 }
+
+func TestIteratorFullScanNoRouteCacheChurnAndZeroAllocs(t *testing.T) {
+	t.Run("ForwardNoRouteCachePopulation", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, true)
+		tt.pager.SetVerifyOnRead(false)
+
+		it := tt.tree.Iterator(nil, nil)
+		count := 0
+		for ; it.Valid(); it.Next() {
+			if !bytes.Equal(it.UnsafeKey(), tt.keys[count]) {
+				t.Fatalf("forward key[%d] = %q, want %q", count, it.UnsafeKey(), tt.keys[count])
+			}
+			if !bytes.Equal(it.UnsafeValue(), tt.vals[count]) {
+				t.Fatalf("forward val[%d] = %q, want %q", count, it.UnsafeValue(), tt.vals[count])
+			}
+			count++
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("forward iterator error: %v", err)
+		}
+		_ = it.Close()
+		if count != len(tt.keys) {
+			t.Fatalf("forward scan count = %d, want %d", count, len(tt.keys))
+		}
+
+		// midIDs[0] was visited during seek(nil), whereas midIDs[1:] were visited
+		// only during sequential stepForward transitions and must not be cached.
+		for i := 1; i < len(tt.midIDs); i++ {
+			if got := tt.pager.GetInternalRoute(tt.midIDs[i]); got != nil {
+				t.Fatalf("stepForward polluted route cache for internal page midIDs[%d]=%d", i, tt.midIDs[i])
+			}
+		}
+
+		// Warm pooled iterator and verify 0 allocs/op on full forward scan.
+		var sink int
+		allocs := testing.AllocsPerRun(50, func() {
+			scanIt := tt.tree.Iterator(nil, nil)
+			for ; scanIt.Valid(); scanIt.Next() {
+				sink += len(scanIt.UnsafeKey()) + len(scanIt.UnsafeValue())
+			}
+			if err := scanIt.Error(); err != nil {
+				t.Fatalf("forward scan error: %v", err)
+			}
+			_ = scanIt.Close()
+		})
+		if allocs != 0 {
+			t.Fatalf("pooled full forward scan allocs/op = %v, want 0 (sink=%d)", allocs, sink)
+		}
+	})
+
+	t.Run("ReverseNoRouteCachePopulation", func(t *testing.T) {
+		tt := buildTestThreeLevelVarlenTree(t, node.BuilderOptions{InternalBaseDelta: true}, true)
+		tt.pager.SetVerifyOnRead(false)
+
+		it := tt.tree.ReverseIterator(nil, nil)
+		count := 0
+		for ; it.Valid(); it.Next() {
+			wantIdx := len(tt.keys) - 1 - count
+			if !bytes.Equal(it.UnsafeKey(), tt.keys[wantIdx]) {
+				t.Fatalf("reverse key[%d] = %q, want %q", count, it.UnsafeKey(), tt.keys[wantIdx])
+			}
+			if !bytes.Equal(it.UnsafeValue(), tt.vals[wantIdx]) {
+				t.Fatalf("reverse val[%d] = %q, want %q", count, it.UnsafeValue(), tt.vals[wantIdx])
+			}
+			count++
+		}
+		if err := it.Error(); err != nil {
+			t.Fatalf("reverse iterator error: %v", err)
+		}
+		_ = it.Close()
+		if count != len(tt.keys) {
+			t.Fatalf("reverse scan count = %d, want %d", count, len(tt.keys))
+		}
+
+		// midIDs[last] was visited during seekRightMost(), whereas midIDs[:last]
+		// were visited only during sequential stepBackward transitions and must not be cached.
+		for i := 0; i < len(tt.midIDs)-1; i++ {
+			if got := tt.pager.GetInternalRoute(tt.midIDs[i]); got != nil {
+				t.Fatalf("stepBackward polluted route cache for internal page midIDs[%d]=%d", i, tt.midIDs[i])
+			}
+		}
+
+		// Warm pooled iterator and verify 0 allocs/op on full reverse scan.
+		var sink int
+		allocs := testing.AllocsPerRun(50, func() {
+			scanIt := tt.tree.ReverseIterator(nil, nil)
+			for ; scanIt.Valid(); scanIt.Next() {
+				sink += len(scanIt.UnsafeKey()) + len(scanIt.UnsafeValue())
+			}
+			if err := scanIt.Error(); err != nil {
+				t.Fatalf("reverse scan error: %v", err)
+			}
+			_ = scanIt.Close()
+		})
+		if allocs != 0 {
+			t.Fatalf("pooled full reverse scan allocs/op = %v, want 0 (sink=%d)", allocs, sink)
+		}
+	})
+
+	t.Run("CacheInternalRouteHonorsAdmissionGate", func(t *testing.T) {
+		dir := t.TempDir()
+		p, err := pager.Open(filepath.Join(dir, "iter_admit.db"), 64*1024)
+		if err != nil {
+			t.Fatalf("pager.Open: %v", err)
+		}
+		defer p.Close()
+
+		seps := [][]byte{[]byte("k/001"), []byte("k/002"), []byte("k/003"), []byte("k/004")}
+		children := []uint64{10, 20, 30, 40}
+		n := buildTestInternalNode(t, 60000, node.BuilderOptions{InternalBaseDelta: true}, seps, children, nil, nil, false)
+
+		// Fill all 8192 x 2 ways in the pager route cache so every set is full.
+		for id := uint64(2); id < 2+32768; id++ {
+			if p.ShouldCacheInternalRoute(id) {
+				p.PutInternalRoute(id, &pager.InternalRouteEntry{PageID: id, Children: []uint64{1}})
+			}
+		}
+
+		tr := New(p, nil, 2)
+		it := &Iterator{tree: tr}
+		var coldID uint64 = 100000
+		allocs := testing.AllocsPerRun(200, func() {
+			coldID++
+			it.cacheInternalRoute(page.PageChildRef(coldID), n)
+			if p.GetInternalRoute(coldID) != nil {
+				t.Fatalf("expected cold 1-hit page %d to be rejected by admission gate", coldID)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("cold 1-hit Iterator.cacheInternalRoute allocs/op = %v, want 0", allocs)
+		}
+	})
+}
+
+func buildTestFullScanVarlenTree(b *testing.B) (*pager.Pager, *Tree, [][]byte, int) {
+	b.Helper()
+	dir := b.TempDir()
+	p, err := pager.Open(filepath.Join(dir, "fullscan_50k.db"), 8*1024*1024)
+	if err != nil {
+		b.Fatalf("pager.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = p.Close() })
+
+	// Reserve meta pages 0, 1.
+	if _, err := p.Alloc(2); err != nil {
+		b.Fatalf("Alloc meta: %v", err)
+	}
+
+	const (
+		numMids        = 40
+		leavesPerMid   = 40
+		keysPerLeaf    = 32
+		totalLeafPages = numMids * leavesPerMid // 1600 leaves -> 51,200 keys
+	)
+
+	leafOpts := node.BuilderOptions{
+		LeafPrefixCompression: true,
+		LeafColumnar:          true,
+		PackedValuePtr:        true,
+	}
+	internalOpts := node.BuilderOptions{
+		InternalBaseDelta: true,
+	}
+
+	leafIDs := make([]uint64, totalLeafPages)
+	leafMin := make([][]byte, totalLeafPages)
+	totalKeys := 0
+
+	for l := 0; l < totalLeafPages; l++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			b.Fatalf("Alloc leaf %d: %v", l, err)
+		}
+		buf, err := p.Get(pid)
+		if err != nil {
+			b.Fatalf("Get leaf %d: %v", pid, err)
+		}
+		lb := node.NewBuilderWithOptions(buf, page.PageTypeLeaf, leafOpts)
+		lb.SetPageID(pid)
+		for k := 0; k < keysPerLeaf; k++ {
+			key := []byte(fmt.Sprintf("app/v2/records/%04d/item-%02d", l, k))
+			val := []byte(fmt.Sprintf("val-%04d-%02d", l, k))
+			if k == 0 {
+				leafMin[l] = key
+			}
+			if err := lb.AddLeafEntry(key, val, node.FlagInline, page.ValuePtr{}); err != nil {
+				b.Fatalf("AddLeafEntry(%d,%d): %v", l, k, err)
+			}
+			totalKeys++
+		}
+		lb.Finish()
+		leafIDs[l] = pid
+	}
+
+	midIDs := make([]uint64, numMids)
+	midMin := make([][]byte, numMids)
+	for m := 0; m < numMids; m++ {
+		pid, err := p.Alloc(1)
+		if err != nil {
+			b.Fatalf("Alloc mid %d: %v", m, err)
+		}
+		buf, err := p.Get(pid)
+		if err != nil {
+			b.Fatalf("Get mid %d: %v", pid, err)
+		}
+		ib := node.NewBuilderWithOptions(buf, page.PageTypeInternal, internalOpts)
+		ib.SetPageID(pid)
+		base := m * leavesPerMid
+		for j := 0; j < leavesPerMid; j++ {
+			sep := leafMin[base+j]
+			if j == 0 {
+				midMin[m] = sep
+			}
+			if err := ib.AddInternalChildRef(sep, page.PageChildRef(leafIDs[base+j])); err != nil {
+				b.Fatalf("AddInternalChildRef mid %d[%d]: %v", m, j, err)
+			}
+		}
+		ib.Finish()
+		midIDs[m] = pid
+	}
+
+	rootID, err := p.Alloc(1)
+	if err != nil {
+		b.Fatalf("Alloc root: %v", err)
+	}
+	rootBuf, err := p.Get(rootID)
+	if err != nil {
+		b.Fatalf("Get root: %v", err)
+	}
+	rb := node.NewBuilderWithOptions(rootBuf, page.PageTypeInternal, internalOpts)
+	rb.SetPageID(rootID)
+	for m := 0; m < numMids; m++ {
+		if err := rb.AddInternalChildRef(midMin[m], page.PageChildRef(midIDs[m])); err != nil {
+			b.Fatalf("AddInternalChildRef root[%d]: %v", m, err)
+		}
+	}
+	rb.Finish()
+
+	return p, New(p, panicValueReader{}, rootID), midMin, totalKeys
+}
+
+func BenchmarkTreeFullScan(b *testing.B) {
+	p, tr, midMin, totalKeys := buildTestFullScanVarlenTree(b)
+	p.SetVerifyOnRead(false)
+
+	// Warm internal route cache via point seeks (simulating prior reads before
+	// a full scan) so both warm-route and leaf-transition paths are exercised
+	// identically.
+	warmSeekIt := tr.Iterator(nil, nil)
+	for _, k := range midMin {
+		warmSeekIt.Seek(k)
+	}
+	_ = warmSeekIt.Close()
+
+	b.Run("Forward", func(b *testing.B) {
+		// Warm pooled iterator.
+		warm := tr.Iterator(nil, nil)
+		for ; warm.Valid(); warm.Next() {
+		}
+		_ = warm.Close()
+
+		var sink int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			it := tr.Iterator(nil, nil)
+			count := 0
+			for ; it.Valid(); it.Next() {
+				sink += len(it.UnsafeKey()) + len(it.UnsafeValue())
+				count++
+			}
+			if err := it.Error(); err != nil {
+				b.Fatalf("forward scan error: %v", err)
+			}
+			_ = it.Close()
+			if count != totalKeys {
+				b.Fatalf("forward scan count=%d want=%d", count, totalKeys)
+			}
+		}
+		_ = sink
+	})
+
+	b.Run("Reverse", func(b *testing.B) {
+		// Warm pooled iterator.
+		warm := tr.ReverseIterator(nil, nil)
+		for ; warm.Valid(); warm.Next() {
+		}
+		_ = warm.Close()
+
+		var sink int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			it := tr.ReverseIterator(nil, nil)
+			count := 0
+			for ; it.Valid(); it.Next() {
+				sink += len(it.UnsafeKey()) + len(it.UnsafeValue())
+				count++
+			}
+			if err := it.Error(); err != nil {
+				b.Fatalf("reverse scan error: %v", err)
+			}
+			_ = it.Close()
+			if count != totalKeys {
+				b.Fatalf("reverse scan count=%d want=%d", count, totalKeys)
+			}
+		}
+		_ = sink
+	})
+}

@@ -702,6 +702,9 @@ func (it *Iterator) cacheInternalRoute(ref page.ChildRef, n *node.Node) {
 	if it.tree.primaryLocal {
 		mappingID -= page.PrimaryBankNamespace
 	}
+	if !it.tree.pager.ShouldCacheInternalRoute(mappingID) {
+		return
+	}
 	route := buildInternalRouteEntry(mappingID, n)
 	if route == nil {
 		return
@@ -978,26 +981,37 @@ func (it *Iterator) getLeafKeyFlags(top *CursorItem) (key []byte, flags byte, er
 }
 
 func (it *Iterator) stepForward() {
+	levelsPopped := 0
 	for len(it.stack) > 0 {
 		idx := len(it.stack) - 1
 		top := &it.stack[idx]
 
 		top.Index++
 
+		if top.Route == nil && top.Node.Type() == page.PageTypeLeaf {
+			if top.Index < int(top.Node.Count()) {
+				it.loadCurrent()
+				return
+			}
+			if !it.owned {
+				it.reclaimNodeKeyScratch(&it.stack[idx].Node)
+			}
+			it.stack[idx] = CursorItem{}
+			it.stack = it.stack[:idx]
+			levelsPopped++
+			continue
+		}
+
 		var currRef page.ChildRef
 		if top.Route != nil {
 			if top.Index >= len(top.Route.Children) {
 				it.stack[idx] = CursorItem{}
 				it.stack = it.stack[:idx]
+				levelsPopped++
 				continue
 			}
 			currRef = page.PageChildRef(top.Route.Children[top.Index])
 		} else if top.Index < int(top.Node.Count()) {
-			if top.Node.Type() == page.PageTypeLeaf {
-				it.loadCurrent()
-				return
-			}
-
 			childRef, err := it.internalChildCursor.ChildRef(&top.Node, top.PageID, uint16(top.Index))
 			if err != nil {
 				it.err = err
@@ -1011,19 +1025,23 @@ func (it *Iterator) stepForward() {
 			}
 			it.stack[idx] = CursorItem{}
 			it.stack = it.stack[:idx]
+			levelsPopped++
 			continue
 		}
 
 		for {
-			if route := it.lookupInternalRoute(currRef); route != nil {
-				if len(it.stack) >= maxTraversalDepth {
-					it.err = errors.New("tree traversal depth exceeded")
-					it.valid = false
-					return
+			if levelsPopped > 1 {
+				if route := it.lookupInternalRoute(currRef); route != nil {
+					if len(it.stack) >= maxTraversalDepth {
+						it.err = errors.New("tree traversal depth exceeded")
+						it.valid = false
+						return
+					}
+					it.stack = append(it.stack, CursorItem{PageID: currRef.Page, Ref: currRef, Route: route, Index: 0})
+					levelsPopped--
+					currRef = page.PageChildRef(route.Children[0])
+					continue
 				}
-				it.stack = append(it.stack, CursorItem{PageID: currRef.Page, Ref: currRef, Route: route, Index: 0})
-				currRef = page.PageChildRef(route.Children[0])
-				continue
 			}
 			n, err := it.loadNodeRef(currRef)
 			if err != nil {
@@ -1043,7 +1061,7 @@ func (it *Iterator) stepForward() {
 				return
 			}
 
-			it.cacheInternalRoute(currRef, &n)
+			levelsPopped--
 			childRef, err := n.GetInternalChildRef(0)
 			if err != nil {
 				it.err = err
@@ -1057,22 +1075,32 @@ func (it *Iterator) stepForward() {
 }
 
 func (it *Iterator) stepBackward() {
+	levelsPopped := 0
 	for len(it.stack) > 0 {
 		idx := len(it.stack) - 1
 		top := &it.stack[idx]
 
 		top.Index--
 
+		if top.Route == nil && top.Node.Type() == page.PageTypeLeaf {
+			if top.Index >= 0 {
+				it.loadCurrent()
+				return
+			}
+			if !it.owned {
+				it.reclaimNodeKeyScratch(&it.stack[idx].Node)
+			}
+			it.stack[idx] = CursorItem{}
+			it.stack = it.stack[:idx]
+			levelsPopped++
+			continue
+		}
+
 		if top.Index >= 0 {
 			var currRef page.ChildRef
 			if top.Route != nil {
 				currRef = page.PageChildRef(top.Route.Children[top.Index])
 			} else {
-				if top.Node.Type() == page.PageTypeLeaf {
-					it.loadCurrent()
-					return
-				}
-
 				childRef, err := it.internalChildCursor.ChildRef(&top.Node, top.PageID, uint16(top.Index))
 				if err != nil {
 					it.err = err
@@ -1083,16 +1111,19 @@ func (it *Iterator) stepBackward() {
 			}
 
 			for {
-				if route := it.lookupInternalRoute(currRef); route != nil {
-					if len(it.stack) >= maxTraversalDepth {
-						it.err = errors.New("tree traversal depth exceeded")
-						it.valid = false
-						return
+				if levelsPopped > 1 {
+					if route := it.lookupInternalRoute(currRef); route != nil {
+						if len(it.stack) >= maxTraversalDepth {
+							it.err = errors.New("tree traversal depth exceeded")
+							it.valid = false
+							return
+						}
+						lastIdx := len(route.Children) - 1
+						it.stack = append(it.stack, CursorItem{PageID: currRef.Page, Ref: currRef, Route: route, Index: lastIdx})
+						levelsPopped--
+						currRef = page.PageChildRef(route.Children[lastIdx])
+						continue
 					}
-					lastIdx := len(route.Children) - 1
-					it.stack = append(it.stack, CursorItem{PageID: currRef.Page, Ref: currRef, Route: route, Index: lastIdx})
-					currRef = page.PageChildRef(route.Children[lastIdx])
-					continue
 				}
 				n, err := it.loadNodeRef(currRef)
 				if err != nil {
@@ -1121,7 +1152,7 @@ func (it *Iterator) stepBackward() {
 					return
 				}
 
-				it.cacheInternalRoute(currRef, &n)
+				levelsPopped--
 				childRef, err := n.GetInternalChildRef(uint16(count - 1))
 				if err != nil {
 					it.err = err
@@ -1136,6 +1167,7 @@ func (it *Iterator) stepBackward() {
 		}
 		it.stack[idx] = CursorItem{}
 		it.stack = it.stack[:idx]
+		levelsPopped++
 	}
 	it.valid = false
 }
