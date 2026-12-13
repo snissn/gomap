@@ -850,70 +850,7 @@ func (db *DB) compactStorageLeafGenerationPlanFromAudit(opts LeafGenerationPlanO
 		plan.Admission = leafGenerationPlanAdmissionNoCandidates
 		return plan
 	}
-	manifest := in.manifest
-	plan.CurrentCommitSeq = in.snap.state.CommitSeq
-	plan.CurrentGenerationID = manifest.CurrentGenerationID
-	set := in.snap.state.ValueLogSet
-	plan.Generations = make([]LeafGenerationPlanGeneration, 0, len(manifest.Generations))
-	plan.Candidates = make([]LeafGenerationPlanGeneration, 0, len(manifest.Generations))
-	for _, gen := range manifest.Generations {
-		entry := LeafGenerationPlanGeneration{
-			GenerationID: gen.GenerationID,
-			State:        gen.State,
-			FileIDs:      append([]uint32(nil), gen.FileIDs...),
-			FileCount:    len(gen.FileIDs),
-			PinnedCount:  db.leafGenerationPins.count(gen.GenerationID),
-		}
-		for _, rawFileID := range gen.FileIDs {
-			entry.BytesTotal += leafGenerationRawFilePhysicalSize(db.dir, set, rawFileID)
-		}
-		if live := liveScan.Generations[gen.GenerationID]; live.LiveBytes > 0 || live.LivePages > 0 {
-			entry.BytesLive = live.LiveBytes
-			entry.LivePages = live.LivePages
-		}
-		if entry.BytesLive > entry.BytesTotal && entry.BytesTotal > 0 {
-			entry.BytesLive = entry.BytesTotal
-		}
-		entry.BytesDead = entry.BytesTotal - entry.BytesLive
-		if entry.BytesDead < 0 {
-			entry.BytesDead = 0
-		}
-		entry.BytesToCopy = entry.BytesLive
-		if plan.CurrentCommitSeq > gen.PublishedCommitSeq {
-			entry.AgeCommits = plan.CurrentCommitSeq - gen.PublishedCommitSeq
-		}
-		entry.DeadRatioPPM = ratioPPM(entry.BytesDead, entry.BytesTotal)
-		entry.LiveRatioPPM = ratioPPM(entry.BytesLive, entry.BytesTotal)
-		if db.leafGenerationHasRemoteSegment(set, gen) {
-			entry.WholeGenerationGCEligible = false
-			entry.Eligible = false
-			entry.SkipReason = leafGenerationPlanSkipRemoteImmutable
-			plan.RemoteImmutableSkippedGenerations++
-			plan.RemoteImmutableSkippedBytes += entry.BytesTotal
-		} else {
-			entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
-			entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
-		}
-		plan.Generations = append(plan.Generations, entry)
-		if entry.Eligible {
-			plan.Candidates = append(plan.Candidates, entry)
-		}
-	}
-	rankLeafGenerationPlanCandidates(plan.Candidates)
-	plan.CandidateGenerationIDs = make([]uint64, 0, len(plan.Candidates))
-	for _, gen := range plan.Candidates {
-		plan.CandidateGenerationIDs = append(plan.CandidateGenerationIDs, gen.GenerationID)
-		plan.CandidateBytesTotal += gen.BytesTotal
-		plan.CandidateBytesLive += gen.BytesLive
-		plan.CandidateBytesDead += gen.BytesDead
-		plan.CandidateBytesToCopy += gen.BytesToCopy
-		plan.CandidateLivePages += gen.LivePages
-	}
-	plan.ExpectedReclaimBytes = plan.CandidateBytesDead
-	plan.ExpectedReclaimRatioPPM = ratioPPM(plan.CandidateBytesDead, plan.CandidateBytesTotal)
-	plan.ExpectedReclaimPerByteCopiedPPM = ratioPPM(plan.CandidateBytesDead, plan.CandidateBytesToCopy)
-	plan.Admission = leafGenerationPlanAdmission(opts, plan)
-	return plan
+	return db.leafGenerationPlanFromLiveStats(opts, in.snap.state, in.manifest, liveScan)
 }
 
 func (db *DB) compactStorageLeafGenerationGCFromAudit(ctx context.Context, in *compactStorageAuditInput, liveScan leafGenerationLiveScanStats) (LeafGenerationGCStats, error) {

@@ -787,6 +787,332 @@ func (c *leafRefRewriteCtx) ensureLeafFramePreparers(n int) []*valuelog.FramePre
 	return c.leafFramePreparers[:n]
 }
 
+// collectLeafRefsToRewrite walks the B+Tree rooted at id and collects all unique
+// leaf-log pointers eligible for rewriting in deterministic tree order so they
+// can be compressed and written in a single tree-wide pipelined parallel pass
+// without per-internal-page barriers or partial boundary frames.
+func (c *leafRefRewriteCtx) collectLeafRefsToRewrite(id uint64, out *[]page.LeafLogPtr, seen map[page.LeafLogPtr]struct{}, visitedInternal map[uint64]struct{}) error {
+	if c == nil || id == 0 {
+		return nil
+	}
+	if c.ctx != nil {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if _, ok := visitedInternal[id]; ok {
+		return nil
+	}
+	if c.pager == nil {
+		return errors.New("vlog-rewrite: missing pager")
+	}
+	if !c.subtreeMayContainRewriteSource(id) {
+		return nil
+	}
+	visitedInternal[id] = struct{}{}
+	data, err := c.pager.Get(id)
+	if err != nil {
+		return err
+	}
+	n := node.NewNodeView(data)
+	if c.pager.VerifyOnRead() || !c.pager.IsVerified(id) {
+		if !n.VerifyChecksum() {
+			return fmt.Errorf("checksum mismatch on page %d", id)
+		}
+		if !c.pager.VerifyOnRead() {
+			c.pager.MarkVerified(id)
+		}
+	}
+	switch n.Type() {
+	case page.PageTypePrimaryDirectory:
+		directory, err := node.DecodePrimaryDirectory(data)
+		if err != nil {
+			return err
+		}
+		base, _ := directory.Base()
+		return c.collectLeafRefsToRewrite(base.Ref.Page, out, seen, visitedInternal)
+	case page.PageTypeInternal:
+		count := n.Count()
+		for i := uint16(0); i < count; i++ {
+			_, childRef, err := n.GetInternalEntryRefView(i)
+			if err != nil {
+				return err
+			}
+			if childRef.Kind == page.ChildRefLeafLog {
+				ptr := childRef.Log
+				if _, ok := c.lookupLeafPtrRemap(ptr); ok {
+					continue
+				}
+				if _, ok := seen[ptr]; ok {
+					continue
+				}
+				shouldRewrite, err := c.shouldRewriteLeafRef(ptr)
+				if err != nil {
+					return err
+				}
+				if !shouldRewrite {
+					continue
+				}
+				seen[ptr] = struct{}{}
+				*out = append(*out, ptr)
+			} else {
+				if err := c.collectLeafRefsToRewrite(childRef.Page, out, seen, visitedInternal); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	case page.PageTypeLeaf:
+		return nil
+	default:
+		return fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), id)
+	}
+}
+
+type prepackEncodedLeafFrame struct {
+	frameIdx int
+	body     []byte
+	start    int
+	count    int
+	err      error
+}
+
+// prepackLeafRefsParallel reads, compresses, and streams ptrs into full k-page
+// leaf frames using a persistent worker pool with a bounded sliding reorder
+// window. Workers reuse per-worker arenas/preparers and compressed frame
+// buffers are recycled back from the ordered writer, keeping memory bounded
+// while overlapping multi-core ZSTD encoding with sequential log writes.
+func (c *leafRefRewriteCtx) prepackLeafRefsParallel(ptrs []page.LeafLogPtr, k int) error {
+	if len(ptrs) == 0 {
+		return nil
+	}
+	if k <= 0 {
+		k = 1
+	}
+	if k > valuelog.MaxFrameK {
+		k = valuelog.MaxFrameK
+	}
+	numFrames := (len(ptrs) + k - 1) / k
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 16 {
+		workers = 16
+	}
+	if workers > numFrames {
+		workers = numFrames
+	}
+	if workers <= 1 {
+		return nil
+	}
+	baseCtx := c.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return err
+	}
+	startRID, err := c.ridAlloc.Reserve(len(ptrs))
+	if err != nil {
+		return err
+	}
+	useCompact := c.writer.leafPagesUseCompactPayload()
+	baseUseDict := c.writer.blockCompression && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
+	leafDictID := c.writer.leafDictID
+	leafDict := c.writer.leafDict
+	preparers := c.ensureLeafFramePreparers(workers)
+
+	windowSize := workers * 4
+	if windowSize > numFrames {
+		windowSize = numFrames
+	}
+	if windowSize < workers {
+		windowSize = workers
+	}
+
+	workCtx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+
+	jobs := make(chan int, windowSize)
+	results := make(chan prepackEncodedLeafFrame, windowSize)
+	var bodyPool sync.Pool
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for wi := 0; wi < workers; wi++ {
+		go func(workerIdx int) {
+			defer wg.Done()
+			fp := preparers[workerIdx]
+			records := make([]valuelog.Record, k)
+			pageArena := make([]byte, k*page.PageSize)
+			var compactArena []byte
+			for fi := range jobs {
+				if workCtx.Err() != nil {
+					return
+				}
+				pStart := fi * k
+				pEnd := pStart + k
+				if pEnd > len(ptrs) {
+					pEnd = len(ptrs)
+				}
+				frameLen := pEnd - pStart
+				compactArena = compactArena[:0]
+				dictID := uint64(0)
+				var dict []byte
+				useDict := baseUseDict
+				if useDict {
+					dictID = leafDictID
+					dict = leafDict
+				}
+				var prepErr error
+				for j := 0; j < frameLen; j++ {
+					slot := pageArena[j*page.PageSize : j*page.PageSize : (j+1)*page.PageSize]
+					var encodedLeafPage []byte
+					encodedLeafPage, _, prepErr = c.leafToer.ReadUnsafeTo(ptrs[pStart+j].ValuePtr(), slot)
+					if prepErr != nil {
+						break
+					}
+					if len(encodedLeafPage) != page.PageSize {
+						prepErr = fmt.Errorf("vlog-rewrite: leaf page %d has invalid size: got=%dB want=%dB", pStart+j, len(encodedLeafPage), page.PageSize)
+						break
+					}
+					if useCompact {
+						compactArena, encodedLeafPage, _, prepErr = valuelog.MaybeAppendCompactLeafLogPayloadTo(compactArena, encodedLeafPage)
+						if prepErr != nil {
+							break
+						}
+					}
+					if useDict && !rewriteAllowDictForSmallPayload(encodedLeafPage) {
+						useDict = false
+						dictID = 0
+						dict = nil
+					}
+					records[j] = valuelog.Record{
+						RID:   startRID + uint64(pStart+j),
+						Value: encodedLeafPage,
+					}
+				}
+				if prepErr != nil {
+					select {
+					case results <- prepackEncodedLeafFrame{frameIdx: fi, err: prepErr}:
+					case <-workCtx.Done():
+					}
+					return
+				}
+				var dst []byte
+				if pooled, ok := bodyPool.Get().([]byte); ok {
+					dst = pooled[:0]
+				}
+				body, _, encErr := fp.PrepareFrameInto(dst, dictID, dict, records[:frameLen])
+				if encErr != nil {
+					select {
+					case results <- prepackEncodedLeafFrame{frameIdx: fi, err: encErr}:
+					case <-workCtx.Done():
+					}
+					return
+				}
+				select {
+				case results <- prepackEncodedLeafFrame{
+					frameIdx: fi,
+					body:     body,
+					start:    pStart,
+					count:    frameLen,
+				}:
+				case <-workCtx.Done():
+					return
+				}
+			}
+		}(wi)
+	}
+
+	nextSubmit := 0
+	for nextSubmit < windowSize {
+		jobs <- nextSubmit
+		nextSubmit++
+	}
+	jobsClosed := false
+	if nextSubmit == numFrames {
+		close(jobs)
+		jobsClosed = true
+	}
+	closeJobs := func() {
+		if !jobsClosed {
+			close(jobs)
+			jobsClosed = true
+		}
+	}
+
+	pending := make([]prepackEncodedLeafFrame, windowSize)
+	ready := make([]bool, windowSize)
+	nextWrite := 0
+	maxPoolCap := 2 * k * page.PageSize
+
+	for nextWrite < numFrames {
+		var res prepackEncodedLeafFrame
+		select {
+		case res = <-results:
+		case <-workCtx.Done():
+			cancel()
+			closeJobs()
+			wg.Wait()
+			return workCtx.Err()
+		}
+		if res.err != nil {
+			cancel()
+			closeJobs()
+			wg.Wait()
+			return res.err
+		}
+		slot := res.frameIdx % windowSize
+		pending[slot] = res
+		ready[slot] = true
+
+		for nextWrite < numFrames && ready[nextWrite%windowSize] {
+			wSlot := nextWrite % windowSize
+			fr := pending[wSlot]
+			ready[wSlot] = false
+			pending[wSlot] = prepackEncodedLeafFrame{}
+
+			newPtrs, writeErr := c.writer.appendEncodedLeafFrame(fr.body, fr.count)
+			if cap(fr.body) <= maxPoolCap {
+				bodyPool.Put(fr.body[:0])
+			}
+			if writeErr != nil {
+				cancel()
+				closeJobs()
+				wg.Wait()
+				return writeErr
+			}
+			c.copied += fr.count
+			c.copiedBytes += int64(fr.count * page.PageSize)
+			c.leafFrames++
+			if fr.count > c.maxLeafFrameK {
+				c.maxLeafFrameK = fr.count
+			}
+			for i, newPtr := range newPtrs {
+				ref := page.LeafLogChildRef(newPtr)
+				oldPtr := ptrs[fr.start+i]
+				if err := c.noteSourceLeafMoved(oldPtr); err != nil {
+					cancel()
+					closeJobs()
+					wg.Wait()
+					return err
+				}
+				c.storeLeafPtrRemap(oldPtr, ref)
+			}
+			nextWrite++
+			if nextSubmit < numFrames {
+				jobs <- nextSubmit
+				nextSubmit++
+				if nextSubmit == numFrames {
+					closeJobs()
+				}
+			}
+		}
+	}
+	closeJobs()
+	wg.Wait()
+	return nil
+}
+
 func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.ChildRef, error) {
 	if len(ptrs) == 0 {
 		return nil, nil
@@ -2060,6 +2386,38 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	descriptors, err := vacuumCollectCollectionRootDescriptorsWithContext(ctx, idx.pager, &snap.reader, sysRoot)
 	if err != nil {
 		return 0, 0, fmt.Errorf("vlog-rewrite: collect collection root descriptors: %w", err)
+	}
+	if runtime.GOMAXPROCS(0) > 1 &&
+		leafCtx.leafToer != nil &&
+		leafCtx.writer != nil &&
+		leafCtx.ridAlloc != nil &&
+		leafCtx.writer.leafDir != "" &&
+		leafCtx.maxCopiedBytes == 0 &&
+		(leafCtx.writer.templateStore == nil || leafCtx.writer.templateMode == template.TemplateOff) &&
+		leafFrameK <= rewriteLeafLogBatchMaxK {
+		var prepackPtrs []page.LeafLogPtr
+		prepackSeen := make(map[page.LeafLogPtr]struct{})
+		visitedInternal := make(map[uint64]struct{})
+		for _, descriptor := range descriptors {
+			if err := leafCtx.collectLeafRefsToRewrite(descriptor.rootID, &prepackPtrs, prepackSeen, visitedInternal); err != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: collect collection leaf refs: %w", err)
+			}
+		}
+		if err := leafCtx.collectLeafRefsToRewrite(rootID, &prepackPtrs, prepackSeen, visitedInternal); err != nil {
+			return 0, 0, fmt.Errorf("vlog-rewrite: collect user leaf refs: %w", err)
+		}
+		k := leafFrameK
+		if k <= 0 {
+			k = 1
+		}
+		if k > valuelog.MaxFrameK {
+			k = valuelog.MaxFrameK
+		}
+		if len(prepackPtrs) > k {
+			if err := leafCtx.prepackLeafRefsParallel(prepackPtrs, k); err != nil {
+				return 0, 0, fmt.Errorf("vlog-rewrite: parallel prepack leaf refs: %w", err)
+			}
+		}
 	}
 	collectionRootReplacements, err := vacuumRewriteCollectionRootDescriptors(descriptors, func(descriptor vacuumCollectionRootDescriptor) (uint64, error) {
 		newRoot, _, err := leafCtx.rewriteNode(descriptor.rootID)

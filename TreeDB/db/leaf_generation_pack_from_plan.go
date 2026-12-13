@@ -23,17 +23,26 @@ type LeafGenerationPackFromPlanOptions struct {
 	// a new dictionary into SystemRootPageID before pack source handoff, so
 	// private-COW callers can adopt the updated SystemRootPageID basis first.
 	OnAfterDictPrepare func() error
+
+	consolidateSmallGenerationMinBytes        int64
+	consolidateSmallGenerationMaxBytes        int64
+	consolidateSmallGenerationMinCount        int
+	consolidateSmallGenerationStandaloneCount int
 }
 
 func leafGenerationPackFromPlanPlanOptions(opts LeafGenerationPackFromPlanOptions) LeafGenerationPlanOptions {
 	return LeafGenerationPlanOptions{
-		MinPublishedAgeCommits:  opts.MinPublishedAgeCommits,
-		MinCandidateGenerations: opts.MinCandidateGenerations,
-		MinExpectedReclaimBytes: opts.MinExpectedReclaimBytes,
-		Force:                   opts.Force,
-		ProtectedRootIDs:        opts.ProtectedRootIDs,
-		ProtectedSystemRootIDs:  opts.ProtectedSystemRootIDs,
-		MaintenanceLimits:       opts.MaintenanceLimits,
+		MinPublishedAgeCommits:                    opts.MinPublishedAgeCommits,
+		MinCandidateGenerations:                   opts.MinCandidateGenerations,
+		MinExpectedReclaimBytes:                   opts.MinExpectedReclaimBytes,
+		Force:                                     opts.Force,
+		ProtectedRootIDs:                          opts.ProtectedRootIDs,
+		ProtectedSystemRootIDs:                    opts.ProtectedSystemRootIDs,
+		MaintenanceLimits:                         opts.MaintenanceLimits,
+		consolidateSmallGenerationMinBytes:        opts.consolidateSmallGenerationMinBytes,
+		consolidateSmallGenerationMaxBytes:        opts.consolidateSmallGenerationMaxBytes,
+		consolidateSmallGenerationMinCount:        opts.consolidateSmallGenerationMinCount,
+		consolidateSmallGenerationStandaloneCount: opts.consolidateSmallGenerationStandaloneCount,
 	}
 }
 
@@ -45,6 +54,7 @@ func leafGenerationPackFromPlanSelectOptions(opts LeafGenerationPackFromPlanOpti
 		MaxGenerations:             opts.MaxGenerations,
 		MaxBytesToCopy:             opts.MaxBytesToCopy,
 		MinReclaimPerByteCopiedPPM: opts.MinReclaimPerByteCopiedPPM,
+		allowZeroDeadConsolidation: opts.consolidateSmallGenerationMaxBytes > 0,
 	}
 }
 

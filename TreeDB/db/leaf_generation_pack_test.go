@@ -1395,3 +1395,297 @@ func TestLeafGenerationPack_RejectsWritableGeneration(t *testing.T) {
 		t.Fatalf("expected writable generation pack to fail")
 	}
 }
+
+func TestLeafGenerationPackTreeWideParallelPipelineIntegrityAndReopen(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	openOpts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: false,
+			PointerThreshold:   512,
+		},
+	}
+	db, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLogClosed := false
+	defer func() {
+		if !leafLogClosed {
+			_ = leafLog.Close()
+		}
+	}()
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	leafLog.blockCompression = true
+	leafLog.blockCodec = valuelog.BlockCodecZSTD
+	leafLog.leafBlockCodec = valuelog.BlockCodecLZ4
+	db.SetLeafPageLog(leafLog)
+
+	// Write enough keys to span many internal pages (>1000 leaf pages -> >32 frames of k=32).
+	const totalKeys = 32000
+	val := make([]byte, 256)
+	writeRange := func(start, end int, ver byte) {
+		t.Helper()
+		b := db.NewBatch()
+		defer func() { _ = b.Close() }()
+		for i := start; i < end; i++ {
+			k := fmt.Sprintf("key-%08d", i)
+			for j := range val {
+				val[j] = ver ^ byte((i+j)*13)
+			}
+			val[0] = byte(i >> 8)
+			val[1] = byte(i)
+			val[2] = ver
+			if err := b.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	writeRange(0, totalKeys, 1)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(1): %v", err)
+	}
+	// Overwrite every 3rd key so the first generation has ~33% dead bytes across all internal pages.
+	{
+		b := db.NewBatch()
+		for i := 0; i < totalKeys; i += 3 {
+			k := fmt.Sprintf("key-%08d", i)
+			for j := range val {
+				val[j] = 2 ^ byte((i+j)*13)
+			}
+			val[0] = byte(i >> 8)
+			val[1] = byte(i)
+			val[2] = 2
+			if err := b.Set([]byte(k), val); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write overwrite: %v", err)
+		}
+		_ = b.Close()
+	}
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf(2): %v", err)
+	}
+	writeRange(totalKeys, totalKeys+200, 3)
+
+	plan, err := db.LeafGenerationPlan(context.Background(), LeafGenerationPlanOptions{})
+	if err != nil {
+		t.Fatalf("LeafGenerationPlan: %v", err)
+	}
+	if len(plan.CandidateGenerationIDs) == 0 {
+		t.Fatalf("expected pack candidates, got none: %+v", plan.Generations)
+	}
+
+	stats, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: plan.CandidateGenerationIDs,
+		LeafFrameK:    32,
+		Force:         true,
+		Sync:          true,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if stats.LeafPagesCopied < 100 {
+		t.Fatalf("LeafPagesCopied=%d, want >= 100", stats.LeafPagesCopied)
+	}
+	// Tree-wide parallel pipeline packs full k=32 frames across internal page boundaries
+	// instead of flushing partial frames at every internal page.
+	wantMaxFrames := (stats.LeafPagesCopied+31)/32 + 2
+	if stats.LeafFramesWritten > wantMaxFrames {
+		t.Fatalf("LeafFramesWritten=%d for %d pages (internalVisited=%d), want <= %d (cross-internal-page frame batching)",
+			stats.LeafFramesWritten, stats.LeafPagesCopied, stats.InternalPagesVisited, wantMaxFrames)
+	}
+
+	_ = leafLog.Close()
+	leafLogClosed = true
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	dbClosed = true
+
+	reopened, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for i := 0; i < totalKeys; i += 17 {
+		k := fmt.Sprintf("key-%08d", i)
+		got, err := reopened.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", k, err)
+		}
+		wantVer := byte(1)
+		if i%3 == 0 {
+			wantVer = 2
+		}
+		if len(got) != 256 || got[0] != byte(i>>8) || got[1] != byte(i) || got[2] != wantVer {
+			t.Fatalf("Get(%q) mismatch: len=%d got[0:3]=%x wantVer=%d", k, len(got), got[:min(3, len(got))], wantVer)
+		}
+	}
+}
+
+func TestSelectLeafGenerationPackCandidates_BoundedStandaloneConsolidation(t *testing.T) {
+	cands := make([]LeafGenerationPlanGeneration, 4)
+	for i := range cands {
+		cands[i] = LeafGenerationPlanGeneration{
+			GenerationID: uint64(i + 1),
+			State:        leafGenerationStateSealed,
+			BytesTotal:   2 << 20,
+			BytesLive:    2 << 20,
+			BytesDead:    0,
+			BytesToCopy:  2 << 20,
+			LivePages:    512,
+			Eligible:     true,
+		}
+	}
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		Generations:             cands,
+		Candidates:              cands,
+		CandidateGenerationIDs:  []uint64{1, 2, 3, 4},
+		CandidateBytesTotal:     8 << 20,
+		CandidateBytesLive:      8 << 20,
+		CandidateBytesToCopy:    8 << 20,
+		ConsolidationCandidates: 4,
+	}
+
+	// MaxGenerations=8 must select all 4 consolidation candidates, not just 1.
+	sel, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(max=8): %v", err)
+	}
+	if len(sel.GenerationIDs) != 4 {
+		t.Fatalf("selected %d generations (%v), want 4", len(sel.GenerationIDs), sel.GenerationIDs)
+	}
+
+	// MaxGenerations=3 must honor the cap and select 3 generations.
+	sel3, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             3,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(max=3): %v", err)
+	}
+	if len(sel3.GenerationIDs) != 3 {
+		t.Fatalf("selected %d generations (%v), want 3", len(sel3.GenerationIDs), sel3.GenerationIDs)
+	}
+
+	// MaxGenerations=1 cannot consolidate (would rewrite 1 -> 1); must reject.
+	if sel1, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             1,
+		allowZeroDeadConsolidation: true,
+	}); err == nil {
+		t.Fatalf("expected error for max=1 standalone consolidation, got %v", sel1.GenerationIDs)
+	}
+}
+
+func TestSelectLeafGenerationPackCandidates_BoundedMixedConsolidation(t *testing.T) {
+	cands := []LeafGenerationPlanGeneration{
+		{
+			GenerationID: 1,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   8 << 20,
+			BytesLive:    4 << 20,
+			BytesDead:    4 << 20,
+			BytesToCopy:  4 << 20,
+			LivePages:    1024,
+			Eligible:     true,
+		},
+		{
+			GenerationID: 2,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   2 << 20,
+			BytesLive:    2 << 20,
+			BytesDead:    0,
+			BytesToCopy:  2 << 20,
+			LivePages:    512,
+			Eligible:     true,
+		},
+		{
+			GenerationID: 3,
+			State:        leafGenerationStateSealed,
+			BytesTotal:   2 << 20,
+			BytesLive:    2 << 20,
+			BytesDead:    0,
+			BytesToCopy:  2 << 20,
+			LivePages:    512,
+			Eligible:     true,
+		},
+	}
+	plan := LeafGenerationPlan{
+		Admission:               leafGenerationPlanAdmissionEligible,
+		Generations:             cands,
+		Candidates:              cands,
+		CandidateGenerationIDs:  []uint64{1, 2, 3},
+		CandidateBytesTotal:     12 << 20,
+		CandidateBytesLive:      8 << 20,
+		CandidateBytesDead:      4 << 20,
+		CandidateBytesToCopy:    8 << 20,
+		ExpectedReclaimBytes:    4 << 20,
+		ConsolidationCandidates: 2,
+	}
+
+	// All 3 fit within MaxGenerations=8 and satisfy reclaim/copy >= 0.25 (4/8=0.50).
+	selAll, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		MinReclaimPerByteCopiedPPM: 250000,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(mixed all): %v", err)
+	}
+	if len(selAll.GenerationIDs) != 3 {
+		t.Fatalf("selected %d generations (%v), want 3", len(selAll.GenerationIDs), selAll.GenerationIDs)
+	}
+
+	// MaxBytesToCopy=6 MiB fits reclaimable (4 MiB) + one small generation (2 MiB).
+	selCap, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		MaxBytesToCopy:             6 << 20,
+		MinReclaimPerByteCopiedPPM: 250000,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(mixed copy cap): %v", err)
+	}
+	if len(selCap.GenerationIDs) != 2 {
+		t.Fatalf("selected %d generations (%v), want 2", len(selCap.GenerationIDs), selCap.GenerationIDs)
+	}
+
+	// Strict reclaim/copy threshold (0.80) keeps only reclaimable gen (4/4=1.0 >= 0.80; 4/6=0.67 < 0.80).
+	selStrict, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations:             8,
+		MinReclaimPerByteCopiedPPM: 800000,
+		allowZeroDeadConsolidation: true,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(mixed strict): %v", err)
+	}
+	if len(selStrict.GenerationIDs) != 1 || selStrict.GenerationIDs[0] != 1 {
+		t.Fatalf("selected %v, want [1]", selStrict.GenerationIDs)
+	}
+}
