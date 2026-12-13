@@ -3202,6 +3202,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				if err := batch.Commit(); err != nil {
 					return 0, fmt.Errorf("%s warmup: commit: %w", testLabel, err)
 				}
+				oracleFor(db).addInterval(warmupBase+uint64(i), warmupBase+uint64(end))
 				if resetBatch == nil {
 					if err := batch.Close(); err != nil {
 						return 0, fmt.Errorf("%s warmup: close: %w", testLabel, err)
@@ -3391,12 +3392,16 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		}
 		return "unknown"
 	}
-	loadBatchDeleteRangeKeys := func(db kvstore.DB, batcher kvstore.Batcher, values [][]byte) error {
-		if len(values) == 0 {
-			return errors.New("batch_delete_range: empty value pool")
+	loadBatchDeleteRangeKeys := func(db kvstore.DB, batcher kvstore.Batcher, valSrc *writeValueSource) error {
+		if valSrc == nil {
+			return errors.New("batch_delete_range: empty value source")
 		}
 		var k [maxBenchKeyBytes]byte
-		valPos := 0
+		var valBuf []byte
+		if valSrc.unique && cfg.ValueSize > 0 {
+			valBuf = make([]byte, cfg.ValueSize)
+		}
+		valPos := uint64(0)
 		for i := 0; i < cfg.Keys; i += cfg.BatchSize {
 			if i&8191 == 0 {
 				if err := guard.Checkpoint(); err != nil {
@@ -3413,7 +3418,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			for j := i; j < end; j++ {
 				key := encodeKey(k[:0], uint64(j))
-				value := values[valPos%len(values)]
+				value := valSrc.valueFor(valPos, valBuf)
 				valPos++
 				if err := batch.Set(key, value); err != nil {
 					_ = batch.Close()
@@ -3460,7 +3465,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 	type batchDeleteRangePrep struct {
 		checked   bool
 		supported bool
-		values    [][]byte
+		valSrc    *writeValueSource
 	}
 	batchDeleteRangePreps := make(map[string]batchDeleteRangePrep)
 	probeBatchDeleteRange := func(batcher kvstore.Batcher) (bool, error) {
@@ -3499,14 +3504,14 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		if width <= 0 || rangesPerBatch <= 0 {
 			return fmt.Errorf("batch_delete_range requires positive width and ranges_per_batch (got width=%d ranges_per_batch=%d)", width, rangesPerBatch)
 		}
-		values, err := getWriteValuePool()
+		valSrc, err := getWriteValueSource()
 		if err != nil {
 			return fmt.Errorf("batch_delete_range values: %w", err)
 		}
-		if err := loadBatchDeleteRangeKeys(db, batcher, values); err != nil {
+		if err := loadBatchDeleteRangeKeys(db, batcher, valSrc); err != nil {
 			return fmt.Errorf("batch_delete_range load: %w", err)
 		}
-		prep.values = values
+		prep.valSrc = valSrc
 		batchDeleteRangePreps[name] = prep
 		return nil
 	}
@@ -3599,15 +3604,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			validation = "passed"
 		}
 		if cfg.BatchDeleteRangeRefill {
-			values := prep.values
-			if len(values) == 0 {
+			valSrc := prep.valSrc
+			if valSrc == nil {
 				var err error
-				values, err = getWriteValuePool()
+				valSrc, err = getWriteValueSource()
 				if err != nil {
 					return 0, fmt.Errorf("batch_delete_range refill values: %w", err)
 				}
 			}
-			if err := loadBatchDeleteRangeKeys(db, batcher, values); err != nil {
+			if err := loadBatchDeleteRangeKeys(db, batcher, valSrc); err != nil {
 				return 0, fmt.Errorf("batch_delete_range refill: %w", err)
 			}
 		}
@@ -3826,10 +3831,17 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return float64(cfg.Keys) / time.Since(start).Seconds(), nil
 		},
 		"random_write_parallel": func(db kvstore.DB, _ *rand.Rand) (float64, error) {
+			valSrc, err := getWriteValueSource()
+			if err != nil {
+				return 0, fmt.Errorf("random_write_parallel values: %w", err)
+			}
 			workers := cfg.WriteWorkers
 			if workers <= 1 {
 				start := time.Now()
-				val := make([]byte, cfg.ValueSize)
+				var valBuf []byte
+				if valSrc.unique && cfg.ValueSize > 0 {
+					valBuf = make([]byte, cfg.ValueSize)
+				}
 				rng := rand.New(rand.NewSource(cfg.SeedUsed))
 				pc := newPeriodicCheckpoint(cfg)
 				var k [maxBenchKeyBytes]byte
@@ -3840,6 +3852,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 					}
 					key := encodeKey(k[:0], uint64(rng.Intn(cfg.Keys*10)))
+					val := valSrc.valueFor(uint64(i), valBuf)
 					if err := db.Set(key, val); err != nil {
 						return 0, fmt.Errorf("random_write_parallel: %w", err)
 					}
@@ -3858,24 +3871,30 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			rem := total % workers
 
 			start := time.Now()
-			val := make([]byte, cfg.ValueSize)
 			pc := newPeriodicCheckpoint(cfg)
 			var pcMu sync.Mutex
 
 			var stop atomic.Bool
 			errCh := make(chan error, 1)
 			var wg sync.WaitGroup
+			seqOffset := uint64(0)
 			for w := 0; w < workers; w++ {
 				n := perWorker
 				if w < rem {
 					n++
 				}
+				workerSeqBase := seqOffset
+				seqOffset += uint64(n)
 				seedW := cfg.SeedUsed + int64(w)
 				rngW := rand.New(rand.NewSource(seedW))
 				wg.Add(1)
-				go func(n int, rng *rand.Rand) {
+				go func(n int, seqBase uint64, rng *rand.Rand) {
 					defer wg.Done()
 					var k [maxBenchKeyBytes]byte
+					var valBuf []byte
+					if valSrc.unique && cfg.ValueSize > 0 {
+						valBuf = make([]byte, cfg.ValueSize)
+					}
 					for i := 0; i < n; i++ {
 						if stop.Load() {
 							return
@@ -3892,6 +3911,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							}
 						}
 						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
+						val := valSrc.valueFor(seqBase+uint64(i), valBuf)
 						if err := db.Set(key, val); err != nil {
 							if stop.CompareAndSwap(false, true) {
 								select {
@@ -3916,7 +3936,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 							}
 						}
 					}
-				}(n, rngW)
+				}(n, workerSeqBase, rngW)
 			}
 
 			wg.Wait()
@@ -4249,7 +4269,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		},
 		"update_fork_choice": func(db kvstore.DB, rng *rand.Rand) (float64, error) {
 			start := time.Now()
-			values, err := getWriteValuePool()
+			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("update_fork_choice values: %w", err)
 			}
@@ -4266,7 +4286,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 			var k [maxBenchKeyBytes]byte
-			valPos := 0
+			var valBuf []byte
+			if valSrc.unique && cfg.ValueSize > 0 {
+				valBuf = make([]byte, cfg.ValueSize)
+			}
+			valPos := uint64(0)
 
 			for i := 0; i < total; i += batchSize {
 				if i&8191 == 0 {
@@ -4289,7 +4313,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					for j := i; j < end; j++ {
 						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
 						batchKeyBytes += int64(len(key))
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := batch.Set(key, value); err != nil {
 							_ = batch.Close()
@@ -4307,7 +4331,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					for j := i; j < end; j++ {
 						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
 						batchKeyBytes += int64(len(key))
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := syncer.SetSync(key, value); err != nil {
 							return 0, fmt.Errorf("update_fork_choice: set sync: %w", err)
@@ -4317,7 +4341,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					for j := i; j < end; j++ {
 						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
 						batchKeyBytes += int64(len(key))
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := db.Set(key, value); err != nil {
 							return 0, fmt.Errorf("update_fork_choice: set: %w", err)
@@ -4336,7 +4360,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// Like update_fork_choice but uses a 32-byte random key dataset to more
 			// closely match geth key distributions.
 			start := time.Now()
-			values, err := getWriteValuePool()
+			valSrc, err := getWriteValueSource()
 			if err != nil {
 				return 0, fmt.Errorf("dataset_update_fork_choice values: %w", err)
 			}
@@ -4353,7 +4377,11 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					total = maxSyncOps
 				}
 			}
-			valPos := 0
+			var valBuf []byte
+			if valSrc.unique && cfg.ValueSize > 0 {
+				valBuf = make([]byte, cfg.ValueSize)
+			}
+			valPos := uint64(0)
 			// Build a bounded random 32-byte key pool specifically for this workload.
 			// Avoid allocating full dataset key/value arrays at very large -keys.
 			keyPoolSize := total
@@ -4392,7 +4420,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 					for j := i; j < end; j++ {
 						key := datasetKeys[rng.Intn(len(datasetKeys))]
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := batch.Set(key, value); err != nil {
 							_ = batch.Close()
@@ -4409,7 +4437,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				} else if syncer, ok := db.(kvstore.Syncer); ok {
 					for j := i; j < end; j++ {
 						key := datasetKeys[rng.Intn(len(datasetKeys))]
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := syncer.SetSync(key, value); err != nil {
 							return 0, fmt.Errorf("dataset_update_fork_choice: set sync: %w", err)
@@ -4418,7 +4446,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				} else {
 					for j := i; j < end; j++ {
 						key := datasetKeys[rng.Intn(len(datasetKeys))]
-						value := values[valPos%len(values)]
+						value := valSrc.valueFor(valPos, valBuf)
 						valPos++
 						if err := db.Set(key, value); err != nil {
 							return 0, fmt.Errorf("dataset_update_fork_choice: set: %w", err)

@@ -822,3 +822,69 @@ func TestWriteValueSource_ReusesPrewarmedPool(t *testing.T) {
 		t.Fatalf("expected writeValueSource to reuse prewarmed pool backing slice without duplicate allocation")
 	}
 }
+
+func TestReadKeyOracle_WarmupWritesAvoidedByMissKey(t *testing.T) {
+	for _, shapeName := range []string{"varlen_mixed", "varlen_wide", "hex32", "be8", "be8_prefix4"} {
+		shape, err := parseBenchKeyShape(shapeName)
+		if err != nil {
+			t.Fatalf("parseBenchKeyShape(%q): %v", shapeName, err)
+		}
+		const n = 200
+		plan := planBenchKeyspaces(n, true) // WarmupBase = 2*N (adjacent to BatchWriteEnd = 2*N)
+		oracle := newReadKeyOracle(shape, n, 1)
+		oracle.addInterval(plan.BatchWriteBase, plan.BatchWriteEnd)
+		oracle.addInterval(plan.WarmupBase, plan.WarmupBase+50)
+
+		live := make(map[string]struct{}, n+50)
+		for id := plan.BatchWriteBase; id < plan.BatchWriteEnd; id++ {
+			live[string(shape.appendEncode(nil, id))] = struct{}{}
+		}
+		for id := plan.WarmupBase; id < plan.WarmupBase+50; id++ {
+			live[string(shape.appendEncode(nil, id))] = struct{}{}
+		}
+
+		rng := rand.New(rand.NewSource(99))
+		for i := 0; i < 300; i++ {
+			mk := oracle.missKey(nil, rng)
+			if _, hit := live[string(mk)]; hit {
+				t.Fatalf("shape=%s missKey collided with live/warmup key %q", shapeName, mk)
+			}
+		}
+	}
+}
+
+func TestValueUnique_AllWriteWorkloads(t *testing.T) {
+	workloads := []string{"random_write_parallel", "update_fork_choice", "dataset_update_fork_choice"}
+	for _, wl := range workloads {
+		t.Run(wl, func(t *testing.T) {
+			dbName := "mock_val_unique_" + wl
+			mock := registerMockDBForTest(t, dbName)
+			_, err := runBenchmark(BenchConfig{
+				Keys:          200,
+				ValueSize:     128,
+				BatchSize:     50,
+				WriteWorkers:  2,
+				ValuePattern:  "repeat_tail64",
+				ValuePoolSize: 2, // Small pool would repeat heavily if -val-unique were ignored
+				ValueUnique:   true,
+				DBsArg:        dbName,
+				TestsArg:      wl,
+				SeedUsed:      7,
+			})
+			if err != nil {
+				t.Fatalf("runBenchmark(%s): %v", wl, err)
+			}
+			tails := make(map[string]struct{}, len(mock.data))
+			for _, v := range mock.data {
+				if len(v) != 128 {
+					t.Fatalf("%s wrote value len=%d, want 128", wl, len(v))
+				}
+				tails[string(v[len(v)-64:])] = struct{}{}
+			}
+			if len(tails) != len(mock.data) || len(tails) < 50 {
+				t.Fatalf("%s with -val-unique wrote %d distinct tails across %d keys (expected unique per key)",
+					wl, len(tails), len(mock.data))
+			}
+		})
+	}
+}
