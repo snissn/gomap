@@ -41,8 +41,8 @@ const verifiedChunkPages = 1 << 16 // 65536 pages per chunk (8KiB bitset)
 const verifiedChunkWords = verifiedChunkPages / 64
 
 const (
-	internalRouteCacheSize = 4096
-	internalRouteCacheMask = internalRouteCacheSize - 1
+	internalRouteCacheSets = 8192
+	internalRouteCacheMask = internalRouteCacheSets - 1
 )
 
 // InternalRouteEntry holds an immutable, key-agnostic, GC-friendly routing
@@ -60,10 +60,16 @@ type InternalRouteEntry struct {
 	HasFenceBounds bool
 }
 
-type internalRouteCache [internalRouteCacheSize]atomic.Pointer[InternalRouteEntry]
+type internalRouteSet struct {
+	ways     [2]atomic.Pointer[InternalRouteEntry]
+	ghostTag atomic.Uint64 // last missed pageID+1 (0 = empty) for 2-hit anti-thrash admission
+	victim   atomic.Uint32 // toggles replacement way when both ways are full
+}
+
+type internalRouteCache [internalRouteCacheSets]internalRouteSet
 
 func internalRouteSlot(pageID uint64) uint64 {
-	return ((pageID * 11400714819323198485) >> 52) & internalRouteCacheMask
+	return ((pageID * 11400714819323198485) >> 51) & internalRouteCacheMask
 }
 
 type OpenOptions struct {
@@ -1723,7 +1729,8 @@ func (p *Pager) PrimaryBankPageCount() uint64 {
 }
 
 // GetInternalRoute returns the cached decoded routing entry for pageID, or nil
-// on a cache miss. It is lock-free and performs zero allocations.
+// on a cache miss. It is lock-free and performs zero allocations and zero
+// atomic writes on cache hits.
 func (p *Pager) GetInternalRoute(pageID uint64) *InternalRouteEntry {
 	if p == nil {
 		return nil
@@ -1733,8 +1740,11 @@ func (p *Pager) GetInternalRoute(pageID uint64) *InternalRouteEntry {
 		if c == nil {
 			return nil
 		}
-		entry := c[internalRouteSlot(pageID)].Load()
-		if entry != nil && entry.PageID == pageID {
+		set := &c[internalRouteSlot(pageID)]
+		if entry := set.ways[0].Load(); entry != nil && entry.PageID == pageID {
+			return entry
+		}
+		if entry := set.ways[1].Load(); entry != nil && entry.PageID == pageID {
 			return entry
 		}
 		return nil
@@ -1765,16 +1775,80 @@ func (p *Pager) getInternalRouteSlow(pageID uint64) *InternalRouteEntry {
 	if c == nil {
 		return nil
 	}
-	entry := c[internalRouteSlot(pageID)].Load()
-	if entry != nil && entry.PageID == pageID {
+	set := &c[internalRouteSlot(pageID)]
+	if entry := set.ways[0].Load(); entry != nil && entry.PageID == pageID {
+		return entry
+	}
+	if entry := set.ways[1].Load(); entry != nil && entry.PageID == pageID {
 		return entry
 	}
 	return nil
 }
 
+// ShouldCacheInternalRoute decides whether pageID should be admitted to the
+// internal route cache after a miss. Empty ways admit immediately; full sets
+// require a 2-hit ghost-tag match so 1-hit cold streaming misses skip
+// allocating an InternalRouteEntry and fall back to zero-alloc mmap search.
+func (p *Pager) ShouldCacheInternalRoute(pageID uint64) bool {
+	if p == nil {
+		return false
+	}
+	if pageID < PrimaryReadRootLocalBaseV6 && pageID >= p.pageIDBase {
+		return p.shouldCacheInternalRouteLocal(pageID)
+	}
+	return p.shouldCacheInternalRouteSlow(pageID)
+}
+
+func (p *Pager) shouldCacheInternalRouteSlow(pageID uint64) bool {
+	if isPrimaryBankID(pageID) {
+		if companion := p.primaryBanks.Load(); companion != nil {
+			return companion.ShouldCacheInternalRoute(pageID - page.PrimaryBankNamespace)
+		}
+		if p.fallback != nil {
+			return p.fallback.ShouldCacheInternalRoute(pageID)
+		}
+		return false
+	}
+	if pageID >= PrimaryReadRootLocalBaseV6 && pageID < page.PrimaryBankNamespace {
+		return false
+	}
+	if _, local := p.localPageID(pageID); !local {
+		if p.fallback != nil {
+			return p.fallback.ShouldCacheInternalRoute(pageID)
+		}
+		return false
+	}
+	return p.shouldCacheInternalRouteLocal(pageID)
+}
+
+func (p *Pager) shouldCacheInternalRouteLocal(pageID uint64) bool {
+	c := p.internalRoutes.Load()
+	if c == nil {
+		return true
+	}
+	set := &c[internalRouteSlot(pageID)]
+	e0 := set.ways[0].Load()
+	if e0 != nil && e0.PageID == pageID {
+		return false
+	}
+	e1 := set.ways[1].Load()
+	if e1 != nil && e1.PageID == pageID {
+		return false
+	}
+	if e0 == nil || e1 == nil {
+		return true
+	}
+	wantTag := pageID + 1
+	if set.ghostTag.Load() == wantTag {
+		return true
+	}
+	set.ghostTag.Store(wantTag)
+	return false
+}
+
 // PutInternalRoute stores an immutable routing entry for pageID in the
-// direct-mapped lock-free cache. When pageID belongs to an attached primary
-// bank, the entry header is cloned with the bank-local page ID before
+// 2-way set-associative lock-free cache. When pageID belongs to an attached
+// primary bank, the entry header is cloned with the bank-local page ID before
 // forwarding to the companion pager.
 func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 	if p == nil || entry == nil {
@@ -1817,7 +1891,41 @@ func (p *Pager) PutInternalRoute(pageID uint64, entry *InternalRouteEntry) {
 			}
 		}
 	}
-	c[internalRouteSlot(pageID)].Store(entry)
+	set := &c[internalRouteSlot(pageID)]
+	e0 := set.ways[0].Load()
+	if e0 != nil && e0.PageID == pageID {
+		set.ways[0].Store(entry)
+		return
+	}
+	e1 := set.ways[1].Load()
+	if e1 != nil && e1.PageID == pageID {
+		set.ways[1].Store(entry)
+		return
+	}
+	wantTag := pageID + 1
+	if e0 == nil {
+		if set.ways[0].CompareAndSwap(nil, entry) {
+			set.ghostTag.CompareAndSwap(wantTag, 0)
+			return
+		}
+		if cur := set.ways[0].Load(); cur != nil && cur.PageID == pageID {
+			set.ways[0].Store(entry)
+			return
+		}
+	}
+	if e1 == nil {
+		if set.ways[1].CompareAndSwap(nil, entry) {
+			set.ghostTag.CompareAndSwap(wantTag, 0)
+			return
+		}
+		if cur := set.ways[1].Load(); cur != nil && cur.PageID == pageID {
+			set.ways[1].Store(entry)
+			return
+		}
+	}
+	slot := set.victim.Add(1) & 1
+	set.ways[slot].Store(entry)
+	set.ghostTag.CompareAndSwap(wantTag, 0)
 }
 
 // InvalidateInternalRoute evicts any cached routing entry for pageID.
@@ -1841,9 +1949,23 @@ func (p *Pager) InvalidateInternalRoute(pageID uint64) {
 }
 
 func (p *Pager) invalidateInternalRouteLocal(pageID uint64) {
-	if c := p.internalRoutes.Load(); c != nil {
-		c[internalRouteSlot(pageID)].Store(nil)
+	c := p.internalRoutes.Load()
+	if c == nil {
+		return
 	}
+	set := &c[internalRouteSlot(pageID)]
+	for w := 0; w < 2; w++ {
+		for {
+			e := set.ways[w].Load()
+			if e == nil || e.PageID != pageID {
+				break
+			}
+			if set.ways[w].CompareAndSwap(e, nil) {
+				break
+			}
+		}
+	}
+	set.ghostTag.CompareAndSwap(pageID+1, 0)
 }
 
 // ClearInternalRouteCache drops all cached internal routing entries.
