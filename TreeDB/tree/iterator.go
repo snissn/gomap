@@ -145,7 +145,7 @@ func sameChildRef(a, b page.ChildRef) bool {
 	if a.Kind == page.ChildRefPage {
 		return a.Page == b.Page
 	}
-	return a.Log.FileID == b.Log.FileID && a.Log.Offset == b.Log.Offset
+	return a.Log.FileID == b.Log.FileID && a.Log.Offset == b.Log.Offset && a.Log.SubIndex == b.Log.SubIndex
 }
 
 func (s *combinedLeafKeyState) init(ref page.ChildRef, n *node.Node) (bool, error) {
