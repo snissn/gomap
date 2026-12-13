@@ -1389,7 +1389,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 		}
 	}
 	// On pooled multi-doc primary-only BSON updates with no secondary/text/
-	// vector indexes, no column store, no active change streams, and no RLS,
+	// vector indexes, no typed storage, no active change streams, and no RLS,
 	// row.opening bytes are never read — only row.opening != nil is checked
 	// for existence/docCountDelta. Preserve existence with a static sentinel
 	// instead of cloning the full document before in-place BSON patching.
@@ -1397,7 +1397,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDstWithOptions(name str
 		len(g.probe.meta.Indexes) == 0 &&
 		len(g.probe.meta.TextIndexes) == 0 &&
 		len(g.probe.meta.VectorIndexes) == 0 &&
-		g.probe.meta.Options.ColumnStore == nil
+		nativeBSONSetMeta(&g.probe.meta)
 	for i := range input {
 		var row *nativeJSONRow
 		if prefetched {
