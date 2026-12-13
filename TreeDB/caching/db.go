@@ -435,6 +435,8 @@ const (
 	postCheckpointEntrySliceLeaseKeepPerBucket    = 8
 	postFlushAppendOnlyMemLeaseKeep               = 24
 	postCheckpointAppendOnlyMemLeaseKeep          = 8
+	postFlushHashSortedMemLeaseKeep               = 16
+	postCheckpointHashSortedMemLeaseKeep          = 0
 	appendOnlyEntryPoolHighPressureDropBytes      = uint64(32 << 20)
 	appendOnlyValueArenaPoolHighPressureDropBytes = uint64(32 << 20)
 	// Explicit Checkpoint() / CompactStorage() quiescent arena targets.
@@ -2545,6 +2547,7 @@ const (
 	appendOnlyIdleMutableRetainCapacity                            = 512 << 10
 	hashSortedMutablePreallocCap                                   = 8 << 20
 	adaptiveMinWrites                                              = 1024
+	adaptiveStatsDecayTargetWrites                                 = uint64(adaptiveMinWrites * 4)
 	adaptiveSequentialWritePct                                     = 0.85
 	adaptiveRangeIteratorPct                                       = 0.40
 	adaptiveOverwriteWritePct                                      = 0.25
@@ -9877,6 +9880,9 @@ type DB struct {
 	// cached conditional transactions. Bare caching callers retain their API.
 	conditionalTxnUnsupported          bool
 	hashSortedIndexer                  *memtable.HashSortedIndexer
+	hashSortedMemPool                  atomic.Pointer[sync.Pool]
+	hashSortedMemLeaseMu               sync.Mutex
+	hashSortedMemLeases                []*memtable.HashSorted
 	appendOnlyMemPool                  atomic.Pointer[sync.Pool]
 	appendOnlyMemLeaseMu               sync.Mutex
 	appendOnlyMemLeases                []*memtable.AppendOnly
@@ -11260,7 +11266,10 @@ const appendOnlyEstimatedBytesPerEntryDefault = 96
 // memtables. A very small bound forces frequent fallback to sync.Pool under
 // rotate/checkpoint-heavy write workloads, which regresses entry-slice reuse
 // and increases allocation churn.
-const maxAppendOnlyMemLeases = 32
+const (
+	maxAppendOnlyMemLeases = 32
+	maxHashSortedMemLeases = 32
+)
 
 func updateInt64Max(dst *atomic.Int64, value int64) {
 	for {
@@ -12428,6 +12437,109 @@ func (db *DB) putAppendOnlyMemPoolDropEntries(mt *memtable.AppendOnly) {
 	}
 }
 
+func (db *DB) hashSortedMemtablePool() *sync.Pool {
+	if db == nil {
+		return nil
+	}
+	if pool := db.hashSortedMemPool.Load(); pool != nil {
+		return pool
+	}
+	pool := &sync.Pool{}
+	if db.hashSortedMemPool.CompareAndSwap(nil, pool) {
+		return pool
+	}
+	return db.hashSortedMemPool.Load()
+}
+
+func (db *DB) dropColdHashSortedPools() {
+	if db == nil {
+		return
+	}
+	db.hashSortedMemPool.Store(&sync.Pool{})
+	db.trimHashSortedMemLeases(0)
+}
+
+func (db *DB) popHashSortedMemLease() *memtable.HashSorted {
+	if db == nil {
+		return nil
+	}
+	db.hashSortedMemLeaseMu.Lock()
+	defer db.hashSortedMemLeaseMu.Unlock()
+	n := len(db.hashSortedMemLeases)
+	if n == 0 {
+		return nil
+	}
+	mt := db.hashSortedMemLeases[n-1]
+	db.hashSortedMemLeases[n-1] = nil
+	db.hashSortedMemLeases = db.hashSortedMemLeases[:n-1]
+	return mt
+}
+
+func (db *DB) putHashSortedMemLease(mt *memtable.HashSorted) bool {
+	if db == nil || mt == nil {
+		return false
+	}
+	db.hashSortedMemLeaseMu.Lock()
+	defer db.hashSortedMemLeaseMu.Unlock()
+	if len(db.hashSortedMemLeases) >= maxHashSortedMemLeases {
+		return false
+	}
+	db.hashSortedMemLeases = append(db.hashSortedMemLeases, mt)
+	return true
+}
+
+func (db *DB) trimHashSortedMemLeases(maxLeases int) int {
+	if db == nil {
+		return 0
+	}
+	if maxLeases < 0 {
+		maxLeases = 0
+	}
+	if db.currentMemtableMode() != memtable.ModeHashSorted {
+		maxLeases = 0
+	}
+	var dropped []*memtable.HashSorted
+	db.hashSortedMemLeaseMu.Lock()
+	if n := len(db.hashSortedMemLeases); n > maxLeases {
+		drop := n - maxLeases
+		dropped = append(dropped, db.hashSortedMemLeases[:drop]...)
+		copy(db.hashSortedMemLeases, db.hashSortedMemLeases[drop:])
+		for i := n - drop; i < n; i++ {
+			db.hashSortedMemLeases[i] = nil
+		}
+		db.hashSortedMemLeases = db.hashSortedMemLeases[:n-drop]
+	}
+	db.hashSortedMemLeaseMu.Unlock()
+
+	for _, mt := range dropped {
+		if mt != nil {
+			mt.ResetWithCapacityLimit(0)
+		}
+	}
+	return len(dropped)
+}
+
+func (db *DB) trimEmptyHashSortedMutableShards() int {
+	if db == nil || len(db.mutableShards) == 0 {
+		return 0
+	}
+	trimmed := 0
+	for i := range db.mutableShards {
+		shard := &db.mutableShards[i]
+		shard.mu.Lock()
+		mt, ok := shard.mem.(*memtable.HashSorted)
+		if !ok || mt == nil || mt.Len() != 0 {
+			shard.mu.Unlock()
+			continue
+		}
+		if mt.TrimQuiescent() {
+			trimmed++
+		}
+		shard.mu.Unlock()
+	}
+	return trimmed
+}
+
 func (db *DB) recycleMemtables(mems []memtable.Table) {
 	if db == nil || len(mems) == 0 {
 		return
@@ -12435,7 +12547,13 @@ func (db *DB) recycleMemtables(mems []memtable.Table) {
 	resetCapacity := db.checkpointRotateCapacity()
 	estimate := appendOnlyEstimatedBytesPerEntryDefault
 	appendOnlyResetCapacity := db.appendOnlyMemtableCapacityHint(resetCapacity, estimate)
-	retainAppendOnly := db.currentMemtableMode() == memtable.ModeAppendOnly
+	curMode := db.currentMemtableMode()
+	retainAppendOnly := curMode == memtable.ModeAppendOnly
+	retainHashSorted := curMode == memtable.ModeHashSorted
+	hashSortedResetCapacity := mutableMemtableCapacityForMode(shardCapacity(db.memtableCap, len(db.mutableShards)), memtable.ModeHashSorted)
+	if hashSortedResetCapacity <= 0 {
+		hashSortedResetCapacity = mutableMemtableCapacityForMode(resetCapacity, memtable.ModeHashSorted)
+	}
 	for _, mt := range mems {
 		switch typed := mt.(type) {
 		case *memtable.AppendOnly:
@@ -12450,6 +12568,19 @@ func (db *DB) recycleMemtables(mems []memtable.Table) {
 			db.releaseAppendOnlyDirectArenaLeaseForMemtableWithPolicy(typed, true)
 			if !db.putAppendOnlyMemLease(typed) {
 				db.putAppendOnlyMemPoolDropEntries(typed)
+			}
+		case *memtable.HashSorted:
+			db.releaseBatchArenaLeasesForMemtable(typed)
+			if !retainHashSorted {
+				typed.ResetWithCapacityLimit(0)
+				continue
+			}
+			typed.ResetWithCapacityLimit(hashSortedResetCapacity)
+			if !db.putHashSortedMemLease(typed) {
+				typed.ResetWithCapacityLimit(0)
+				if pool := db.hashSortedMemtablePool(); pool != nil {
+					pool.Put(typed)
+				}
 			}
 		default:
 			db.releaseBatchArenaLeasesForMemtable(mt)
@@ -12741,11 +12872,13 @@ func (db *DB) trimRetainedArenasAfterFlush(checkpoint bool) {
 	entryTarget := postFlushEntrySliceTargetBytes
 	leaseKeepPerBucket := postFlushEntrySliceLeaseKeepPerBucket
 	appendOnlyLeaseKeep := postFlushAppendOnlyMemLeaseKeep
+	hashSortedLeaseKeep := postFlushHashSortedMemLeaseKeep
 	if checkpoint {
 		batchTarget = postCheckpointBatchArenaTargetBytes
 		entryTarget = postCheckpointEntrySliceTargetBytes
 		leaseKeepPerBucket = postCheckpointEntrySliceLeaseKeepPerBucket
 		appendOnlyLeaseKeep = postCheckpointAppendOnlyMemLeaseKeep
+		hashSortedLeaseKeep = postCheckpointHashSortedMemLeaseKeep
 	}
 	if budget := currentBatchArenaRetentionBudgetBytes(); budget >= 0 && budget < batchTarget {
 		batchTarget = budget
@@ -12776,6 +12909,10 @@ func (db *DB) trimRetainedArenasAfterFlush(checkpoint bool) {
 	db.trimEmptyAppendOnlyMutableShards(idleMutableRetainCapacity)
 	db.trimSparseAppendOnlyMutableShards(idleMutableRetainCapacity)
 	db.trimAppendOnlyMemLeases(appendOnlyLeaseKeep, db.checkpointRotateCapacity())
+	db.trimHashSortedMemLeases(hashSortedLeaseKeep)
+	if checkpoint {
+		db.trimEmptyHashSortedMutableShards()
+	}
 }
 
 func (db *DB) trimRetainedAppendOnlyMemLeaseBackings() {
@@ -12827,6 +12964,8 @@ func (db *DB) ReleaseQuiescentArenas() {
 	db.trimRetainedArenasAfterFlush(true)
 	db.trimRetainedAppendOnlyMemLeaseBackings()
 	db.trimMutableShardAppendOnlyDirectArenasToLimit(quiescentCheckpointDirectArenaShardTargetBytes)
+	db.dropColdHashSortedPools()
+	db.trimEmptyHashSortedMutableShards()
 
 	batchTarget := quiescentCheckpointBatchArenaTargetBytes
 	if budget := currentBatchArenaRetentionBudgetBytes(); budget >= 0 && budget < batchTarget {
@@ -12874,6 +13013,22 @@ func (db *DB) newMutableMemtableWithCapacityMode(capacity int, mode memtable.Mod
 		}
 		db.appendOnlyMemNewAllocTotal.Add(1)
 		return memtable.NewAppendOnlyWithCapacityHint(capacity, estimate), nil
+	}
+	if db != nil && mode == memtable.ModeHashSorted {
+		capacity = mutableMemtableCapacityForMode(capacity, mode)
+		if mt := db.popHashSortedMemLease(); mt != nil {
+			mt.ResetWithCapacityLimit(capacity)
+			return mt, nil
+		}
+		if pool := db.hashSortedMemtablePool(); pool != nil {
+			if v := pool.Get(); v != nil {
+				if mt, ok := v.(*memtable.HashSorted); ok && mt != nil {
+					mt.ResetWithCapacityLimit(capacity)
+					return mt, nil
+				}
+			}
+		}
+		return memtable.NewHashSortedWithCapacityAndIndexer(capacity, db.hashSortedIndexer), nil
 	}
 	capacity = mutableMemtableCapacityForMode(capacity, mode)
 	return memtable.NewWithCapacityModeAndIndexer(capacity, mode, db.hashSortedIndexer)
@@ -13486,8 +13641,38 @@ func (db *DB) updateAdaptiveObservationLocked() {
 	db.memtableAdaptiveObserve.Store(observe)
 }
 
+func (db *DB) decayAdaptiveMemtableStatsLocked() {
+	if db == nil {
+		return
+	}
+	writes := db.memtableStats.writes.Load()
+	if writes <= adaptiveStatsDecayTargetWrites {
+		return
+	}
+	shift := uint(0)
+	for (writes >> shift) > adaptiveStatsDecayTargetWrites {
+		shift++
+	}
+	if shift == 0 {
+		return
+	}
+	decayCounter := func(c *atomic.Uint64) {
+		old := c.Load()
+		next := old >> shift
+		if old > next {
+			c.Add(^(old - next) + 1)
+		}
+	}
+	decayCounter(&db.memtableStats.writes)
+	decayCounter(&db.memtableStats.seqWrites)
+	decayCounter(&db.memtableStats.overwriteWrites)
+	decayCounter(&db.memtableStats.iterators)
+	decayCounter(&db.memtableStats.rangeIters)
+}
+
 func (db *DB) applyAdaptiveMemtableModeLocked() memtable.Mode {
 	desired := db.chooseAdaptiveMemtableModeLocked()
+	db.decayAdaptiveMemtableStatsLocked()
 	db.storeMemtableMode(desired)
 	db.updateAdaptiveObservationLocked()
 	return desired
@@ -13507,6 +13692,9 @@ func (db *DB) storeMemtableMode(mode memtable.Mode) {
 	prev := memtable.Mode(db.memtableMode.Swap(uint32(mode)))
 	if prev == memtable.ModeAppendOnly && mode != memtable.ModeAppendOnly {
 		db.dropColdAppendOnlyPools()
+	}
+	if prev == memtable.ModeHashSorted && mode != memtable.ModeHashSorted {
+		db.dropColdHashSortedPools()
 	}
 }
 
