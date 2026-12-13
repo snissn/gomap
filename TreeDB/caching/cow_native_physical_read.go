@@ -205,9 +205,34 @@ func (tx *nativeConditionalTxn) NativeEntryAtRootAdmitted(root uint64, key []byt
 // preserve workspace reuse invariants, and falls back to a bounded per-call
 // stack workspace when contended so concurrent leaf readers never serialize or
 // retain extra ExternalLeases.
+func cowNativeLeafCheckShapeWithProvider(shape valuelog.COWRecordShape) bool {
+	return !(shape.Compressed && shape.DictID == 0 && !isSupportedNativeBlockCodec(shape.Codec))
+}
+
+func cowNativeLeafCheckShapeNoProvider(shape valuelog.COWRecordShape) bool {
+	if shape.DictID != 0 {
+		return false
+	}
+	return !(shape.Compressed && !isSupportedNativeBlockCodec(shape.Codec))
+}
+
 func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionaryReadProvider, ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
 	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	// Fast path: serve already-verified cached leaf pages directly from the
+	// snapshot's leaf page cache without taking b.readMu, admitting a workspace,
+	// or running InspectCOWLeafRecordPinnedInto (which falls back to pread on
+	// unmapped segments). Any miss or policy mismatch falls through to full
+	// WithPinnedCOWLeafRecord inspection.
+	if cap(dst) >= page.PageSize {
+		checkShape := cowNativeLeafCheckShapeNoProvider
+		if provider != nil {
+			checkShape = cowNativeLeafCheckShapeWithProvider
+		}
+		if data, hit, err := b.snapshot.CopyVerifiedCOWLeafCached(ptr, limits, checkShape, dst); err != nil || hit {
+			return data, err
+		}
+	}
 	if b.readMu.TryLock() {
 		defer b.readMu.Unlock()
 		fresh := b.reader == nil
