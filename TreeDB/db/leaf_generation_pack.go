@@ -20,6 +20,71 @@ import (
 
 const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
 const leafGenerationPackDefaultLeafFrameK = 32
+const leafGenerationPackDirectIntentPrefix = ".leaf-pack-direct-"
+
+func leafGenerationPackDirectIntentName(segName string) string {
+	return leafGenerationPackDirectIntentPrefix + segName
+}
+
+// cleanupLeafGenerationPackDirectIntentMarkers removes crash-left Mode B
+// direct-in-destination intent markers and any corresponding segment files
+// that were never committed to the durable leaf-generation manifest. Published
+// segments present in manifest are always preserved and only their stale
+// markers are removed.
+func cleanupLeafGenerationPackDirectIntentMarkers(leafDir string, manifest *leafGenerationManifest) error {
+	if leafDir == "" || manifest == nil {
+		return nil
+	}
+	leafParent, err := os.Open(leafDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer leafParent.Close()
+	entries, err := leafParent.ReadDir(-1)
+	if err != nil {
+		return err
+	}
+	knownRaw := make(map[uint32]struct{}, len(manifest.Generations))
+	for _, gen := range manifest.Generations {
+		for _, rawID := range gen.FileIDs {
+			if rawID != 0 {
+				knownRaw[rawID] = struct{}{}
+			}
+		}
+	}
+	removed := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, leafGenerationPackDirectIntentPrefix) {
+			continue
+		}
+		if entry.IsDir() {
+			return fmt.Errorf("leaf generation pack: reserved direct intent name %q is a directory", name)
+		}
+		segName := strings.TrimPrefix(name, leafGenerationPackDirectIntentPrefix)
+		if lane, seq, ok := parseLeafGenerationBootstrapFileName(segName); ok && lane == rewriteLeafLogLaneID {
+			if rawID, encErr := valuelog.EncodeSegmentID(lane, seq); encErr == nil {
+				if _, published := knownRaw[rawID]; !published {
+					if err := rootpublication.RemoveStableChildFile(leafParent, segName); err != nil {
+						return fmt.Errorf("leaf generation pack: remove unpublished direct segment %q: %w", segName, err)
+					}
+					removed = true
+				}
+			}
+		}
+		if err := rootpublication.RemoveStableChildFile(leafParent, name); err != nil {
+			return fmt.Errorf("leaf generation pack: remove direct intent marker %q: %w", name, err)
+		}
+		removed = true
+	}
+	if removed {
+		return syncDeletionNamespaceDirectory(leafDir, durabilitycut.ResourceOuterLeaf)
+	}
+	return nil
+}
 
 var leafGenerationPackRIDStartScanner = nextRewriteRIDStartFromSet
 var beforeLeafGenerationPackAttemptFn func() error
@@ -541,7 +606,15 @@ func (db *DB) leafGenerationPackAllocators(leafStartSeq uint32, nextRID uint64, 
 		concurrent, isConcurrent := owner.(LeafPageConcurrentAppendLog)
 		if !isConcurrent || !concurrent.ConcurrentLeafPageAppends() {
 			db.writeMu.RUnlock()
-			return seqAlloc, ridAlloc, nil
+			db.leafPackFallbackSeqMu.Lock()
+			if db.leafPackFallbackSeq == nil {
+				db.leafPackFallbackSeq = newLeafLogSeqAllocator(leafStartSeq)
+			} else {
+				db.leafPackFallbackSeq.AdvanceAtLeast(leafStartSeq)
+			}
+			fallback := db.leafPackFallbackSeq
+			db.leafPackFallbackSeqMu.Unlock()
+			return fallback, ridAlloc, nil
 		}
 		db.writeMu.RUnlock()
 		return nil, nil, fmt.Errorf("leaf generation pack: concurrent leaf-page-log owner %T does not support sequence reservation", owner)

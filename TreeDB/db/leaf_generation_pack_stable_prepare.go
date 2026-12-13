@@ -121,6 +121,7 @@ type LeafGenerationPackStablePreparedClosure struct {
 	pointers             []page.LeafLogPtr
 	observations         LeafGenerationPackStableObservations
 	consumed             bool
+	directDestination    bool
 	db                   *DB
 	metadata             *retainedalloc.Owner
 	metadataCharge       uint64
@@ -186,6 +187,11 @@ func (closure *LeafGenerationPackStablePreparedClosure) TakeStableResources() (*
 	}
 	closure.mu.Lock()
 	resources := closure.resources
+	if closure.directDestination && closure.db != nil && closure.db.valueLogManager != nil {
+		for _, seg := range closure.promoted {
+			closure.db.valueLogManager.UnhideUnpublishedSegment(seg.fileID)
+		}
+	}
 	closure.resources, closure.promoted, closure.cleanupPins = nil, nil, nil
 	closure.consumed, closure.attempted, closure.done = true, false, false
 	closure.completion.Broadcast()
@@ -229,6 +235,16 @@ func (closure *LeafGenerationPackStablePreparedClosure) Release() error {
 	if !consumed {
 		if err := cleanupLeafGenerationPackStablePreparedSegmentsWithCustody(closure.cleanupDir, closure.promoted, closure.cleanupPins, closure); err != nil {
 			return closure.retainCleanupFailure(err)
+		}
+		if closure.directDestination && closure.cleanupDir != nil {
+			for _, seg := range closure.promoted {
+				_ = rootpublication.RemoveStableChildFile(closure.cleanupDir, leafGenerationPackDirectIntentName(filepath.Base(seg.path)))
+			}
+		}
+		if closure.directDestination && closure.db != nil && closure.db.valueLogManager != nil {
+			for _, seg := range closure.promoted {
+				closure.db.valueLogManager.UnhideUnpublishedSegment(seg.fileID)
+			}
 		}
 	}
 	if err := closure.closeCleanupParent(); err != nil {
@@ -626,6 +642,13 @@ func (authority *leafGenerationPackPromotionAuthority) takeStablePreparedClosure
 	}
 	closure = original
 	authority.ownershipTransferred = true
+	if authority.directDestination {
+		original.directDestination = true
+		for i := range authority.segments {
+			authority.segments[i].hiddenInManager = false
+			authority.segments[i].intentMarker = false
+		}
+	}
 	authority.resources = nil
 	authority.destinationParent = nil
 	return closure, nil

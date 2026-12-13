@@ -836,7 +836,23 @@ func NewWriterWithMetadata(path string, fileID uint32, owner *retainedalloc.Owne
 func NewStagingWriterWithMetadata(path string, fileID uint32, owner *retainedalloc.Owner) (*Writer, error) {
 	return newFileWriter(path, fileID, false, syncStagingFileData, nil, owner)
 }
+
+// NewStagingWriterFromFileWithMetadata constructs a staging writer bound to an
+// already-opened file descriptor (such as a duplicated O_CREATE|O_EXCL handle)
+// without reopening by pathname or calling O_CREATE. It takes ownership of file
+// on both success and error.
+func NewStagingWriterFromFileWithMetadata(path string, file *os.File, fileID uint32, owner *retainedalloc.Owner) (*Writer, error) {
+	if file == nil {
+		return nil, os.ErrInvalid
+	}
+	return newFileWriterWithPreopened(path, file, fileID, false, syncStagingFileData, nil, owner)
+}
+
 func newFileWriter(path string, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, registry *rootpublication.IdentityPinRegistry, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
+	return newFileWriterWithPreopened(path, nil, fileID, syncDirectory, syncFn, registry, explicitOwner...)
+}
+
+func newFileWriterWithPreopened(path string, preopened *os.File, fileID uint32, syncDirectory bool, syncFn func(*os.File) error, registry *rootpublication.IdentityPinRegistry, explicitOwner ...*retainedalloc.Owner) (result *Writer, resultErr error) {
 	var owner *retainedalloc.Owner
 	if registry != nil {
 		owner = registry.MetadataOwner()
@@ -856,6 +872,9 @@ func newFileWriter(path string, fileID uint32, syncDirectory bool, syncFn func(*
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(Writer{}))) + fileCharge + parentCharge + retainedalloc.AllocationCharge(uint64(prefixCapacity))
 	if owner != nil {
 		if err = owner.AddPending(charge); err != nil {
+			if preopened != nil {
+				_ = preopened.Close()
+			}
 			return nil, err
 		}
 	}
@@ -869,7 +888,16 @@ func newFileWriter(path string, fileID uint32, syncDirectory bool, syncFn func(*
 			}
 		}
 	}()
-	f, created, err := openLogFile(path)
+	var (
+		f       *os.File
+		created bool
+	)
+	if preopened != nil {
+		f = preopened
+		created = false
+	} else {
+		f, created, err = openLogFile(path)
+	}
 	w.f = f
 	if err != nil {
 		return nil, err

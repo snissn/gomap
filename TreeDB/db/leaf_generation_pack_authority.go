@@ -34,6 +34,7 @@ type leafGenerationPackAuthoritySegment struct {
 	observed        bool
 	installed       bool
 	hiddenInManager bool
+	intentMarker    bool
 	referenced      bool
 	descriptorSeen  bool
 	handleCharge    uint64
@@ -70,6 +71,7 @@ type leafGenerationPackPromotionAuthority struct {
 	destinationDir          string
 	stagingParent           *os.File
 	destinationParent       *os.File
+	directProbeFile         *os.File
 	destinationGeneration   uint64
 	segments                []leafGenerationPackAuthoritySegment
 	dictionaryResources     *rootpublication.StableResourceSet
@@ -134,7 +136,13 @@ func (authority *leafGenerationPackPromotionAuthority) runDirectDestinationTarge
 	}
 	removeErr := rootpublication.RemoveStableChildFile(authority.destinationParent, probeName)
 	closeErr := leafGenerationPackAuthorityCloseFile(file)
-	return errors.Join(opErr, removeErr, closeErr)
+	if closeErr != nil {
+		authority.directProbeFile = file
+	}
+	if cleanupErr := errors.Join(removeErr, closeErr); cleanupErr != nil {
+		return errors.Join(opErr, authority.retainCleanupFailure(cleanupErr))
+	}
+	return opErr
 }
 
 func (db *DB) leafGenerationPackPromotionTargetPreflight(destinationDir string) error {
@@ -281,53 +289,74 @@ func (authority *leafGenerationPackPromotionAuthority) installedSegmentsSnapshot
 }
 
 // createDirectDestinationSegment creates a packed leaf segment directly inside
-// the retained destinationParent FD via O_CREAT|O_EXCL, captures its exact
-// StableIdentity, and acquires a DB-scoped IdentityPin before any bytes are
-// written.
-func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSegment(path string, fileID uint32) (rootpublication.StableIdentity, error) {
+// the retained destinationParent FD via O_CREAT|O_EXCL, records a crash-safe
+// intent marker before creation, captures its exact StableIdentity, acquires a
+// DB-scoped IdentityPin before any bytes are written, and returns a duplicated
+// writable handle for the valuelog writer so it never reopens by pathname.
+func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSegment(path string, fileID uint32) (*os.File, rootpublication.StableIdentity, error) {
 	if authority == nil || authority.released || !authority.directDestination || authority.destinationParent == nil {
-		return rootpublication.StableIdentity{}, rootpublication.ErrResourceOwnership
+		return nil, rootpublication.StableIdentity{}, rootpublication.ErrResourceOwnership
 	}
 	if path == "" || fileID == 0 {
-		return rootpublication.StableIdentity{}, fmt.Errorf("%w: direct-destination packed segment requires path and file ID", rootpublication.ErrUnresolvedResource)
+		return nil, rootpublication.StableIdentity{}, fmt.Errorf("%w: direct-destination packed segment requires path and file ID", rootpublication.ErrUnresolvedResource)
 	}
 	if filepath.Clean(filepath.Dir(path)) != authority.destinationDir {
-		return rootpublication.StableIdentity{}, fmt.Errorf("%w: direct-destination packed segment escaped exact destination parent", rootpublication.ErrResourceConflict)
+		return nil, rootpublication.StableIdentity{}, fmt.Errorf("%w: direct-destination packed segment escaped exact destination parent", rootpublication.ErrResourceConflict)
 	}
 	if authority.segmentIndex.get(fileID) != 0 {
-		return rootpublication.StableIdentity{}, fmt.Errorf("%w: duplicate packed segment generation %d", rootpublication.ErrResourceConflict, fileID)
+		return nil, rootpublication.StableIdentity{}, fmt.Errorf("%w: duplicate packed segment generation %d", rootpublication.ErrResourceConflict, fileID)
 	}
 	name := filepath.Base(path)
 	var metaCharge uint64
 	if err := checkedRetainedPayloadChargeAdd(&metaCharge, 1, uint64(unsafe.Sizeof(leafGenerationPackAuthoritySegment{}))); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	if err := checkedRetainedPayloadChargeAdd(&metaCharge, uint64(len(path)), 1); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	fileCharge, err := rootpublication.StableFileMetadataCharge(uint64(len(path)))
 	if err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	totalCharge := metaCharge + fileCharge
 	if totalCharge < metaCharge {
-		return rootpublication.StableIdentity{}, retainedalloc.ErrCapacity
+		return nil, rootpublication.StableIdentity{}, retainedalloc.ErrCapacity
 	}
 	if err := authority.metadata.AddPending(totalCharge); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	authority.metadataCharge += totalCharge
 	if authority.db != nil && authority.db.valueLogManager != nil {
 		authority.db.valueLogManager.HideUnpublishedSegment(fileID)
 	}
-	handle, err := rootpublication.OpenStableChildFile(authority.destinationParent, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	intentName := leafGenerationPackDirectIntentName(name)
+	intentFile, err := rootpublication.OpenStableChildFile(authority.destinationParent, intentName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		if authority.db != nil && authority.db.valueLogManager != nil {
 			authority.db.valueLogManager.UnhideUnpublishedSegment(fileID)
 		}
 		authority.metadata.RemovePending(totalCharge)
 		authority.metadataCharge -= totalCharge
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
+	}
+	if closeErr := leafGenerationPackAuthorityCloseFile(intentFile); closeErr != nil {
+		_ = rootpublication.RemoveStableChildFile(authority.destinationParent, intentName)
+		if authority.db != nil && authority.db.valueLogManager != nil {
+			authority.db.valueLogManager.UnhideUnpublishedSegment(fileID)
+		}
+		authority.metadata.RemovePending(totalCharge)
+		authority.metadataCharge -= totalCharge
+		return nil, rootpublication.StableIdentity{}, closeErr
+	}
+	handle, err := rootpublication.OpenStableChildFile(authority.destinationParent, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		_ = rootpublication.RemoveStableChildFile(authority.destinationParent, intentName)
+		if authority.db != nil && authority.db.valueLogManager != nil {
+			authority.db.valueLogManager.UnhideUnpublishedSegment(fileID)
+		}
+		authority.metadata.RemovePending(totalCharge)
+		authority.metadataCharge -= totalCharge
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	clonedPath := strings.Clone(path)
 	authority.segments = append(authority.segments, leafGenerationPackAuthoritySegment{
@@ -335,34 +364,39 @@ func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSe
 		handle:          handle,
 		installed:       true,
 		hiddenInManager: authority.db != nil && authority.db.valueLogManager != nil,
+		intentMarker:    true,
 		handleCharge:    fileCharge,
 	})
 	owned := &authority.segments[len(authority.segments)-1]
 	if err := rootpublication.ValidateStableChildLink(authority.destinationParent, handle, name); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	identity, err := rootpublication.StableIdentityFromFile(handle)
 	if err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	owned.identity = identity
 	owned.created.identity = identity
 	if err := authority.segmentIndex.reserve(len(authority.segments)); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	if err := authority.segmentIndex.set(fileID, uint64(len(authority.segments))); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	if err := authority.db.valueLogIdentityPins.Observe(identity); err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	owned.observed = true
 	pin, err := authority.db.valueLogIdentityPins.Pin(identity)
 	if err != nil {
-		return rootpublication.StableIdentity{}, err
+		return nil, rootpublication.StableIdentity{}, err
 	}
 	owned.pin = pin
-	return identity, nil
+	writerHandle, err := rootpublication.DuplicateStableFile(handle)
+	if err != nil {
+		return nil, rootpublication.StableIdentity{}, err
+	}
+	return writerHandle, identity, nil
 }
 
 func leafGenerationPackPointers(ctx *leafRefRewriteCtx) []page.LeafLogPtr {
@@ -811,6 +845,11 @@ func (authority *leafGenerationPackPromotionAuthority) rollbackPromoted() error 
 			if err == nil {
 				err = rootpublication.RemoveStableChildFile(authority.destinationParent, name)
 			}
+			if err == nil && segment.intentMarker {
+				if markerErr := rootpublication.RemoveStableChildFile(authority.destinationParent, leafGenerationPackDirectIntentName(name)); markerErr == nil {
+					segment.intentMarker = false
+				}
+			}
 			if err == nil {
 				unlinked = true
 				err = observeNamespaceMutation(durabilitycut.NamespaceUnlink, durabilitycut.ResourceOuterLeaf, authority.destinationDir, segment.created.path, "")
@@ -993,6 +1032,22 @@ func (authority *leafGenerationPackPromotionAuthority) unhideDirectDestinationSe
 	}
 }
 
+func (authority *leafGenerationPackPromotionAuthority) removeDirectIntentMarkers() {
+	if authority == nil || authority.destinationParent == nil {
+		return
+	}
+	for i := range authority.segments {
+		segment := &authority.segments[i]
+		if !segment.intentMarker {
+			continue
+		}
+		name := filepath.Base(segment.created.path)
+		if err := rootpublication.RemoveStableChildFile(authority.destinationParent, leafGenerationPackDirectIntentName(name)); err == nil {
+			segment.intentMarker = false
+		}
+	}
+}
+
 func (authority *leafGenerationPackPromotionAuthority) release() error {
 	if authority == nil {
 		return nil
@@ -1018,6 +1073,9 @@ func (authority *leafGenerationPackPromotionAuthority) release() error {
 				authority.metadataCharge -= authority.stagingParentCharge
 				authority.stagingParentCharge = 0
 			}
+		}
+		if authority.directDestination && authority.ownershipTransferred {
+			authority.removeDirectIntentMarkers()
 		}
 		if authority.destinationParent != nil {
 			e := leafGenerationPackAuthorityCloseFile(authority.destinationParent)

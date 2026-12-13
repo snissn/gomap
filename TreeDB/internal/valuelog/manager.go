@@ -1855,6 +1855,13 @@ func NewManager(dir string) (*Manager, error) {
 	return NewManagerWithStableResourcePinRegistry(dir, nil)
 }
 
+// NewEmptyManager creates a Manager scoped to dir without scanning existing
+// segment files on disk. Callers register only the exact segments they own via
+// RegisterSegment.
+func NewEmptyManager(dir string) (*Manager, error) {
+	return newManagerWithStableResourcePinRegistry(dir, nil, false, false)
+}
+
 // NewManagerWithStableResourcePinRegistry installs the DB-scoped physical
 // identity gate before the initial directory scan, so every tracked handle is
 // observed from the moment it becomes deletable.
@@ -2528,6 +2535,18 @@ func (m *Manager) UnhideUnpublishedSegment(fileID uint32) {
 		}
 	}
 	m.mu.Unlock()
+}
+
+// IsUnpublishedSegment reports whether fileID currently carries an active
+// hidden-unpublished mark.
+func (m *Manager) IsUnpublishedSegment(fileID uint32) bool {
+	if m == nil || fileID == 0 {
+		return false
+	}
+	m.mu.RLock()
+	hidden := m.hiddenUnpublished != nil && m.hiddenUnpublished[fileID] > 0
+	m.mu.RUnlock()
+	return hidden
 }
 
 // Refresh scans the directory, registers any new segments, and reconciles

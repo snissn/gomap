@@ -159,6 +159,8 @@ type DB struct {
 	leafPageLogVersion                uint64
 	leafPageReadCache                 *leafPageReadCache
 	leafGenerationManifest            *leafGenerationManifest
+	leafPackFallbackSeqMu             sync.Mutex
+	leafPackFallbackSeq               *leafLogSeqAllocator
 	leafGenerationManifestStore       *leafGenerationManifestStore
 	leafGenerationManifestDirty       atomic.Bool
 	leafLogDirUnsyncedSeq             atomic.Uint64

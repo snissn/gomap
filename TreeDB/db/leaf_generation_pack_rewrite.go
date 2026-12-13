@@ -403,6 +403,25 @@ type leafRefRewriteRemap struct {
 	newID uint64
 }
 
+func (c *leafRefRewriteCtx) syncPrivateLeafReader() error {
+	if c == nil || c.privateLeafReader == nil {
+		return nil
+	}
+	if c.writer != nil && c.writer.leafDirectDest {
+		created, err := c.writer.createdSegmentsSnapshot()
+		if err != nil {
+			return err
+		}
+		for _, seg := range created {
+			if err := c.privateLeafReader.RegisterSegment(seg.path, seg.fileID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return c.privateLeafReader.Refresh()
+}
+
 func (c *leafRefRewriteCtx) readLeafPage(ptr page.ValuePtr) ([]byte, error) {
 	if c == nil {
 		return nil, fmt.Errorf("vlog-rewrite: value-log snapshot reader unavailable")
@@ -418,7 +437,7 @@ func (c *leafRefRewriteCtx) readLeafPage(ptr page.ValuePtr) ([]byte, error) {
 			if err := c.writer.Flush(); err != nil {
 				return nil, err
 			}
-			if err := c.privateLeafReader.Refresh(); err != nil {
+			if err := c.syncPrivateLeafReader(); err != nil {
 				return nil, err
 			}
 			break
@@ -2367,7 +2386,12 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			leafCtx.sourceGenerationByFile = snap.state.LeafGenerations.FileToGeneration
 		}
 	}
-	privateLeafReader, err := valuelog.NewManager(writer.leafDir)
+	var privateLeafReader *valuelog.Manager
+	if writer.leafDirectDest {
+		privateLeafReader, err = valuelog.NewEmptyManager(writer.leafDir)
+	} else {
+		privateLeafReader, err = valuelog.NewManager(writer.leafDir)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("vlog-rewrite: open private leaf reader: %w", err)
 	}
@@ -2484,7 +2508,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 				restoreSystemLeafDict()
 				return 0, 0, fmt.Errorf("vlog-rewrite: flush rewritten system leaf root: %w", err)
 			}
-			if err := privateLeafReader.Refresh(); err != nil {
+			if err := leafCtx.syncPrivateLeafReader(); err != nil {
 				restoreSystemLeafDict()
 				return 0, 0, fmt.Errorf("vlog-rewrite: refresh private leaf reader: %w", err)
 			}

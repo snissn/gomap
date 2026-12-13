@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
 
 func listLeafVLogFiles(t *testing.T, dir string) []string {
@@ -314,11 +316,18 @@ func TestLeafGenerationPackDirectDestination_PublishAndRollback(t *testing.T) {
 			t.Fatalf("expected CopyAttempts=2 CopyAborts=1, got %+v", stats)
 		}
 		// Verify first-attempt segment files were unlinked and do not linger.
+		if len(firstAttemptFiles) == 0 {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatal("expected at least one first-attempt file ID to be captured")
+		}
 		leafDir := LeafLogDirPath(dir)
 		for _, fid := range firstAttemptFiles {
-			matches, _ := filepath.Glob(filepath.Join(leafDir, fmt.Sprintf("*-%06d.log", fid&0x00FFFFFF)))
-			if len(matches) != 0 {
-				t.Fatalf("first-attempt orphan segment lingered after conflict retry: fileID=%d matches=%v", fid, matches)
+			segPath := valuelog.SegmentPath(leafDir, fid)
+			if _, err := os.Stat(segPath); !os.IsNotExist(err) {
+				_ = leafLog.Close()
+				_ = d.Close()
+				t.Fatalf("first-attempt orphan segment lingered after conflict retry: fileID=%d path=%s statErr=%v", fid, segPath, err)
 			}
 		}
 
@@ -383,5 +392,148 @@ func TestLeafGenerationPackDirectDestination_PublishAndRollback(t *testing.T) {
 		}
 
 		closeAndReopenVerifyDirectDest(t, d, leafLog, dir, expected)
+	})
+
+	t.Run("crash_left_intent_marker_reconciles_unpublished_and_preserves_published", func(t *testing.T) {
+		d, leafLog, dir, _, expected := setupDirectDestPackTestDB(t)
+		leafDir := LeafLogDirPath(dir)
+
+		// Capture a published segment name and synthesize a crash-left unpublished
+		// Mode B segment with a higher sequence number + intent markers for both.
+		if closer, ok := d.leafPageLog.(interface{ Close() error }); ok {
+			if err := closer.Close(); err != nil {
+				t.Fatalf("d.leafPageLog.Close: %v", err)
+			}
+		}
+		d.SetLeafPageLog(nil)
+		if err := leafLog.Close(); err != nil {
+			t.Fatalf("leafLog.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("d.Close: %v", err)
+		}
+
+		existing := listLeafVLogFiles(t, dir)
+		var publishedSegName string
+		for _, name := range existing {
+			if strings.HasPrefix(name, "value-l255-") && strings.HasSuffix(name, ".log") {
+				publishedSegName = name
+				break
+			}
+		}
+		if publishedSegName == "" {
+			t.Fatalf("no published leaf segment found in %v", existing)
+		}
+
+		unpublishedFileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 9999)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unpublishedPath := valuelog.SegmentPath(leafDir, unpublishedFileID)
+		unpublishedName := filepath.Base(unpublishedPath)
+		if err := os.WriteFile(unpublishedPath, []byte("crash-left-unpublished-pack"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(leafDir, leafGenerationPackDirectIntentName(unpublishedName)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(leafDir, leafGenerationPackDirectIntentName(publishedSegName)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(Options{
+			Dir:                        dir,
+			IndexOuterLeavesInValueLog: true,
+			KeepRecent:                 1,
+			DisableBackgroundPrune:     true,
+		})
+		if err != nil {
+			t.Fatalf("Reopen with crash-left intent markers: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if _, err := os.Stat(unpublishedPath); !os.IsNotExist(err) {
+			t.Fatalf("crash-left unpublished segment %s was not removed on reopen: statErr=%v", unpublishedPath, err)
+		}
+		if _, err := os.Stat(filepath.Join(leafDir, leafGenerationPackDirectIntentName(unpublishedName))); !os.IsNotExist(err) {
+			t.Fatalf("unpublished intent marker was not removed: statErr=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(leafDir, publishedSegName)); err != nil {
+			t.Fatalf("published segment %s was unexpectedly removed: %v", publishedSegName, err)
+		}
+		if _, err := os.Stat(filepath.Join(leafDir, leafGenerationPackDirectIntentName(publishedSegName))); !os.IsNotExist(err) {
+			t.Fatalf("published stale intent marker was not removed: statErr=%v", err)
+		}
+		for k, want := range expected {
+			got, err := reopened.Get([]byte(k))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("Reopened Get(%s): err=%v len=%d want=%d", k, err, len(got), len(want))
+			}
+		}
+	})
+
+	t.Run("concurrent_direct_stable_prepare_hides_until_release_and_no_eexist", func(t *testing.T) {
+		dir := t.TempDir()
+		d, err := Open(Options{
+			Dir:                        dir,
+			IndexOuterLeavesInValueLog: true,
+			KeepRecent:                 1,
+			DisableBackgroundPrune:     true,
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		const workers = 4
+		closures := make([]*LeafGenerationPackStablePreparedClosure, workers)
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				pageBuf := buildLeafGenerationPackStablePage(t, byte('a'+idx))
+				closures[idx], errs[idx] = d.PrepareLeafGenerationPackStableClosure(context.Background(), [][]byte{pageBuf})
+			}(i)
+		}
+		wg.Wait()
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				for _, c := range closures {
+					if c != nil {
+						_ = c.Release()
+					}
+				}
+				t.Fatalf("concurrent PrepareLeafGenerationPackStableClosure[%d]: %v", i, errs[i])
+			}
+			segs := closures[i].Segments()
+			if len(segs) == 0 {
+				t.Fatalf("closure[%d] returned no segments", i)
+			}
+			// Hide mark must remain active while the prepared closure is live.
+			if !d.valueLogManager.IsUnpublishedSegment(segs[0].FileID) {
+				t.Fatalf("closure[%d] segment %d is not hidden while prepared closure is live", i, segs[0].FileID)
+			}
+		}
+		// Refresh and manifest reconciliation must skip all live prepared segments.
+		if err := d.valueLogManager.Refresh(); err != nil {
+			t.Fatalf("Refresh while prepared closures live: %v", err)
+		}
+		if _, err := d.reconcileLeafGenerationManifestWithDirInPlace(d.State().CommitSeq); err != nil {
+			t.Fatalf("reconcileLeafGenerationManifestWithDirInPlace: %v", err)
+		}
+		for i, c := range closures {
+			fid := c.Segments()[0].FileID
+			if d.valueLogManager.HasSegment(fid) {
+				t.Fatalf("prepared segment %d became visible in valueLogManager before publish", fid)
+			}
+			if err := c.Release(); err != nil {
+				t.Fatalf("closure[%d].Release: %v", i, err)
+			}
+			if d.valueLogManager.IsUnpublishedSegment(fid) {
+				t.Fatalf("prepared segment %d remained hidden after Release", fid)
+			}
+		}
 	})
 }

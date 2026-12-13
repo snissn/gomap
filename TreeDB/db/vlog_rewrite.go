@@ -4098,7 +4098,7 @@ type rewriteWriter struct {
 	leafStaging            bool
 	leafStagingRoot        string
 	leafDirectDest         bool
-	leafDirectDestCreate   func(path string, fileID uint32) (rootpublication.StableIdentity, error)
+	leafDirectDestCreate   func(path string, fileID uint32) (*os.File, rootpublication.StableIdentity, error)
 	lastLeafRecordLen      uint32
 	// blockCompression enables per-frame block compression for dictID=0 append
 	// paths (used by online rewrite). Offline rewrites use AppendRawRecord and do
@@ -4240,7 +4240,7 @@ func (w *rewriteWriter) configureLeafDirectDestination() {
 	}
 }
 
-func (w *rewriteWriter) setLeafDirectDestinationCreator(fn func(path string, fileID uint32) (rootpublication.StableIdentity, error)) {
+func (w *rewriteWriter) setLeafDirectDestinationCreator(fn func(path string, fileID uint32) (*os.File, rootpublication.StableIdentity, error)) {
 	if w != nil {
 		w.leafDirectDestCreate = fn
 	}
@@ -5257,7 +5257,10 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		return err
 	}
 	path := filepath.Join(w.leafDir, fmt.Sprintf("value-l%d-%06d.log", w.leafLane, nextSeq))
-	var expectedDirectIdentity rootpublication.StableIdentity
+	var (
+		directWriterFile       *os.File
+		expectedDirectIdentity rootpublication.StableIdentity
+	)
 	if w.leafDirectDest {
 		if capture != nil {
 			return fmt.Errorf("%w: direct-destination packed leaf writer cannot certify raw outer-leaf authority", rootpublication.ErrUnresolvedResource)
@@ -5265,14 +5268,25 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		if w.leafDirectDestCreate == nil {
 			return fmt.Errorf("%w: direct-destination packed leaf writer lacks segment creator", rootpublication.ErrUnresolvedResource)
 		}
-		expectedDirectIdentity, err = w.leafDirectDestCreate(path, fileID)
+		if w.leafW != nil {
+			if err := w.leafW.Sync(); err != nil {
+				return err
+			}
+			if err := w.leafW.Close(); err != nil {
+				return err
+			}
+			w.leafW = nil
+		}
+		directWriterFile, expectedDirectIdentity, err = w.leafDirectDestCreate(path, fileID)
 		if err != nil {
 			return err
 		}
 	}
 	if w.leafW == nil {
 		var writer *valuelog.Writer
-		if w.leafStaging || w.leafDirectDest {
+		if w.leafDirectDest {
+			writer, err = valuelog.NewStagingWriterFromFileWithMetadata(path, directWriterFile, fileID, w.stableResourcePins.MetadataOwner())
+		} else if w.leafStaging {
 			if capture != nil {
 				return fmt.Errorf("%w: staging leaf writer cannot certify raw outer-leaf authority", rootpublication.ErrUnresolvedResource)
 			}
@@ -5318,15 +5332,6 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 	if capture == nil {
 		if err := w.leafW.RotateTo(path, fileID); err != nil {
 			return err
-		}
-		if w.leafDirectDest {
-			writerIdentity, idErr := w.leafW.StableIdentity()
-			if idErr != nil || !rootpublication.SamePhysicalIdentity(writerIdentity, expectedDirectIdentity) {
-				if idErr == nil {
-					idErr = fmt.Errorf("%w: direct-destination packed rotated writer identity mismatch", rootpublication.ErrResourceConflict)
-				}
-				return idErr
-			}
 		}
 	} else {
 		installed, err := capture(w.leafW, path, fileID, true)
