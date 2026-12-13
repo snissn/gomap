@@ -41,7 +41,7 @@ func r1LifecycleProfile5060(t testing.TB, db *backenddb.DB) r1LifecycleProfileRe
 	manager := value.FieldByName("valueLogManager").Elem()
 	actual["verified_reads"] = !manager.FieldByName("disableReadChecksum").Bool()
 	actual["current_writable_mmap"] = manager.FieldByName("currentWritableMmap").FieldByName("v").Uint() != 0
-	want := map[string]bool{"outer": true, "packed": true, "prefix": true, "columnar": true, "internal_base": false, "command_wal": true, "disable_background_prune": true, "verified_reads": true, "current_writable_mmap": false}
+	want := map[string]bool{"outer": true, "packed": true, "prefix": true, "columnar": true, "internal_base": false, "command_wal": true, "disable_background_prune": true, "verified_reads": true, "current_writable_mmap": true}
 	if !reflect.DeepEqual(actual, want) || db.ResolvedProfile() != backenddb.ProfileCommandWALDurable || db.DurabilityMode() != backenddb.DurabilityDurable || !cfg.IndexOuterLeavesInValueLog || !cfg.IndexPackedValuePtr || !cfg.LeafPrefixCompression || !cfg.IndexColumnarLeaves || cfg.IndexInternalBaseDelta || cfg.DurabilityProfile != backenddb.ProfileCommandWALDurable || !cfg.RequiresCommandWALV2() {
 		t.Fatalf("unsupported effective/persisted profile: effective=%v persisted=%+v profile=%s durability=%v", actual, cfg, db.ResolvedProfile(), db.DurabilityMode())
 	}

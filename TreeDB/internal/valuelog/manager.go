@@ -2027,6 +2027,16 @@ func (m *Manager) SetCurrentWritableReadBarrierWithSize(fn func(fileID uint32) (
 		return
 	}
 	m.currentWritableReadBarrier.Store(fn)
+	// Installing a new read barrier invalidates any prior verifiedFileSize fast
+	// path on currently writable segments so subsequent reads consult the new
+	// barrier before trusting cached flush frontiers.
+	m.mu.RLock()
+	for _, f := range m.files {
+		if f != nil && f.currentWritable.Load() {
+			f.verifiedFileSize.Store(0)
+		}
+	}
+	m.mu.RUnlock()
 }
 
 func (m *Manager) currentWritableBarrier() func(uint32) (int64, error) {

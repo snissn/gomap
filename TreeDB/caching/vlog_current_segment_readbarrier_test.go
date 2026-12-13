@@ -277,6 +277,10 @@ func TestCachedModeValueLogPointerReadBarrierResolvesBackendRootRead(t *testing.
 	if got := backend.barrierCalls.Load(); got != 0 {
 		t.Fatalf("backend read barrier calls before backend.Get=%d want 0", got)
 	}
+	// b.Write() flushes external value-log refs and advances verifiedFileSize via
+	// the flushed-size observer. Re-install the barrier so this test
+	// deterministically exercises the backend read-barrier callback path.
+	rawBackend.SetCurrentValueLogReadBarrierWithSize(backend.barrierWithSize)
 
 	got, err := backend.Get([]byte("root/doc"))
 	if err != nil {
