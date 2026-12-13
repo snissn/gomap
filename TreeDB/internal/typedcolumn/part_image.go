@@ -75,6 +75,10 @@ const (
 	preparedRowLocatorRawMaxBytes           = 64 << 10
 	dictionaryDenseMagic             uint32 = 0x54434944 // "DICT", little-endian on disk.
 	dictionaryDenseVersion           uint16 = 1
+	dictionaryIndexedVersion         uint16 = 2
+	dictionaryIndexedFlagDense       uint16 = 1 << 0
+	dictionaryIndexedHeaderBytes            = 12
+	dictionaryIndexedMinEntryBytes          = 36
 )
 
 type rowLocatorRun struct {
@@ -144,13 +148,19 @@ type ColumnPartImageOptions struct {
 	// SectionCompression compresses eligible whole-image sections. It is
 	// intentionally limited to sections whose raw length can be recovered from
 	// existing manifest fields without a TCIM/TCS1 format change.
-	SectionCompression                   Compression
-	SectionAutoCodec                     bool
-	SectionAutoCodecOptions              AutoCodecOptions
-	RowLocatorSectionCompression         Compression
-	RowLocatorSectionCompressionSet      bool
-	DictionarySectionCompression         Compression
-	DictionarySectionCompressionSet      bool
+	SectionCompression              Compression
+	SectionAutoCodec                bool
+	SectionAutoCodecOptions         AutoCodecOptions
+	RowLocatorSectionCompression    Compression
+	RowLocatorSectionCompressionSet bool
+	DictionarySectionCompression    Compression
+	DictionarySectionCompressionSet bool
+	// PerColumnDictionaryBlocks writes ColumnPartImageSectionDictionaries in
+	// the versioned v2 per-column indexed format (compact uncompressed header
+	// and offset table followed by independently compressed per-column
+	// dictionary blocks) so selective readers such as DictionariesForModes
+	// decompress only requested columns.
+	PerColumnDictionaryBlocks            bool
 	PruningMetadataSectionCompression    Compression
 	PruningMetadataSectionCompressionSet bool
 }
@@ -1357,6 +1367,14 @@ func (b *columnPartImageBuilder) addDictionarySection() error {
 	compression := b.sectionCompression(section.Kind)
 	useAuto := b.sectionUsesAutoCodec(section.Kind)
 	prepared := prepareDictionarySectionColumns(b.opts.Dictionaries)
+	if b.opts.PerColumnDictionaryBlocks {
+		selected, err := b.encodePreparedDictionaryIndexed(section, prepared, compression, useAuto)
+		if err != nil {
+			return err
+		}
+		b.sections = append(b.sections, selected)
+		return nil
+	}
 	if !canCompressImageSectionWithAuto(section, prepared.rawSize, compression, useAuto) &&
 		(!prepared.compactOK || !canCompressImageSectionWithAuto(section, prepared.compactSize, compression, useAuto)) {
 		if prepared.compactOK {
@@ -1532,6 +1550,108 @@ func encodePreparedDictionaryCompact(prepared preparedDictionarySection, minCapa
 		}
 	}
 	return enc.bytes()
+}
+
+type encodedIndexedDictionaryColumn struct {
+	name       string
+	entryCount uint32
+	flags      uint16
+	codec      Compression
+	rawLen     uint64
+	payload    []byte
+}
+
+func (b *columnPartImageBuilder) encodePreparedDictionaryIndexed(section ColumnPartImageSection, prepared preparedDictionarySection, compression Compression, useAuto bool) (columnPartImageSectionData, error) {
+	blocks := make([]encodedIndexedDictionaryColumn, len(prepared.columns))
+	indexBytes := dictionaryIndexedHeaderBytes
+	payloadBytes := 0
+	for i, col := range prepared.columns {
+		indexBytes += dictionaryIndexedMinEntryBytes + len(col.name)
+		var (
+			flags      uint16
+			entryCount int
+			rawSize    int
+		)
+		if col.entries == nil {
+			flags = dictionaryIndexedFlagDense
+			entryCount = len(col.denseValues)
+			for _, value := range col.denseValues {
+				rawSize += 4 + len(value)
+			}
+		} else {
+			entryCount = len(col.entries)
+			for _, entry := range col.entries {
+				rawSize += 8 + 4 + len(entry.Value)
+			}
+		}
+		if uint64(entryCount) > uint64(^uint32(0)) {
+			return columnPartImageSectionData{}, fmt.Errorf("typedcolumn: dictionary %s entry count=%d exceeds uint32", col.name, entryCount)
+		}
+		var storedPayload []byte
+		storedCodec := CompressionNone
+		if rawSize > 0 {
+			rawEnc := columnPartImageEncoder{buf: make([]byte, 0, rawSize)}
+			if col.entries == nil {
+				for _, value := range col.denseValues {
+					rawEnc.str(value)
+				}
+			} else {
+				for _, entry := range col.entries {
+					rawEnc.i64(entry.Code)
+					rawEnc.str(entry.Value)
+				}
+			}
+			rawBlock := rawEnc.bytes()
+			blockSection := ColumnPartImageSection{
+				Kind:     ColumnPartImageSectionDictionaries,
+				Category: ColumnPartImageCategoryDictionaries,
+				Name:     section.Name,
+				Column:   col.name,
+			}
+			selected, err := b.selectSectionPayload(blockSection, rawBlock, compression, useAuto)
+			if err != nil {
+				return columnPartImageSectionData{}, err
+			}
+			storedCodec = selected.section.Compression
+			storedPayload = selected.data
+		}
+		blocks[i] = encodedIndexedDictionaryColumn{
+			name:       col.name,
+			entryCount: uint32(entryCount),
+			flags:      flags,
+			codec:      storedCodec,
+			rawLen:     uint64(rawSize),
+			payload:    storedPayload,
+		}
+		payloadBytes += len(storedPayload)
+	}
+
+	totalBytes := indexBytes + payloadBytes
+	enc := columnPartImageEncoder{buf: make([]byte, 0, max(totalBytes, b.encoderCapacity))}
+	enc.u32(dictionaryDenseMagic)
+	enc.u16(dictionaryIndexedVersion)
+	enc.u16(0)
+	enc.u32(uint32(len(blocks)))
+	offset := uint64(indexBytes)
+	for _, block := range blocks {
+		enc.str(block.name)
+		enc.u32(block.entryCount)
+		enc.u16(block.flags)
+		enc.u16(uint16(block.codec))
+		enc.u64(offset)
+		enc.u64(uint64(len(block.payload)))
+		enc.u64(block.rawLen)
+		offset += uint64(len(block.payload))
+	}
+	for _, block := range blocks {
+		enc.buf = append(enc.buf, block.payload...)
+	}
+	data := enc.bytes()
+	section.Encoding = EncodingDictionaryDense
+	section.Compression = CompressionNone
+	section.Length = len(data)
+	section.RawBytes = len(data)
+	return columnPartImageSectionData{section: section, data: data}, nil
 }
 
 func encodeDictionarySectionPayloads(dictionaries map[string]map[string]int64) ([]byte, []byte, bool) {
