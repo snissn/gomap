@@ -4097,6 +4097,8 @@ type rewriteWriter struct {
 	stableRegistryErr      error
 	leafStaging            bool
 	leafStagingRoot        string
+	leafDirectDest         bool
+	leafDirectDestCreate   func(path string, fileID uint32) (rootpublication.StableIdentity, error)
 	lastLeafRecordLen      uint32
 	// blockCompression enables per-frame block compression for dictID=0 append
 	// paths (used by online rewrite). Offline rewrites use AppendRawRecord and do
@@ -4225,6 +4227,22 @@ func (w *rewriteWriter) configureLeafStaging(stagingRoot string) {
 	if w != nil {
 		w.leafStaging = true
 		w.leafStagingRoot = filepath.Clean(stagingRoot)
+		w.leafDirectDest = false
+		w.leafDirectDestCreate = nil
+	}
+}
+
+func (w *rewriteWriter) configureLeafDirectDestination() {
+	if w != nil {
+		w.leafStaging = false
+		w.leafStagingRoot = ""
+		w.leafDirectDest = true
+	}
+}
+
+func (w *rewriteWriter) setLeafDirectDestinationCreator(fn func(path string, fileID uint32) (rootpublication.StableIdentity, error)) {
+	if w != nil {
+		w.leafDirectDestCreate = fn
 	}
 }
 
@@ -4273,6 +4291,8 @@ func (w *rewriteWriter) cloneLeafPageLogLane(seqAlloc *leafLogSeqAllocator, ridA
 	clone.leafLane = w.leafLane
 	clone.leafStaging = w.leafStaging
 	clone.leafStagingRoot = w.leafStagingRoot
+	clone.leafDirectDest = w.leafDirectDest
+	clone.leafDirectDestCreate = w.leafDirectDestCreate
 	clone.leafSeqAllocator = seqAlloc
 	clone.ridAlloc = ridAlloc
 	clone.stableResourcePins = w.stableResourcePins
@@ -5237,9 +5257,22 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		return err
 	}
 	path := filepath.Join(w.leafDir, fmt.Sprintf("value-l%d-%06d.log", w.leafLane, nextSeq))
+	var expectedDirectIdentity rootpublication.StableIdentity
+	if w.leafDirectDest {
+		if capture != nil {
+			return fmt.Errorf("%w: direct-destination packed leaf writer cannot certify raw outer-leaf authority", rootpublication.ErrUnresolvedResource)
+		}
+		if w.leafDirectDestCreate == nil {
+			return fmt.Errorf("%w: direct-destination packed leaf writer lacks segment creator", rootpublication.ErrUnresolvedResource)
+		}
+		expectedDirectIdentity, err = w.leafDirectDestCreate(path, fileID)
+		if err != nil {
+			return err
+		}
+	}
 	if w.leafW == nil {
 		var writer *valuelog.Writer
-		if w.leafStaging {
+		if w.leafStaging || w.leafDirectDest {
 			if capture != nil {
 				return fmt.Errorf("%w: staging leaf writer cannot certify raw outer-leaf authority", rootpublication.ErrUnresolvedResource)
 			}
@@ -5251,6 +5284,15 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		}
 		if err != nil {
 			return err
+		}
+		if w.leafDirectDest {
+			writerIdentity, idErr := writer.StableIdentity()
+			if idErr != nil || !rootpublication.SamePhysicalIdentity(writerIdentity, expectedDirectIdentity) {
+				if idErr == nil {
+					idErr = fmt.Errorf("%w: direct-destination packed writer identity mismatch", rootpublication.ErrResourceConflict)
+				}
+				return joinOriginalWriterCleanup(idErr, writer.Close())
+			}
 		}
 		leafCodec := w.leafBlockCodec
 		if leafCodec == 0 {
@@ -5276,6 +5318,15 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 	if capture == nil {
 		if err := w.leafW.RotateTo(path, fileID); err != nil {
 			return err
+		}
+		if w.leafDirectDest {
+			writerIdentity, idErr := w.leafW.StableIdentity()
+			if idErr != nil || !rootpublication.SamePhysicalIdentity(writerIdentity, expectedDirectIdentity) {
+				if idErr == nil {
+					idErr = fmt.Errorf("%w: direct-destination packed rotated writer identity mismatch", rootpublication.ErrResourceConflict)
+				}
+				return idErr
+			}
 		}
 	} else {
 		installed, err := capture(w.leafW, path, fileID, true)

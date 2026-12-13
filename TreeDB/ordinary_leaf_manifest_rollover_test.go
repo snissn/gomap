@@ -289,7 +289,7 @@ func newerOrdinaryLeafSlot(slots [2]ordinaryLeafSlot) ordinaryLeafSlot {
 
 func TestOrdinaryLeafRotationRetainsExactManifestThroughReopen(t *testing.T) {
 	ctx := context.Background()
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("exact leaf-generation pack requires retained-parent namespace support")
 	}
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")

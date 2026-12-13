@@ -1198,7 +1198,7 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 
 	// 3. Dirty explicit Checkpoint() above heavy sealed byte debt (>= 96 MiB)
 	// MUST trigger synchronous pack+GC.
-	canPromotePack := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+	canPromotePack := rootpublication.StableRelativeNamespaceSupported()
 	writeRange("heavy-dirty", 0, 128, 0x55)
 	if !canPromotePack {
 		backend.forceNoop = true

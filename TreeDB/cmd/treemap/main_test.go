@@ -514,7 +514,7 @@ func TestCompactExhaustiveShrinksSmallFastProfileIndexAndPrunesCoveredWAL(t *tes
 	if runtime.GOOS == "windows" {
 		t.Skip("online index vacuum unsupported on windows")
 	}
-	packSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+	packSupported := rootpublication.StableRelativeNamespaceSupported()
 
 	cases := []struct {
 		name        string

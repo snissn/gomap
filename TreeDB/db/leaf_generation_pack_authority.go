@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -77,25 +79,61 @@ type leafGenerationPackPromotionAuthority struct {
 	recoveryCleanup         []rewriteCreatedSegment
 	recoveryStagingRoot     string
 	released                bool
+	directDestination       bool
+	captured                bool
+	ownershipTransferred    bool
 	moveNoReplace           func(*os.File, *os.File, string, *os.File, string) (bool, error)
 }
 
+var leafGenerationPackCrossParentMoveSupported = rootpublication.StableCrossParentMoveNoReplaceSupported
+
+func leafGenerationPackUsesDirectDestination() bool {
+	return rootpublication.StableRelativeNamespaceSupported() && !leafGenerationPackCrossParentMoveSupported()
+}
+
 func (authority *leafGenerationPackPromotionAuthority) captureDictionary(_ context.Context, _ uint64, _ []byte) error {
-	if authority == nil || authority.released || len(authority.segments) != 0 {
+	if authority == nil || authority.released || authority.captured || (!authority.directDestination && len(authority.segments) != 0) {
 		return rootpublication.ErrResourceOwnership
 	}
 	return nil
 }
 
 func leafGenerationPackPromotionPreflight() error {
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		return fmt.Errorf("%w: leaf generation pack promotion", rootpublication.ErrNamespacePersistenceUnsupported)
 	}
 	return nil
 }
 
 var leafGenerationPackPromotionTargetProbe = func(authority *leafGenerationPackPromotionAuthority) error {
+	if authority.directDestination {
+		return authority.runDirectDestinationTargetProbe()
+	}
 	return authority.targetProbe.Run(authority.destinationParent, authority.metadata)
+}
+
+func (authority *leafGenerationPackPromotionAuthority) runDirectDestinationTargetProbe() error {
+	if authority == nil || authority.destinationParent == nil {
+		return fmt.Errorf("%w: direct-destination leaf pack probe requires exact destination parent", rootpublication.ErrUnresolvedResource)
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("direct-destination leaf pack probe random name: %w", err)
+	}
+	probeName := rootpublication.StableChildFileInstallProbePrefix + hex.EncodeToString(nonce[:]) + "-direct"
+	file, err := rootpublication.OpenStableChildFile(authority.destinationParent, probeName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	var opErr error
+	if err := rootpublication.ValidateStableChildLink(authority.destinationParent, file, probeName); err != nil {
+		opErr = err
+	} else if _, err := rootpublication.StableIdentityFromFile(file); err != nil {
+		opErr = err
+	}
+	removeErr := rootpublication.RemoveStableChildFile(authority.destinationParent, probeName)
+	closeErr := leafGenerationPackAuthorityCloseFile(file)
+	return errors.Join(opErr, removeErr, closeErr)
 }
 
 func (db *DB) leafGenerationPackPromotionTargetPreflight(destinationDir string) error {
@@ -130,7 +168,8 @@ func newLeafGenerationPackAuthorityDestination(db *DB, destinationDir string) (*
 		return nil, err
 	}
 	authority := &leafGenerationPackPromotionAuthority{db: db, metadata: metadata, metadataCharge: charge,
-		destinationDir: strings.Clone(destinationDir), moveNoReplace: rootpublication.MoveStableChildFileNoReplace}
+		destinationDir: strings.Clone(destinationDir), directDestination: leafGenerationPackUsesDirectDestination(),
+		moveNoReplace: rootpublication.MoveStableChildFileNoReplace}
 	authority.failure.payload = authority
 	authority.segmentIndex.metadata = metadata
 	if err := authority.openParent(destinationDir, &authority.destinationParent); err != nil {
@@ -178,8 +217,8 @@ func newLeafGenerationPackPromotionAuthority(db *DB, stagingRoot, stagingDir, de
 	if err != nil || relativeStagingDir == "." || relativeStagingDir == ".." || filepath.IsAbs(relativeStagingDir) || len(relativeStagingDir) >= 3 && relativeStagingDir[:3] == ".."+string(filepath.Separator) {
 		return nil, fmt.Errorf("%w: leaf pack staging directory %q is not contained by staging root %q", rootpublication.ErrUnresolvedResource, stagingDir, stagingRoot)
 	}
-	if err := leafGenerationPackPromotionPreflight(); err != nil {
-		return nil, err
+	if !rootpublication.StableRelativeNamespaceSupported() || !leafGenerationPackCrossParentMoveSupported() {
+		return nil, fmt.Errorf("%w: leaf generation pack staged cross-parent promotion", rootpublication.ErrNamespacePersistenceUnsupported)
 	}
 	authority, err := newLeafGenerationPackAuthorityDestination(db, destinationDir)
 	if err != nil {
@@ -199,7 +238,123 @@ func newLeafGenerationPackPromotionAuthority(db *DB, stagingRoot, stagingDir, de
 	if err := authority.openParent(stagingDir, &authority.stagingParent); err != nil {
 		return nil, errors.Join(err, authority.release())
 	}
+	authority.directDestination = false
 	return authority, nil
+}
+
+func newLeafGenerationPackDirectDestinationAuthority(db *DB, destinationDir string) (*leafGenerationPackPromotionAuthority, error) {
+	if err := leafGenerationPackPromotionPreflight(); err != nil {
+		return nil, err
+	}
+	authority, err := newLeafGenerationPackAuthorityDestination(db, destinationDir)
+	if err != nil {
+		return nil, err
+	}
+	authority.directDestination = true
+	return authority, nil
+}
+
+func (authority *leafGenerationPackPromotionAuthority) hasInstalledSegments() bool {
+	if authority == nil {
+		return false
+	}
+	for i := range authority.segments {
+		if authority.segments[i].installed {
+			return true
+		}
+	}
+	return false
+}
+
+func (authority *leafGenerationPackPromotionAuthority) installedSegmentsSnapshot() []rewriteCreatedSegment {
+	if authority == nil {
+		return nil
+	}
+	out := make([]rewriteCreatedSegment, 0, len(authority.segments))
+	for i := range authority.segments {
+		if authority.segments[i].installed {
+			out = append(out, authority.segments[i].created)
+		}
+	}
+	return out
+}
+
+// createDirectDestinationSegment creates a packed leaf segment directly inside
+// the retained destinationParent FD via O_CREAT|O_EXCL, captures its exact
+// StableIdentity, and acquires a DB-scoped IdentityPin before any bytes are
+// written.
+func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSegment(path string, fileID uint32) (rootpublication.StableIdentity, error) {
+	if authority == nil || authority.released || !authority.directDestination || authority.destinationParent == nil {
+		return rootpublication.StableIdentity{}, rootpublication.ErrResourceOwnership
+	}
+	if path == "" || fileID == 0 {
+		return rootpublication.StableIdentity{}, fmt.Errorf("%w: direct-destination packed segment requires path and file ID", rootpublication.ErrUnresolvedResource)
+	}
+	if filepath.Clean(filepath.Dir(path)) != authority.destinationDir {
+		return rootpublication.StableIdentity{}, fmt.Errorf("%w: direct-destination packed segment escaped exact destination parent", rootpublication.ErrResourceConflict)
+	}
+	if authority.segmentIndex.get(fileID) != 0 {
+		return rootpublication.StableIdentity{}, fmt.Errorf("%w: duplicate packed segment generation %d", rootpublication.ErrResourceConflict, fileID)
+	}
+	name := filepath.Base(path)
+	var metaCharge uint64
+	if err := checkedRetainedPayloadChargeAdd(&metaCharge, 1, uint64(unsafe.Sizeof(leafGenerationPackAuthoritySegment{}))); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	if err := checkedRetainedPayloadChargeAdd(&metaCharge, uint64(len(path)), 1); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	fileCharge, err := rootpublication.StableFileMetadataCharge(uint64(len(path)))
+	if err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	totalCharge := metaCharge + fileCharge
+	if totalCharge < metaCharge {
+		return rootpublication.StableIdentity{}, retainedalloc.ErrCapacity
+	}
+	if err := authority.metadata.AddPending(totalCharge); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	authority.metadataCharge += totalCharge
+	handle, err := rootpublication.OpenStableChildFile(authority.destinationParent, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		authority.metadata.RemovePending(totalCharge)
+		authority.metadataCharge -= totalCharge
+		return rootpublication.StableIdentity{}, err
+	}
+	clonedPath := strings.Clone(path)
+	authority.segments = append(authority.segments, leafGenerationPackAuthoritySegment{
+		created:      rewriteCreatedSegment{path: clonedPath, fileID: fileID},
+		handle:       handle,
+		installed:    true,
+		handleCharge: fileCharge,
+	})
+	owned := &authority.segments[len(authority.segments)-1]
+	if err := rootpublication.ValidateStableChildLink(authority.destinationParent, handle, name); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	identity, err := rootpublication.StableIdentityFromFile(handle)
+	if err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	owned.identity = identity
+	owned.created.identity = identity
+	if err := authority.segmentIndex.reserve(len(authority.segments)); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	if err := authority.segmentIndex.set(fileID, uint64(len(authority.segments))); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	if err := authority.db.valueLogIdentityPins.Observe(identity); err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	owned.observed = true
+	pin, err := authority.db.valueLogIdentityPins.Pin(identity)
+	if err != nil {
+		return rootpublication.StableIdentity{}, err
+	}
+	owned.pin = pin
+	return identity, nil
 }
 
 func leafGenerationPackPointers(ctx *leafRefRewriteCtx) []page.LeafLogPtr {
@@ -239,7 +394,7 @@ func stablePackedSegmentDigest(file *os.File, fileID uint32, size uint64) ([32]b
 }
 
 func (authority *leafGenerationPackPromotionAuthority) capture(created []rewriteCreatedSegment, pointers []page.LeafLogPtr) (err error) {
-	if authority == nil || authority.released || len(authority.segments) != 0 {
+	if authority == nil || authority.released || authority.captured || (!authority.directDestination && len(authority.segments) != 0) {
 		return rootpublication.ErrResourceOwnership
 	}
 	if len(created) == 0 || len(pointers) == 0 {
@@ -247,81 +402,133 @@ func (authority *leafGenerationPackPromotionAuthority) capture(created []rewrite
 	}
 	captured := false
 	defer func() {
-		if !captured {
+		if !captured && !authority.directDestination {
 			err = errors.Join(err, authority.releaseCaptured())
 		}
 	}()
-	var charge uint64
-	if err := checkedRetainedPayloadChargeAdd(&charge, uint64(len(created)), uint64(unsafe.Sizeof(leafGenerationPackAuthoritySegment{}))); err != nil {
-		return err
-	}
-	for _, segment := range created {
-		if err := checkedRetainedPayloadChargeAdd(&charge, uint64(len(segment.path)), 1); err != nil {
-			return err
+	if authority.directDestination {
+		if len(created) != len(authority.segments) {
+			return fmt.Errorf("%w: direct-destination packed segment count mismatch created=%d owned=%d", rootpublication.ErrResourceConflict, len(created), len(authority.segments))
 		}
-	}
-	if err := authority.metadata.AddPending(charge); err != nil {
-		return err
-	}
-	authority.metadataCharge += charge
-	authority.segments = make([]leafGenerationPackAuthoritySegment, 0, len(created))
-	if err := authority.segmentIndex.reserve(len(created)); err != nil {
-		return err
-	}
-	for _, segment := range created {
-		if segment.path == "" || segment.fileID == 0 || segment.identity == (rootpublication.StableIdentity{}) {
-			return fmt.Errorf("%w: incomplete packed segment creation identity", rootpublication.ErrUnresolvedResource)
-		}
-		if filepath.Clean(filepath.Dir(segment.path)) != authority.stagingDir {
-			return fmt.Errorf("%w: packed segment escaped exact staging parent", rootpublication.ErrResourceConflict)
-		}
-		if authority.segmentIndex.get(segment.fileID) != 0 {
-			return fmt.Errorf("%w: duplicate packed segment generation %d", rootpublication.ErrResourceConflict, segment.fileID)
-		}
-		name := filepath.Base(segment.path)
-		fileCharge, err := rootpublication.StableFileMetadataCharge(uint64(len(segment.path)))
-		if err != nil {
-			return err
-		}
-		if err = authority.metadata.AddPending(fileCharge); err != nil {
-			return err
-		}
-		authority.metadataCharge += fileCharge
-		handle, err := rootpublication.OpenStableChildFile(authority.stagingParent, name, os.O_RDONLY, 0)
-		if err != nil {
-			authority.metadata.RemovePending(fileCharge)
-			authority.metadataCharge -= fileCharge
-			return err
-		}
-		segment.path = strings.Clone(segment.path)
-		authority.segments = append(authority.segments, leafGenerationPackAuthoritySegment{created: segment, handle: handle, handleCharge: fileCharge})
-		owned := &authority.segments[len(authority.segments)-1]
-		if err := authority.segmentIndex.set(segment.fileID, uint64(len(authority.segments))); err != nil {
-			return err
-		}
-		if err := rootpublication.ValidateStableChildLink(authority.stagingParent, handle, name); err != nil {
-			return err
-		}
-		identity, err := rootpublication.StableIdentityFromFile(handle)
-		if err != nil || !rootpublication.SamePhysicalIdentity(identity, segment.identity) {
+		for _, segment := range created {
+			if segment.path == "" || segment.fileID == 0 || segment.identity == (rootpublication.StableIdentity{}) {
+				return fmt.Errorf("%w: incomplete packed segment creation identity", rootpublication.ErrUnresolvedResource)
+			}
+			if filepath.Clean(filepath.Dir(segment.path)) != authority.destinationDir {
+				return fmt.Errorf("%w: packed segment escaped exact destination parent", rootpublication.ErrResourceConflict)
+			}
+			position := authority.segmentIndex.get(segment.fileID)
+			if position == 0 {
+				return fmt.Errorf("%w: unknown direct-destination packed segment generation %d", rootpublication.ErrResourceConflict, segment.fileID)
+			}
+			owned := &authority.segments[position-1]
+			if owned.frontierBytes != 0 {
+				return fmt.Errorf("%w: duplicate packed segment generation %d", rootpublication.ErrResourceConflict, segment.fileID)
+			}
+			name := filepath.Base(segment.path)
+			if owned.handle == nil || filepath.Base(owned.created.path) != name {
+				return fmt.Errorf("%w: direct-destination packed segment handle mismatch", rootpublication.ErrResourceConflict)
+			}
+			if err := rootpublication.ValidateStableChildLink(authority.destinationParent, owned.handle, name); err != nil {
+				return err
+			}
+			identity, err := rootpublication.StableIdentityFromFile(owned.handle)
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("%w: packed segment creation identity changed before capture", rootpublication.ErrResourceConflict)
-		}
-		info, err := handle.Stat()
-		if err != nil || info.Size() <= 0 {
+			if !rootpublication.SamePhysicalIdentity(identity, owned.identity) || !rootpublication.SamePhysicalIdentity(identity, segment.identity) {
+				return fmt.Errorf("%w: packed segment creation identity changed before capture", rootpublication.ErrResourceConflict)
+			}
+			if err := owned.handle.Sync(); err != nil {
+				return err
+			}
+			info, err := owned.handle.Stat()
+			if err != nil || info.Size() <= 0 {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%w: packed segment has empty frontier", rootpublication.ErrUnresolvedResource)
+			}
+			frontier := uint64(info.Size())
+			digest, err := stablePackedSegmentDigest(owned.handle, segment.fileID, frontier)
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("%w: packed segment has empty frontier", rootpublication.ErrUnresolvedResource)
+			owned.frontierBytes, owned.digest = frontier, digest
 		}
-		frontier := uint64(info.Size())
-		digest, err := stablePackedSegmentDigest(handle, segment.fileID, frontier)
-		if err != nil {
+	} else {
+		var charge uint64
+		if err := checkedRetainedPayloadChargeAdd(&charge, uint64(len(created)), uint64(unsafe.Sizeof(leafGenerationPackAuthoritySegment{}))); err != nil {
 			return err
 		}
-		owned.identity, owned.frontierBytes, owned.digest = identity, frontier, digest
+		for _, segment := range created {
+			if err := checkedRetainedPayloadChargeAdd(&charge, uint64(len(segment.path)), 1); err != nil {
+				return err
+			}
+		}
+		if err := authority.metadata.AddPending(charge); err != nil {
+			return err
+		}
+		authority.metadataCharge += charge
+		authority.segments = make([]leafGenerationPackAuthoritySegment, 0, len(created))
+		if err := authority.segmentIndex.reserve(len(created)); err != nil {
+			return err
+		}
+		for _, segment := range created {
+			if segment.path == "" || segment.fileID == 0 || segment.identity == (rootpublication.StableIdentity{}) {
+				return fmt.Errorf("%w: incomplete packed segment creation identity", rootpublication.ErrUnresolvedResource)
+			}
+			if filepath.Clean(filepath.Dir(segment.path)) != authority.stagingDir {
+				return fmt.Errorf("%w: packed segment escaped exact staging parent", rootpublication.ErrResourceConflict)
+			}
+			if authority.segmentIndex.get(segment.fileID) != 0 {
+				return fmt.Errorf("%w: duplicate packed segment generation %d", rootpublication.ErrResourceConflict, segment.fileID)
+			}
+			name := filepath.Base(segment.path)
+			fileCharge, err := rootpublication.StableFileMetadataCharge(uint64(len(segment.path)))
+			if err != nil {
+				return err
+			}
+			if err = authority.metadata.AddPending(fileCharge); err != nil {
+				return err
+			}
+			authority.metadataCharge += fileCharge
+			handle, err := rootpublication.OpenStableChildFile(authority.stagingParent, name, os.O_RDONLY, 0)
+			if err != nil {
+				authority.metadata.RemovePending(fileCharge)
+				authority.metadataCharge -= fileCharge
+				return err
+			}
+			segment.path = strings.Clone(segment.path)
+			authority.segments = append(authority.segments, leafGenerationPackAuthoritySegment{created: segment, handle: handle, handleCharge: fileCharge})
+			owned := &authority.segments[len(authority.segments)-1]
+			if err := authority.segmentIndex.set(segment.fileID, uint64(len(authority.segments))); err != nil {
+				return err
+			}
+			if err := rootpublication.ValidateStableChildLink(authority.stagingParent, handle, name); err != nil {
+				return err
+			}
+			identity, err := rootpublication.StableIdentityFromFile(handle)
+			if err != nil || !rootpublication.SamePhysicalIdentity(identity, segment.identity) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%w: packed segment creation identity changed before capture", rootpublication.ErrResourceConflict)
+			}
+			info, err := handle.Stat()
+			if err != nil || info.Size() <= 0 {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%w: packed segment has empty frontier", rootpublication.ErrUnresolvedResource)
+			}
+			frontier := uint64(info.Size())
+			digest, err := stablePackedSegmentDigest(handle, segment.fileID, frontier)
+			if err != nil {
+				return err
+			}
+			owned.identity, owned.frontierBytes, owned.digest = identity, frontier, digest
+		}
 	}
 	for _, pointer := range pointers {
 		if pointer.FileID == 0 || pointer.RecordLength() == 0 {
@@ -343,19 +550,22 @@ func (authority *leafGenerationPackPromotionAuthority) capture(created []rewrite
 			return fmt.Errorf("%w: packed segment %d has no reachable pointer", rootpublication.ErrUnresolvedResource, segment.created.fileID)
 		}
 	}
-	for i := range authority.segments {
-		segment := &authority.segments[i]
-		if err := authority.db.valueLogIdentityPins.Observe(segment.identity); err != nil {
-			return err
+	if !authority.directDestination {
+		for i := range authority.segments {
+			segment := &authority.segments[i]
+			if err := authority.db.valueLogIdentityPins.Observe(segment.identity); err != nil {
+				return err
+			}
+			segment.observed = true
+			pin, err := authority.db.valueLogIdentityPins.Pin(segment.identity)
+			if err != nil {
+				return err
+			}
+			segment.pin = pin
 		}
-		segment.observed = true
-		pin, err := authority.db.valueLogIdentityPins.Pin(segment.identity)
-		if err != nil {
-			return err
-		}
-		segment.pin = pin
 	}
 	captured = true
+	authority.captured = true
 	return nil
 }
 
@@ -389,7 +599,7 @@ func (authority *leafGenerationPackPromotionAuthority) promote() ([]rewriteCreat
 	}
 	installedSegments := make([]rewriteCreatedSegment, 0, len(authority.segments))
 	authority.installed = installedSegments
-	mutated := false
+	mutated := authority.directDestination
 	fail := func(err error) ([]rewriteCreatedSegment, bool, error) {
 		if mutated {
 			// No root or alternate meta page references these children yet. Try
@@ -398,8 +608,12 @@ func (authority *leafGenerationPackPromotionAuthority) promote() ([]rewriteCreat
 			// root in terminal custody after the first hard failure.
 			cleanupErr := authority.rollbackPromoted()
 			if cleanupErr != nil {
+				recoverySegments := installedSegments
+				if len(recoverySegments) == 0 && authority.directDestination {
+					recoverySegments = authority.installedSegmentsSnapshot()
+				}
 				authority.retainPromotedCleanupForRecovery(
-					installedSegments,
+					recoverySegments,
 					authority.stagingRoot,
 				)
 				err = errors.Join(err, cleanupErr, ErrRecoveryRequired)
@@ -415,21 +629,27 @@ func (authority *leafGenerationPackPromotionAuthority) promote() ([]rewriteCreat
 	for i := range authority.segments {
 		segment := &authority.segments[i]
 		name := filepath.Base(segment.created.path)
-		installed, err := authority.moveNoReplace(authority.stagingParent, segment.handle, name, authority.destinationParent, name)
-		if installed {
-			mutated = true
+		if authority.directDestination {
 			segment.installed = true
-			destination := filepath.Join(authority.destinationDir, name)
-			segment.created.path = destination
-			promoted[i] = segment.created
 			installedSegments = append(installedSegments, segment.created)
 			authority.installed = installedSegments
-		}
-		if err != nil {
-			return fail(err)
-		}
-		if !installed {
-			return fail(fmt.Errorf("%w: packed promotion reported no installed child %q", rootpublication.ErrUnresolvedResource, name))
+		} else {
+			installed, err := authority.moveNoReplace(authority.stagingParent, segment.handle, name, authority.destinationParent, name)
+			if installed {
+				mutated = true
+				segment.installed = true
+				destination := filepath.Join(authority.destinationDir, name)
+				segment.created.path = destination
+				promoted[i] = segment.created
+				installedSegments = append(installedSegments, segment.created)
+				authority.installed = installedSegments
+			}
+			if err != nil {
+				return fail(err)
+			}
+			if !installed {
+				return fail(fmt.Errorf("%w: packed promotion reported no installed child %q", rootpublication.ErrUnresolvedResource, name))
+			}
 		}
 		destination := segment.created.path
 		if err := rootpublication.ValidateStableChildLink(authority.destinationParent, segment.handle, name); err != nil {
@@ -442,7 +662,13 @@ func (authority *leafGenerationPackPromotionAuthority) promote() ([]rewriteCreat
 			return fail(err)
 		}
 	}
-	for _, parent := range []string{authority.stagingDir, authority.destinationDir} {
+	syncDirs := []string{authority.destinationDir}
+	var additionalParents []*os.File
+	if !authority.directDestination {
+		syncDirs = []string{authority.stagingDir, authority.destinationDir}
+		additionalParents = []*os.File{authority.stagingParent}
+	}
+	for _, parent := range syncDirs {
 		if err := durabilitycut.EmitPath(durabilitycut.BeforeNewFileDirectorySync, durabilitycut.ResourceOuterLeaf, parent, parent); err != nil {
 			return fail(err)
 		}
@@ -464,7 +690,7 @@ func (authority *leafGenerationPackPromotionAuthority) promote() ([]rewriteCreat
 	}
 	namespaceSyncStarted := time.Now()
 	namespaces, err := rootpublication.NewStableNamespaceBatchTokens(rootpublication.StableNamespaceBatchSpec{
-		Registrations: registrations, AdditionalParents: []*os.File{authority.stagingParent},
+		Registrations: registrations, AdditionalParents: additionalParents,
 		MetadataOwner: authority.metadata, Registry: authority.db.valueLogIdentityPins,
 	})
 	authority.namespaceSyncNanos = time.Since(namespaceSyncStarted).Nanoseconds()
@@ -481,7 +707,7 @@ func (authority *leafGenerationPackPromotionAuthority) promote() ([]rewriteCreat
 			return fail(err)
 		}
 	}
-	for _, parent := range []string{authority.stagingDir, authority.destinationDir} {
+	for _, parent := range syncDirs {
 		if err := durabilitycut.EmitPath(durabilitycut.AfterNewFileDirectorySync, durabilitycut.ResourceOuterLeaf, parent, parent); err != nil {
 			return fail(err)
 		}
@@ -556,15 +782,20 @@ func (authority *leafGenerationPackPromotionAuthority) takeStableResources() (*r
 // replacement child, copied cleanup slice, or teardown retry is introduced.
 func (authority *leafGenerationPackPromotionAuthority) rollbackPromoted() error {
 	authority.rollbackOnce.Do(func() {
+		unlinked := false
 		for i := range authority.segments {
 			segment := &authority.segments[i]
 			if !segment.installed {
 				continue
 			}
 			name := filepath.Base(segment.created.path)
-			identity, err := rootpublication.StableIdentityFromFile(segment.handle)
-			if err == nil && !rootpublication.SamePhysicalIdentity(identity, segment.identity) {
-				err = rootpublication.ErrResourceConflict
+			var err error
+			if segment.identity != (rootpublication.StableIdentity{}) {
+				var identity rootpublication.StableIdentity
+				identity, err = rootpublication.StableIdentityFromFile(segment.handle)
+				if err == nil && !rootpublication.SamePhysicalIdentity(identity, segment.identity) {
+					err = rootpublication.ErrResourceConflict
+				}
 			}
 			if err == nil {
 				err = rootpublication.ValidateStableChildLink(authority.destinationParent, segment.handle, name)
@@ -573,6 +804,7 @@ func (authority *leafGenerationPackPromotionAuthority) rollbackPromoted() error 
 				err = rootpublication.RemoveStableChildFile(authority.destinationParent, name)
 			}
 			if err == nil {
+				unlinked = true
 				err = observeNamespaceMutation(durabilitycut.NamespaceUnlink, durabilitycut.ResourceOuterLeaf, authority.destinationDir, segment.created.path, "")
 			}
 			if err != nil {
@@ -580,7 +812,7 @@ func (authority *leafGenerationPackPromotionAuthority) rollbackPromoted() error 
 				return
 			}
 		}
-		if len(authority.installed) != 0 {
+		if unlinked || len(authority.installed) != 0 {
 			err := durabilitycut.EmitPath(durabilitycut.BeforeDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, authority.destinationDir, authority.destinationDir)
 			if err == nil {
 				err = leafGenerationPackAuthoritySyncDirectory(authority.destinationParent)
@@ -602,9 +834,11 @@ func (authority *leafGenerationPackPromotionAuthority) rollbackPromoted() error 
 				if !segment.installed {
 					continue
 				}
-				if err := authority.db.valueLogIdentityPins.ForgetStableNamespaceLinkIdentity(parentIdentity, segment.identity, filepath.Base(segment.created.path)); err != nil {
-					authority.rollbackErr = err
-					return
+				if segment.identity != (rootpublication.StableIdentity{}) {
+					if err := authority.db.valueLogIdentityPins.ForgetStableNamespaceLinkIdentity(parentIdentity, segment.identity, filepath.Base(segment.created.path)); err != nil {
+						authority.rollbackErr = err
+						return
+					}
 				}
 				segment.installed = false
 			}

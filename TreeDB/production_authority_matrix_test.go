@@ -859,13 +859,10 @@ func TestProductionAuthorityRealProducerCaptureMatrix(t *testing.T) {
 		})
 	}
 	want := 14
-	if runtime.GOOS == "darwin" {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		want = 13
 	}
-	if runtime.GOOS != "darwin" && (!rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported()) {
-		want = 13
-	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		want = 14
 	}
 	if supported != want {
@@ -1050,7 +1047,7 @@ func captureProductionFullAuthority(t productionAuthorityContext) (result *rootp
 	t.Helper()
 	supported = make([]productionAuthorityWitness, 0, len(productionAuthorityWitnesses))
 	for _, witness := range productionAuthorityWitnesses {
-		if witness.field == rootpublication.ReachabilityOuterLeafPackedPointer && (!rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported()) {
+		if witness.field == rootpublication.ReachabilityOuterLeafPackedPointer && !rootpublication.StableRelativeNamespaceSupported() {
 			continue
 		}
 		supported = append(supported, witness)
@@ -1987,7 +1984,7 @@ func BenchmarkProductionAuthorityConstruction(b *testing.B) {
 	for _, witness := range productionAuthorityWitnesses {
 		witness := witness
 		if witness.field == rootpublication.ReachabilityOuterLeafPackedPointer &&
-			(!rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported()) {
+			!rootpublication.StableRelativeNamespaceSupported() {
 			continue
 		}
 		b.Run(fmt.Sprintf("%s/%s", witness.kind, witness.field), func(b *testing.B) {
@@ -2042,7 +2039,7 @@ func BenchmarkProductionAuthorityPreparedClosureCoalescing(b *testing.B) {
 	for _, witness := range productionAuthorityWitnesses {
 		witness := witness
 		if witness.field == rootpublication.ReachabilityOuterLeafPackedPointer &&
-			(!rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported()) {
+			!rootpublication.StableRelativeNamespaceSupported() {
 			continue
 		}
 		b.Run(fmt.Sprintf("%s/%s", witness.kind, witness.field), func(b *testing.B) {

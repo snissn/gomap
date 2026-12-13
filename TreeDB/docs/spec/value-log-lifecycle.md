@@ -684,8 +684,8 @@ Dry-run `LeafGenerationGC` never flushes, closes, or detaches writer lanes.
 In non-exhaustive `CompactStorage` modes (`CompactStorageFull` and
 `CompactStorageQuick`), when `leaf-generation-pack` or
 `settle-leaf-generation-pack` cannot promote a packed generation because the
-platform lacks exact cross-parent no-replace move authority
-(`ErrNamespacePersistenceUnsupported`, e.g. macOS `darwin`) and the error does
+platform lacks exact relative-namespace authority
+(`ErrNamespacePersistenceUnsupported`, e.g. Windows/WASM) and the error does
 not wrap `ErrRecoveryRequired`, the phase is
 recorded as `CompactStoragePhaseStatusUnsupported` (`Skipped=true`), further
 pack passes in that run stop, and compaction continues through
@@ -878,11 +878,28 @@ the live handle and retains those authorities until `Close`. Cleanup also
 checks the creation identity before unlinking a pathname, so a rebound path is
 never deleted.
 
-Packed promotion currently fails closed before creating staging state on
-platforms without the exact relative-parent, cross-parent no-replace, and
-namespace-persistence primitives. In particular, Windows returns the typed
-`ErrNamespacePersistenceUnsupported`; portable packed promotion there is
-deferred rather than weakened to path-based rename evidence.
+Packed promotion supports two formal-authority modes:
+
+- **Mode A (staged cross-parent no-replace, Linux):** when both
+  `StableRelativeNamespaceSupported()` and
+  `StableCrossParentMoveNoReplaceSupported()` hold, packed segments are staged
+  under `.leaf-pack-copy-*` and promoted into `leaf_vlog/` via
+  `MoveStableChildFileNoReplace`.
+- **Mode B (direct-in-destination `O_CREAT|O_EXCL`, macOS `darwin` / BSDs):**
+  when `StableRelativeNamespaceSupported()` holds without atomic cross-parent
+  no-replace move support, packed segments are created directly inside the
+  retained `leaf_vlog/` directory descriptor via
+  `OpenStableChildFile(..., O_CREATE|O_EXCL|O_RDWR, 0o600)` using fresh
+  sequence numbers from `seqAlloc`, pinned by `StableIdentity` before writing,
+  synced via the exact retained handle (`F_FULLFSYNC` on `darwin`) and
+  destination directory descriptor before alternate-meta publication, and
+  unlinked via `ValidateStableChildLink` + `RemoveStableChildFile` +
+  destination directory sync on copy conflict or pre-publication abort.
+
+Platforms without exact relative-namespace persistence (such as Windows/WASM)
+continue to fail closed with `ErrNamespacePersistenceUnsupported`; portable
+packed promotion there is deferred rather than weakened to path-based rename
+evidence.
 
 `maintenanceMu`, the snapshot generation pins, and `teardownMu` remain held
 across copy and publish. Therefore leaf-generation GC cannot reclaim a source

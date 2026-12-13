@@ -368,22 +368,29 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		}
 	}
 	const maxCopyAttempts = 2
+	directDest := leafGenerationPackUsesDirectDestination()
 	for attempt := 1; attempt <= maxCopyAttempts; attempt++ {
 		stats.CopyAttempts++
 		attemptStarted := time.Now()
-		stagingDir, err := makeLeafGenerationPackStagingDirFn(layout.leafVLogDir, ".leaf-pack-copy-")
-		if err != nil {
-			return stats, err
-		}
-		privateLeafDir := filepath.Join(stagingDir, filepath.Base(layout.leafVLogDir))
-		if err := os.MkdirAll(privateLeafDir, 0o700); err != nil {
-			_ = removeLeafGenerationPackStagingDirFn(stagingDir)
-			return stats, err
-		}
+		var stagingDir string
 		writer := newRewriteWriter(layout.valueVLogDir, 0, 0, 0, db.valueLogIdentityPins)
 		writer.cipher = db.frameCipher
-		writer.ConfigureLeafLog(privateLeafDir, rewriteLeafLogLaneID, leafStartSeq)
-		writer.configureLeafStaging(stagingDir)
+		if directDest {
+			writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
+			writer.configureLeafDirectDestination()
+		} else {
+			stagingDir, err = makeLeafGenerationPackStagingDirFn(layout.leafVLogDir, ".leaf-pack-copy-")
+			if err != nil {
+				return stats, err
+			}
+			privateLeafDir := filepath.Join(stagingDir, filepath.Base(layout.leafVLogDir))
+			if err := os.MkdirAll(privateLeafDir, 0o700); err != nil {
+				_ = removeLeafGenerationPackStagingDirFn(stagingDir)
+				return stats, err
+			}
+			writer.ConfigureLeafLog(privateLeafDir, rewriteLeafLogLaneID, leafStartSeq)
+			writer.configureLeafStaging(stagingDir)
+		}
 		writer.setLeafPageLogSeqAllocator(seqAlloc)
 		writer.setLeafPageLogRIDAllocator(ridAlloc)
 		writer.blockCompression = blockCompression
@@ -408,7 +415,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		cleanupStarted := time.Now()
 		closeErr := writer.Close()
 		var removeErr error
-		if !errors.Is(rewriteErr, ErrRecoveryRequired) {
+		if stagingDir != "" && !errors.Is(rewriteErr, ErrRecoveryRequired) {
 			removeErr = removeLeafGenerationPackStagingDirFn(stagingDir)
 		}
 		rewriteStats.ApplyStages.CleanupTimeNanos += time.Since(cleanupStarted).Nanoseconds()

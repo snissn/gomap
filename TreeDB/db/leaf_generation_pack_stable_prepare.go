@@ -625,6 +625,7 @@ func (authority *leafGenerationPackPromotionAuthority) takeStablePreparedClosure
 		NamespaceObligations: namespaceObligations,
 	}
 	closure = original
+	authority.ownershipTransferred = true
 	authority.resources = nil
 	authority.destinationParent = nil
 	return closure, nil
@@ -703,9 +704,13 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 	if err != nil {
 		return nil, err
 	}
-	stagingRoot, err := makeLeafGenerationPackStagingDirFn(layout.leafVLogDir, ".leaf-pack-stable-prepare-")
-	if err != nil {
-		return nil, err
+	directDest := leafGenerationPackUsesDirectDestination()
+	var stagingRoot string
+	if !directDest {
+		stagingRoot, err = makeLeafGenerationPackStagingDirFn(layout.leafVLogDir, ".leaf-pack-stable-prepare-")
+		if err != nil {
+			return nil, err
+		}
 	}
 	var writer *rewriteWriter
 	var authority *leafGenerationPackPromotionAuthority
@@ -713,12 +718,22 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 		var cleanupErr error
 		retainedForRecovery := authority != nil && authority.retainedForRecovery
 		if authority != nil && !retainedForRecovery {
+			if authority.directDestination && !authority.ownershipTransferred && authority.hasInstalledSegments() {
+				if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
+					authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+					db.publicationPoisoned.Store(true)
+					retainedForRecovery = true
+					cleanupErr = errors.Join(cleanupErr, rollbackErr, ErrRecoveryRequired)
+				}
+			}
+		}
+		if authority != nil && !retainedForRecovery {
 			cleanupErr = errors.Join(cleanupErr, authority.release())
 		}
 		if writer != nil {
 			cleanupErr = errors.Join(cleanupErr, writer.Close())
 		}
-		if !retainedForRecovery {
+		if stagingRoot != "" && !retainedForRecovery {
 			cleanupErr = errors.Join(cleanupErr, removeLeafGenerationPackStagingDirFn(stagingRoot))
 		}
 		if retErr != nil || cleanupErr != nil {
@@ -729,19 +744,31 @@ func (db *DB) PrepareLeafGenerationPackStableClosure(ctx context.Context, leafPa
 			retErr = errors.Join(retErr, cleanupErr)
 		}
 	}()
-	stagingLeafDir := filepath.Join(stagingRoot, filepath.Base(layout.leafVLogDir))
-	if err := os.MkdirAll(stagingLeafDir, 0o700); err != nil {
-		return nil, err
-	}
 	writer = newRewriteWriter(layout.valueVLogDir, 0, 0, 0, db.valueLogIdentityPins)
 	writer.cipher = db.frameCipher
-	writer.ConfigureLeafLog(stagingLeafDir, rewriteLeafLogLaneID, leafStartSeq)
-	writer.configureLeafStaging(stagingRoot)
-	writer.setLeafPageLogSeqAllocator(seqAlloc)
-	writer.setLeafPageLogRIDAllocator(ridAlloc)
-	authority, err = newLeafGenerationPackPromotionAuthority(db, stagingRoot, stagingLeafDir, layout.leafVLogDir)
-	if err != nil {
-		return nil, err
+	if directDest {
+		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
+		writer.configureLeafDirectDestination()
+		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.setLeafPageLogRIDAllocator(ridAlloc)
+		authority, err = newLeafGenerationPackDirectDestinationAuthority(db, layout.leafVLogDir)
+		if err != nil {
+			return nil, err
+		}
+		writer.setLeafDirectDestinationCreator(authority.createDirectDestinationSegment)
+	} else {
+		stagingLeafDir := filepath.Join(stagingRoot, filepath.Base(layout.leafVLogDir))
+		if err := os.MkdirAll(stagingLeafDir, 0o700); err != nil {
+			return nil, err
+		}
+		writer.ConfigureLeafLog(stagingLeafDir, rewriteLeafLogLaneID, leafStartSeq)
+		writer.configureLeafStaging(stagingRoot)
+		writer.setLeafPageLogSeqAllocator(seqAlloc)
+		writer.setLeafPageLogRIDAllocator(ridAlloc)
+		authority, err = newLeafGenerationPackPromotionAuthority(db, stagingRoot, stagingLeafDir, layout.leafVLogDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := authority.captureDictionary(ctx, 0, nil); err != nil {
 		return nil, err

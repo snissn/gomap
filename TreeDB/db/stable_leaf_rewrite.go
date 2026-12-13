@@ -38,7 +38,7 @@ func (capture *rewriteStableOuterLeafCapture) captureEncodedTemplatePayload(_ te
 }
 
 func newRewriteStableOuterLeafCapture(writer *rewriteWriter) (*rewriteStableOuterLeafCapture, error) {
-	if writer == nil || writer.leafDir == "" || writer.leafStaging {
+	if writer == nil || writer.leafDir == "" || writer.leafStaging || writer.leafDirectDest {
 		return nil, fmt.Errorf("%w: rewrite writer is not an authoritative raw outer-leaf producer", rootpublication.ErrUnresolvedResource)
 	}
 	if writer.stableRegistryErr != nil {

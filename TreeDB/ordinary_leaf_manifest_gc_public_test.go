@@ -21,7 +21,7 @@ import (
 )
 
 func TestOrdinaryLeafPublicationAfterUnreachableGenerationGC(t *testing.T) {
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("pack publication requires retained-parent namespace support")
 	}
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")
@@ -302,7 +302,7 @@ func inspectSlotOuterLeafRawFiles(t *testing.T, dir string, record rootpublicati
 }
 
 func TestOrdinaryLeafPublicationAfterUnreachableRawGenerationGC(t *testing.T) {
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("raw outer-leaf manifest projection requires retained-parent namespace support")
 	}
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")

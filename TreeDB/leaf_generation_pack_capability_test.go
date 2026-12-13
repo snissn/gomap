@@ -8,7 +8,7 @@ import (
 
 func requireLeafGenerationPackPromotionSupport(t *testing.T) {
 	t.Helper()
-	if rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if rootpublication.StableRelativeNamespaceSupported() {
 		return
 	}
 	t.Skip("leaf generation pack promotion requires exact retained-parent namespace support")

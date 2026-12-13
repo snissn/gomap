@@ -133,7 +133,7 @@ func TestCompactStorageNonExhaustiveHandlesUnsupportedLeafPackPromotion(t *testi
 	}
 
 	t.Run("recovery_required_joined_with_unsupported_remains_fatal", func(t *testing.T) {
-		if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+		if !rootpublication.StableRelativeNamespaceSupported() {
 			t.Skip("target probe injection requires platform preflight support")
 		}
 		orig := leafGenerationPackPromotionTargetProbe
