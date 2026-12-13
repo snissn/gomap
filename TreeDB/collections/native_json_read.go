@@ -172,18 +172,31 @@ func joinReleaseErr(err, releaseErr error) error {
 	return errors.Join(err, releaseErr)
 }
 
+func nativeTypedStorageFlags(meta *CollectionMeta) (enabled bool, retainedFull bool) {
+	if meta == nil {
+		return false, false
+	}
+	cfg := meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled {
+		return false, false
+	}
+	return true, cfg.RetainedPayload == ColumnRetainedPayloadFull
+}
+
 func nativeTypedNeedsReconstruct(meta *CollectionMeta) bool {
-	if meta == nil || meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+	enabled, retainedFull := nativeTypedStorageFlags(meta)
+	if !enabled || retainedFull {
 		return false
 	}
-	return nativeTypedMeta(*meta) && meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull
+	return nativeTypedMeta(*meta)
 }
 
 func nativeColumnNeedsReconstruct(meta *CollectionMeta) bool {
-	if meta == nil || meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+	enabled, retainedFull := nativeTypedStorageFlags(meta)
+	if !enabled {
 		return false
 	}
-	return nativeTypedNeedsReconstruct(meta) || columnStoreCanReconstructDocument(*meta)
+	return (!retainedFull && nativeTypedMeta(*meta)) || columnStoreCanReconstructDocument(*meta)
 }
 
 func (r *NativeJSONRead) reconstructColumnDocument(id, value []byte) ([]byte, error) {
@@ -226,9 +239,9 @@ func (m *NativeJSONManager) getIntoBorrowedCut(cut backenddb.NativeSemanticBorro
 	meta := col.schema.meta
 	format = meta.Options.DocumentFormat
 	var typed bool
-	if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled {
+	if enabled, retainedFull := nativeTypedStorageFlags(meta); enabled {
 		typed = nativeTypedMeta(*meta)
-		if (typed && cfg.RetainedPayload != ColumnRetainedPayloadFull) || columnStoreCanReconstructDocument(*meta) {
+		if (typed && !retainedFull) || columnStoreCanReconstructDocument(*meta) {
 			_ = cut.Release()
 			return nil, "", false, nil
 		}
