@@ -23,11 +23,100 @@ type BSONSetField struct {
 	Value bson.RawValue
 }
 
+// BSONSetUpdateSpec is an immutable, pre-validated BSON $set field
+// specification produced by PrepareBSONSetUpdateSpec. Passing it on
+// BSONSetUpdateBatchItem lets concurrent callers run field-key, BSON raw-value,
+// and duplicate-key validation off the serialized batch combiner path.
+// Callers must not mutate the underlying fields slice or RawValue byte slices
+// until the update call returns.
+type BSONSetUpdateSpec struct {
+	fields       []BSONSetField
+	fieldIndexes map[string]int
+	prepared     bool
+}
+
+// PrepareBSONSetUpdateSpec validates fields for a top-level BSON $set update
+// and returns a pre-validated spec. For <= 8 fields this allocates zero heap
+// memory; larger field lists pre-build the field lookup index off the
+// serialized combiner path. Callers must not mutate fields or RawValue byte
+// slices while the returned spec is in use.
+func PrepareBSONSetUpdateSpec(fields []BSONSetField) (BSONSetUpdateSpec, error) {
+	u, err := newBSONSetUpdate(fields)
+	if err != nil {
+		return BSONSetUpdateSpec{}, err
+	}
+	return BSONSetUpdateSpec{
+		fields:       u.fields,
+		fieldIndexes: u.fieldIndexes,
+		prepared:     true,
+	}, nil
+}
+
+// Prepared reports whether the spec was produced by PrepareBSONSetUpdateSpec.
+func (s BSONSetUpdateSpec) Prepared() bool {
+	return s.prepared
+}
+
+// Fields returns the validated fields slice held by the spec.
+func (s BSONSetUpdateSpec) Fields() []BSONSetField {
+	return s.fields
+}
+
 // BSONSetUpdateBatchItem describes one structured top-level BSON $set update
 // in a batch. DocumentID must be non-empty and unique within the batch.
+// Callers may optionally populate Spec via PrepareBSONSetUpdateSpec or
+// item.Prepare() before enqueueing onto a batch combiner so validation runs
+// off the serialized combiner core.
 type BSONSetUpdateBatchItem struct {
 	DocumentID []byte
 	Fields     []BSONSetField
+	Spec       BSONSetUpdateSpec
+}
+
+// Prepare validates item.Fields and populates item.Spec in place so subsequent
+// batch application skips redundant per-item BSON $set validation on the
+// serialized combiner path. Callers must not mutate item.Fields or RawValue
+// byte slices until the batch update returns.
+func (item *BSONSetUpdateBatchItem) Prepare() error {
+	if item == nil {
+		return errors.New("collections: nil BSON $set batch item")
+	}
+	spec, err := PrepareBSONSetUpdateSpec(item.Fields)
+	if err != nil {
+		item.Spec = BSONSetUpdateSpec{}
+		return err
+	}
+	item.Spec = spec
+	return nil
+}
+
+func (item BSONSetUpdateBatchItem) effectiveFields() []BSONSetField {
+	if item.Fields == nil && item.Spec.prepared {
+		return item.Spec.fields
+	}
+	return item.Fields
+}
+
+func (item BSONSetUpdateBatchItem) fieldCount() int {
+	return len(item.effectiveFields())
+}
+
+func resolveBSONSetUpdate(item BSONSetUpdateBatchItem) (bsonSetUpdate, error) {
+	if item.Spec.prepared {
+		if item.Fields == nil {
+			return bsonSetUpdate{
+				fields:       item.Spec.fields,
+				fieldIndexes: item.Spec.fieldIndexes,
+			}, nil
+		}
+		if len(item.Fields) == len(item.Spec.fields) && unsafe.SliceData(item.Fields) == unsafe.SliceData(item.Spec.fields) {
+			return bsonSetUpdate{
+				fields:       item.Spec.fields,
+				fieldIndexes: item.Spec.fieldIndexes,
+			}, nil
+		}
+	}
+	return newBSONSetUpdate(item.Fields)
 }
 
 type bsonSetUpdate struct {
@@ -483,27 +572,54 @@ func prepareBSONSetUpdateSpecsInto(items []BSONSetUpdateBatchItem, dst []bsonSet
 		if len(items[0].DocumentID) == 0 {
 			return nil, fmt.Errorf("collections: document id cannot be empty at index %d", 0)
 		}
-		spec, err := newBSONSetUpdate(items[0].Fields)
+		spec, err := resolveBSONSetUpdate(items[0])
 		if err != nil {
 			return nil, updateBatchItemError(0, err)
 		}
 		dst[0] = spec
 		return dst, nil
 	}
-	if n <= 32 {
-		var hashes [32]uint64
+	if n <= 8 {
+		for i, item := range items {
+			if len(item.DocumentID) == 0 {
+				return nil, fmt.Errorf("collections: document id cannot be empty at index %d", i)
+			}
+			for j := 0; j < i; j++ {
+				if bytes.Equal(items[j].DocumentID, item.DocumentID) {
+					return nil, fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
+				}
+			}
+			spec, err := resolveBSONSetUpdate(item)
+			if err != nil {
+				return nil, updateBatchItemError(i, err)
+			}
+			dst[i] = spec
+		}
+		return dst, nil
+	}
+	if n <= 64 {
+		var table [128]uint8
+		var hashes [64]uint64
 		for i, item := range items {
 			if len(item.DocumentID) == 0 {
 				return nil, fmt.Errorf("collections: document id cannot be empty at index %d", i)
 			}
 			hash := maphash.Bytes(bsonSetBatchDocumentIDHashSeed, item.DocumentID)
-			for j := 0; j < i; j++ {
-				if hashes[j] == hash && bytes.Equal(items[j].DocumentID, item.DocumentID) {
+			hashes[i] = hash
+			slot := int(hash & 127)
+			for {
+				entry := table[slot]
+				if entry == 0 {
+					table[slot] = uint8(i + 1)
+					break
+				}
+				prev := int(entry - 1)
+				if hashes[prev] == hash && bytes.Equal(items[prev].DocumentID, item.DocumentID) {
 					return nil, fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
 				}
+				slot = (slot + 1) & 127
 			}
-			hashes[i] = hash
-			spec, err := newBSONSetUpdate(item.Fields)
+			spec, err := resolveBSONSetUpdate(item)
 			if err != nil {
 				return nil, updateBatchItemError(i, err)
 			}
@@ -534,7 +650,7 @@ func prepareBSONSetUpdateSpecsInto(items []BSONSetUpdateBatchItem, dst []bsonSet
 		} else {
 			seen[hash] = i
 		}
-		spec, err := newBSONSetUpdate(item.Fields)
+		spec, err := resolveBSONSetUpdate(item)
 		if err != nil {
 			return nil, updateBatchItemError(i, err)
 		}

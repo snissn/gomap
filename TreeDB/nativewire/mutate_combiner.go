@@ -70,6 +70,50 @@ type mutateCombineItem struct {
 	req     mutateCombineRequest
 	done    chan mutateCombineResult
 	promote chan struct{}
+
+	// Pre-prepared BSON $set state populated on the caller goroutine before
+	// entering the serialized combiner lock.
+	bsonSetAttempted bool
+	bsonSetOK        bool
+	bsonSetSpec      collections.BSONSetUpdateSpec
+	bsonSetFieldsBuf [4]collections.BSONSetField
+	bsonSetRawBuf    [256]byte
+	bsonSetFieldsExt []collections.BSONSetField
+	bsonSetRawExt    []byte
+}
+
+func (item *mutateCombineItem) prepareBSONSet() {
+	if item == nil || item.bsonSetAttempted {
+		return
+	}
+	item.bsonSetAttempted = true
+	item.bsonSetOK = false
+	if err := item.req.mutation.Validate(); err != nil {
+		return
+	}
+	fieldsDst := item.bsonSetFieldsBuf[:0]
+	if len(item.req.mutation.Ops) > len(item.bsonSetFieldsBuf) && cap(item.bsonSetFieldsExt) >= len(item.req.mutation.Ops) {
+		fieldsDst = item.bsonSetFieldsExt[:0]
+	}
+	rawDst := item.bsonSetRawBuf[:0]
+	var fields []collections.BSONSetField
+	var ok bool
+	fieldsDst, rawDst, fields, ok = appendMutationAsBSONSetFields(fieldsDst, rawDst, item.req.mutation)
+	if cap(fieldsDst) > len(item.bsonSetFieldsBuf) && cap(fieldsDst) <= 32 {
+		item.bsonSetFieldsExt = fieldsDst
+	}
+	if cap(rawDst) > len(item.bsonSetRawBuf) && cap(rawDst) <= 4096 {
+		item.bsonSetRawExt = rawDst
+	}
+	if !ok {
+		return
+	}
+	spec, err := collections.PrepareBSONSetUpdateSpec(fields)
+	if err != nil {
+		return
+	}
+	item.bsonSetSpec = spec
+	item.bsonSetOK = true
 }
 
 // defaultMutateCombiner coalesces concurrent single-document MutateDocument
@@ -90,6 +134,18 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 	nonDurableVisible := !durable && (req.ack == 0 || req.ack == iwire.AckVisible)
 	key := mutateCombineLaneKey{server: s, collectionName: req.collectionName}
 
+	// Prepare BSON $set specs on the already-running caller goroutine before
+	// acquiring the combiner mutex so validation, BSON value encoding, and
+	// duplicate-key checks stay off the serialized combiner core with zero
+	// extra goroutine wakeups.
+	var item *mutateCombineItem
+	if inFlightHint := s.inFlight.Load(); (!nonDurableVisible && inFlightHint > 1) || (nonDurableVisible && inFlightHint > 4) {
+		item = acquireMutateCombineItem(req)
+		if req.collection.MetaView().Options.DocumentFormat == collections.DocumentFormatBSON {
+			item.prepareBSONSet()
+		}
+	}
+
 	c.mu.Lock()
 	lane := c.lanes[key]
 	recent, hasRecent := c.recent[key]
@@ -105,17 +161,25 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 		if nonDurableVisible {
 			if inFlight <= 1 || (inFlight <= 4 && (!hasRecent || recent.recentMaxBatch <= 4 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL)) {
 				c.mu.Unlock()
+				if item != nil {
+					releaseMutateCombineItem(item)
+				}
 				return mutateCombineResult{}, false
 			}
 		} else if inFlight <= 1 {
 			if !durable || !hasRecent || recent.recentMaxBatch <= 1 || recent.consecutiveSlow < 2 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL {
 				c.mu.Unlock()
+				if item != nil {
+					releaseMutateCombineItem(item)
+				}
 				return mutateCombineResult{}, false
 			}
 		}
 	}
 
-	item := acquireMutateCombineItem(req)
+	if item == nil {
+		item = acquireMutateCombineItem(req)
+	}
 	defer releaseMutateCombineItem(item)
 
 	if c.lanes == nil {
@@ -793,6 +857,17 @@ func tryApplyBSONSetMutateWave(col *collections.Collection, wave []*mutateCombin
 	var inlineRaw [2048]byte
 	rawPool := inlineRaw[:0]
 	for _, item := range wave {
+		if item.bsonSetAttempted {
+			if !item.bsonSetOK {
+				return nil, false, nil
+			}
+			items = append(items, collections.BSONSetUpdateBatchItem{
+				DocumentID: item.req.docID,
+				Fields:     item.bsonSetSpec.Fields(),
+				Spec:       item.bsonSetSpec,
+			})
+			continue
+		}
 		if err := item.req.mutation.Validate(); err != nil {
 			return nil, false, nil
 		}
@@ -1461,5 +1536,22 @@ func releaseMutateCombineItem(item *mutateCombineItem) {
 		return
 	}
 	item.req = mutateCombineRequest{}
+	item.bsonSetAttempted = false
+	item.bsonSetOK = false
+	item.bsonSetSpec = collections.BSONSetUpdateSpec{}
+	clear(item.bsonSetFieldsBuf[:])
+	if item.bsonSetFieldsExt != nil {
+		clear(item.bsonSetFieldsExt[:cap(item.bsonSetFieldsExt)])
+		if cap(item.bsonSetFieldsExt) > 32 {
+			item.bsonSetFieldsExt = nil
+		} else {
+			item.bsonSetFieldsExt = item.bsonSetFieldsExt[:0]
+		}
+	}
+	if cap(item.bsonSetRawExt) > 4096 {
+		item.bsonSetRawExt = nil
+	} else if item.bsonSetRawExt != nil {
+		item.bsonSetRawExt = item.bsonSetRawExt[:0]
+	}
 	nativewireMutateCombineItemPool.Put(item)
 }

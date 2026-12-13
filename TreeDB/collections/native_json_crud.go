@@ -777,7 +777,7 @@ func bsonSetFieldsMayTouchAnyIndexPtr(meta *CollectionMeta, items []BSONSetUpdat
 		return true
 	}
 	for _, item := range items {
-		for _, field := range item.Fields {
+		for _, field := range item.effectiveFields() {
 			if field.Key == "" {
 				return true
 			}
@@ -821,7 +821,7 @@ func bsonSetFieldsMayTouchSecondaryUniqueIndex(meta CollectionMeta, items []BSON
 			continue
 		}
 		for _, item := range items {
-			for _, field := range item.Fields {
+			for _, field := range item.effectiveFields() {
 				if idx.PartialFilter != nil {
 					for _, cond := range idx.PartialFilter.Conditions {
 						if bsonSetFieldTouchesIndexPath(field.Key, cond.Field) {
