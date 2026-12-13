@@ -2,6 +2,7 @@ package typedcolumn
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -599,6 +600,47 @@ func TestI4PerColDictPersistAndReopenFromDisk(t *testing.T) {
 	}
 }
 
+func TestI4PerColDictQueryReadyBaseConstruction(t *testing.T) {
+	part, dicts := i4PerColDictBuildWidePart(t, 4, 32, 80, 12)
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		Dictionaries:              dicts,
+		SectionCompression:        CompressionZSTD,
+		PerColumnDictionaryBlocks: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	id := QueryReadyBaseIdentity{Generation: 1, SchemaHash: sha256.Sum256([]byte("i4-percol-dict-qrgd"))}
+	input := QueryReadyBasePartInput{SourceGeneration: 1, Image: img}
+
+	built, err := BuildQueryReadyBaseGeneration(id, []QueryReadyBasePartInput{input})
+	if err != nil {
+		t.Fatalf("BuildQueryReadyBaseGeneration: %v", err)
+	}
+	if _, err := OpenQueryReadyBaseGeneration(built.Bytes, id); err != nil {
+		t.Fatalf("OpenQueryReadyBaseGeneration: %v", err)
+	}
+
+	planner, err := NewQueryReadyBaseStreamingPlanner(id, 1)
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	if err := planner.Add(input); err != nil {
+		t.Fatalf("planner.Add: %v", err)
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("planner.Finish: %v", err)
+	}
+	streamed, err := plan.Emit(func(int) (QueryReadyBasePartInput, error) { return input, nil })
+	if err != nil {
+		t.Fatalf("plan.Emit: %v", err)
+	}
+	if _, err := OpenQueryReadyBaseGeneration(streamed.Bytes, id); err != nil {
+		t.Fatalf("OpenQueryReadyBaseGeneration(streamed): %v", err)
+	}
+}
+
 func TestI4PerColDictCorruptionFailsClosed(t *testing.T) {
 	part, dicts := i4PerColDictBuildWidePart(t, 2, 32, 80, 8)
 	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
@@ -679,6 +721,16 @@ func TestI4PerColDictCorruptionFailsClosed(t *testing.T) {
 		binary.LittleEndian.PutUint16(p[entry0FixedOff+6:entry0FixedOff+8], 99)
 		if err := decodeWithPayload(p, nil); err == nil || !strings.Contains(err.Error(), "unsupported") {
 			t.Fatalf("err=%v want unsupported compression", err)
+		}
+	})
+
+	t.Run("codec_high_bits_nonzero", func(t *testing.T) {
+		for _, badCodec := range []uint16{256, 256 | uint16(CompressionZSTD)} {
+			p := append([]byte(nil), validPayload...)
+			binary.LittleEndian.PutUint16(p[entry0FixedOff+6:entry0FixedOff+8], badCodec)
+			if err := decodeWithPayload(p, nil); err == nil || !strings.Contains(err.Error(), "unsupported") {
+				t.Fatalf("badCodec=%d err=%v want unsupported compression", badCodec, err)
+			}
 		}
 	})
 

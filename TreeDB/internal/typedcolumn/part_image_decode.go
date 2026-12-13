@@ -3517,6 +3517,9 @@ func parseIndexedDictionaryTable(dictionaryBytes []byte, dec *columnPartImageDec
 		if err != nil {
 			return nil, err
 		}
+		if codecU16 > math.MaxUint8 {
+			return nil, fmt.Errorf("typedcolumn: indexed dictionary %s compression code=%d is unsupported", name, codecU16)
+		}
 		codec := Compression(codecU16)
 		switch codec {
 		case CompressionNone, CompressionSnappy, CompressionLZ4, CompressionZSTD, CompressionMinLZ:

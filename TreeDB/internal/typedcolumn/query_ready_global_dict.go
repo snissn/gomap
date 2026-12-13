@@ -191,7 +191,7 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 		if verr != nil {
 			return partDictCursor{}, false, verr
 		}
-		if version != dictionaryDenseVersion {
+		if version != dictionaryDenseVersion && version != dictionaryIndexedVersion {
 			return partDictCursor{}, false, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
 		}
 		if reserved, rerr := dec.u16(); rerr != nil {
@@ -202,6 +202,23 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 		count, cerr := dec.u32()
 		if cerr != nil {
 			return partDictCursor{}, false, cerr
+		}
+		if version == dictionaryIndexedVersion {
+			table, terr := parseIndexedDictionaryTable(dictionaryBytes, &dec, count)
+			if terr != nil {
+				return partDictCursor{}, false, terr
+			}
+			for _, col := range table {
+				if col.name != target {
+					continue
+				}
+				blockBytes, _, derr := decompressDictionaryColumnBlockInto(col.name, dictionaryBytes[col.offset:col.offset+col.compressedLen], col.codec, col.rawLen, nil)
+				if derr != nil {
+					return partDictCursor{}, false, derr
+				}
+				return buildPartDictCursorFromColumnBytes(blockBytes, col.entryCount, col.flags&dictionaryIndexedFlagDense != 0, target, copyOut && col.codec == CompressionNone)
+			}
+			return partDictCursor{}, false, nil
 		}
 		total, err = dec.boundedCount(count, 8, "dictionaries")
 		if err != nil {
@@ -241,99 +258,118 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 			}
 			continue
 		}
-		if entries == 0 {
-			return partDictCursor{}, true, nil
-		}
-		colStart := dec.offset
-		offs := make([]uint32, entries)
-		var codes []int32
-		if !dense {
-			codes = make([]int32, entries)
-		}
-		maxCode := int64(-1)
-		sorted := true
-		var prevVal []byte
-		for j := 0; j < entries; j++ {
-			var code int64
-			if dense {
-				code = int64(j)
-			} else {
-				var ierr error
-				code, ierr = dec.i64()
-				if ierr != nil {
-					return partDictCursor{}, false, ierr
-				}
-				if code < 0 || code > math.MaxInt32 {
-					return partDictCursor{}, false, errors.New("typedcolumn: invalid global dictionary translation")
-				}
-				codes[j] = int32(code)
-			}
-			if code > maxCode {
-				maxCode = code
-			}
-			strOff := dec.offset
-			strLenU32, lerr := dec.u32()
-			if lerr != nil {
-				return partDictCursor{}, false, lerr
-			}
-			strLen := int(strLenU32)
-			if strLen < 0 || strLen > len(dec.data)-dec.offset {
-				return partDictCursor{}, false, io.ErrUnexpectedEOF
-			}
-			val := dec.data[dec.offset : dec.offset+strLen]
-			dec.offset += strLen
-			if strOff-colStart > math.MaxUint32 {
-				return partDictCursor{}, false, errors.New("typedcolumn: global dict column offset overflow")
-			}
-			offs[j] = uint32(strOff - colStart)
-			if j > 0 && sorted && bytes.Compare(prevVal, val) >= 0 {
-				sorted = false
-			}
-			prevVal = val
-		}
-		if maxCode >= 0 && maxCode+1 > int64(entries)*4+256 {
-			return partDictCursor{}, false, errQueryReadyGlobalDictSkipSparse
-		}
-		if !dense && maxCode >= 0 {
-			seen := make([]bool, maxCode+1)
-			for _, code := range codes {
-				if seen[code] {
-					return partDictCursor{}, false, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, target)
-				}
-				seen[code] = true
-			}
-		}
-		colEnd := dec.offset
-		var buf []byte
-		if copyOut {
-			buf = make([]byte, colEnd-colStart)
-			copy(buf, dictionaryBytes[colStart:colEnd])
-		} else {
-			buf = dictionaryBytes[colStart:colEnd]
-		}
-		cursor := partDictCursor{
-			buf:      buf,
-			offs:     offs,
-			codes:    codes,
-			remapLen: int(maxCode) + 1,
-		}
-		if dense && !sorted {
-			// Unsorted dense dictionary (e.g. synthetic test fixture): materialize
-			// explicit local codes and sort in place so the loser tree sees sorted order.
-			cursor.codes = make([]int32, entries)
-			for j := 0; j < entries; j++ {
-				cursor.codes[j] = int32(j)
-			}
-			sort.Sort(partDictCursorSorter{c: &cursor})
-		} else if !dense && !sorted {
-			sort.Sort(partDictCursorSorter{c: &cursor})
-		} else if !dense {
-			// Raw encoding may have equal values under distinct codes or non-contiguous codes;
-			// already verified strictly increasing by value above, codes slice stays populated.
-		}
-		return cursor, true, nil
+		return buildPartDictCursorFromDecoder(&dec, dictionaryBytes, entries, dense, target, copyOut, false)
 	}
 	return partDictCursor{}, false, nil
+}
+
+func buildPartDictCursorFromColumnBytes(blockBytes []byte, entries int, dense bool, target string, copyOut bool) (partDictCursor, bool, error) {
+	dec := columnPartImageDecoder{data: blockBytes}
+	return buildPartDictCursorFromDecoder(&dec, blockBytes, entries, dense, target, copyOut, true)
+}
+
+func buildPartDictCursorFromDecoder(dec *columnPartImageDecoder, data []byte, entries int, dense bool, target string, copyOut bool, requireFinish bool) (partDictCursor, bool, error) {
+	if entries == 0 {
+		if requireFinish {
+			if err := dec.finish(); err != nil {
+				return partDictCursor{}, false, err
+			}
+		}
+		return partDictCursor{}, true, nil
+	}
+	colStart := dec.offset
+	offs := make([]uint32, entries)
+	var codes []int32
+	if !dense {
+		codes = make([]int32, entries)
+	}
+	maxCode := int64(-1)
+	sorted := true
+	var prevVal []byte
+	for j := 0; j < entries; j++ {
+		var code int64
+		if dense {
+			code = int64(j)
+		} else {
+			var ierr error
+			code, ierr = dec.i64()
+			if ierr != nil {
+				return partDictCursor{}, false, ierr
+			}
+			if code < 0 || code > math.MaxInt32 {
+				return partDictCursor{}, false, errors.New("typedcolumn: invalid global dictionary translation")
+			}
+			codes[j] = int32(code)
+		}
+		if code > maxCode {
+			maxCode = code
+		}
+		strOff := dec.offset
+		strLenU32, lerr := dec.u32()
+		if lerr != nil {
+			return partDictCursor{}, false, lerr
+		}
+		strLen := int(strLenU32)
+		if strLen < 0 || strLen > len(dec.data)-dec.offset {
+			return partDictCursor{}, false, io.ErrUnexpectedEOF
+		}
+		val := dec.data[dec.offset : dec.offset+strLen]
+		dec.offset += strLen
+		if strOff-colStart > math.MaxUint32 {
+			return partDictCursor{}, false, errors.New("typedcolumn: global dict column offset overflow")
+		}
+		offs[j] = uint32(strOff - colStart)
+		if j > 0 && sorted && bytes.Compare(prevVal, val) >= 0 {
+			sorted = false
+		}
+		prevVal = val
+	}
+	if requireFinish {
+		if err := dec.finish(); err != nil {
+			return partDictCursor{}, false, err
+		}
+	}
+	if maxCode >= 0 && maxCode+1 > int64(entries)*4+256 {
+		return partDictCursor{}, false, errQueryReadyGlobalDictSkipSparse
+	}
+	if !dense && maxCode >= 0 {
+		seen := make([]bool, maxCode+1)
+		for _, code := range codes {
+			if seen[code] {
+				return partDictCursor{}, false, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, target)
+			}
+			seen[code] = true
+		}
+	}
+	colEnd := dec.offset
+	var buf []byte
+	if copyOut {
+		buf = make([]byte, colEnd-colStart)
+		copy(buf, data[colStart:colEnd])
+	} else {
+		buf = data[colStart:colEnd]
+	}
+	cursor := partDictCursor{
+		buf:      buf,
+		offs:     offs,
+		codes:    codes,
+		remapLen: int(maxCode) + 1,
+	}
+	if dense && !sorted {
+		// Unsorted dense dictionary (e.g. synthetic test fixture): materialize
+		// explicit local codes and sort in place so the loser tree sees sorted order.
+		cursor.codes = make([]int32, entries)
+		for j := 0; j < entries; j++ {
+			cursor.codes[j] = int32(j)
+		}
+		sort.Sort(partDictCursorSorter{c: &cursor})
+	} else if !dense && !sorted {
+		sort.Sort(partDictCursorSorter{c: &cursor})
+	} else if !dense {
+		// Raw encoding may have equal values under distinct codes or non-contiguous codes;
+		// already verified strictly increasing by value above, codes slice stays populated.
+	}
+	return cursor, true, nil
 }
 
 func extractPartDictCursorFromImage(img ColumnPartImage, target string, scratch []byte) (partDictCursor, []byte, bool, error) {
