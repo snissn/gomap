@@ -188,8 +188,22 @@ func batchNeedsRevisionEncoding(records []Record, batchSeq uint64) (bool, error)
 }
 
 func allZeroBytes(p []byte) bool {
-	for _, b := range p {
-		if b != 0 {
+	i := 0
+	for ; i+32 <= len(p); i += 32 {
+		if (binary.LittleEndian.Uint64(p[i:]) |
+			binary.LittleEndian.Uint64(p[i+8:]) |
+			binary.LittleEndian.Uint64(p[i+16:]) |
+			binary.LittleEndian.Uint64(p[i+24:])) != 0 {
+			return false
+		}
+	}
+	for ; i+8 <= len(p); i += 8 {
+		if binary.LittleEndian.Uint64(p[i:]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(p); i++ {
+		if p[i] != 0 {
 			return false
 		}
 	}

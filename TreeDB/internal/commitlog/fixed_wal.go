@@ -1176,13 +1176,13 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 		for scanPos < capacity {
 			count := min(int64(fixedWALWitnessSize), capacity-scanPos)
 			probe := mapped[scanPos : scanPos+count]
-			if allZeroBytes(probe) {
+			if probe[0] == 0 && allZeroBytes(probe) {
 				break
 			}
 			if state.relaxedFrontier > 0 && scanPos == state.relaxedFrontier {
 				break
 			}
-			if !validFixedWALWitness(probe, fixedWALExtentMagic, state.identity, scanPos) {
+			if !validFixedWALWitnessPrefix(probe, fixedWALExtentMagic, state.identity, scanPos) {
 				break
 			}
 			start := int64(binary.LittleEndian.Uint64(probe[32:40]))
@@ -1200,10 +1200,6 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 				break
 			}
 			if state.relaxedFrontier > 0 && scanPos < state.relaxedFrontier && end > state.relaxedFrontier {
-				break
-			}
-			padding := mapped[scanPos+fixedWALWitnessSize+length : footerOffset]
-			if !allZeroBytes(padding) {
 				break
 			}
 			if cands == nil {
@@ -1255,6 +1251,11 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 							c := cands[i]
 							probe := mapped[c.pos : c.pos+fixedWALWitnessSize]
 							footerOffset := c.end - fixedWALWitnessSize
+							padding := mapped[c.pos+fixedWALWitnessSize+c.length : footerOffset]
+							if !validFixedWALWitnessBodyCRC(probe) || !allZeroBytes(padding) {
+								results[i] = fixedWALMappedExtentResult{footerMismatch: true}
+								continue
+							}
 							footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
 							copy(localExpected[:], probe)
 							copy(localExpected[:], fixedWALEndMagic[:])
@@ -1435,8 +1436,14 @@ func loadFixedWALMapped(state *fixedWAL, mapped []byte) (_ *fixedWAL, _ []byte, 
 	}
 	return state, nil, nil
 }
+func validFixedWALWitnessPrefix(p []byte, magic [8]byte, identity [16]byte, physical int64) bool {
+	return len(p) == fixedWALWitnessSize && bytes.Equal(p[:8], magic[:]) && bytes.Equal(p[8:24], identity[:]) && binary.LittleEndian.Uint64(p[24:32]) == uint64(physical)
+}
+func validFixedWALWitnessBodyCRC(p []byte) bool {
+	return binary.LittleEndian.Uint32(p[92:96]) == crc.Checksum(p[:92]) && allZeroBytes(p[76:92])
+}
 func validFixedWALWitness(p []byte, magic [8]byte, identity [16]byte, physical int64) bool {
-	return len(p) == fixedWALWitnessSize && bytes.Equal(p[:8], magic[:]) && bytes.Equal(p[8:24], identity[:]) && binary.LittleEndian.Uint64(p[24:32]) == uint64(physical) && binary.LittleEndian.Uint32(p[92:96]) == crc.Checksum(p[:92]) && allZeroBytes(p[76:92])
+	return validFixedWALWitnessPrefix(p, magic, identity, physical) && validFixedWALWitnessBodyCRC(p)
 }
 func validateFixedWALFrames(data []byte) (first, last uint64, err error) {
 	first, last, _, _, err = validateFixedWALFramesWithSummary(data, -1, nil)

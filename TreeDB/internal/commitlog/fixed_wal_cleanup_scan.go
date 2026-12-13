@@ -103,7 +103,7 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 		for n < fixedWALCleanupScanChunkSize && pos < capacity {
 			count := min(int64(fixedWALWitnessSize), capacity-pos)
 			probe := mapped[pos : pos+count]
-			if allZeroBytes(probe) {
+			if probe[0] == 0 && allZeroBytes(probe) {
 				rem := mapped[pos+count : capacity]
 				if len(rem) > 0 && bytes.Count(rem, []byte{0}) != len(rem) {
 					return 0, false, false, nil
@@ -114,7 +114,7 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 			if relaxedFrontier > 0 && pos == relaxedFrontier {
 				return 0, false, false, nil
 			}
-			if !validFixedWALWitness(probe, fixedWALExtentMagic, identity, pos) {
+			if !validFixedWALWitnessPrefix(probe, fixedWALExtentMagic, identity, pos) {
 				return 0, false, false, nil
 			}
 			start := int64(binary.LittleEndian.Uint64(probe[32:40]))
@@ -132,10 +132,6 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 				return 0, false, false, nil
 			}
 			if relaxedFrontier > 0 && pos < relaxedFrontier && end > relaxedFrontier {
-				return 0, false, false, nil
-			}
-			padding := mapped[pos+fixedWALWitnessSize+length : footerOffset]
-			if !allZeroBytes(padding) {
 				return 0, false, false, nil
 			}
 			chunk.cands[n] = fixedWALMappedCandidate{
@@ -157,6 +153,11 @@ func TryScanFixedWALFileLSNs(file *os.File, opts Options, maxWorkers int, emit f
 				c := chunk.cands[i]
 				probe := mapped[c.pos : c.pos+fixedWALWitnessSize]
 				footerOffset := c.end - fixedWALWitnessSize
+				padding := mapped[c.pos+fixedWALWitnessSize+c.length : footerOffset]
+				if !validFixedWALWitnessBodyCRC(probe) || !allZeroBytes(padding) {
+					chunk.results[i] = fixedWALMappedExtentResult{footerMismatch: true}
+					return
+				}
 				footer := mapped[footerOffset : footerOffset+fixedWALWitnessSize]
 				copy(localExpected[:], probe)
 				copy(localExpected[:], fixedWALEndMagic[:])
