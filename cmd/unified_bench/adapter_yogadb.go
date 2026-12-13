@@ -35,7 +35,8 @@ type YogaDBWrapper struct {
 
 func NewYogaDB(dir string) (kvstore.DB, error) {
 	cfg := &yogadb.Config{
-		OmitMemWalFsync: *yogaDBNoSync,
+		OmitMemWalFsync:        *yogaDBNoSync,
+		DisableBackgroundFlush: true,
 	}
 	if *yogaDBCacheMB > 0 {
 		cfg.CacheMB = uint64(*yogaDBCacheMB)
@@ -237,6 +238,19 @@ func (b *YogaDBBatch) Set(key, value []byte) error {
 		return errors.New("yogadb: mixing point writes with DeleteRange in one batch is unsupported")
 	}
 	if err := b.batch.SetBytes(key, value, 0); err != nil {
+		return err
+	}
+	b.pointOps++
+	return nil
+}
+
+// SetView is Set without copying a large value: the batch refers to
+// value until the commit returns (see yogadb Batch.SetBytesView).
+func (b *YogaDBBatch) SetView(key, value []byte) error {
+	if len(b.ranges) > 0 {
+		return errors.New("yogadb: mixing point writes with DeleteRange in one batch is unsupported")
+	}
+	if err := b.batch.SetBytesView(key, value, 0); err != nil {
 		return err
 	}
 	b.pointOps++

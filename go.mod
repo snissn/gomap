@@ -13,14 +13,14 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/cockroachdb/pebble v1.1.5
 	github.com/dgraph-io/badger/v4 v4.8.0
-	github.com/glycerine/yogadb v0.22.2
+	github.com/glycerine/yogadb v0.23.0
 	github.com/hashicorp/go-msgpack/v2 v2.1.2
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.3.1
 	github.com/klauspost/compress v1.20.5
 	github.com/klauspost/cpuid/v2 v2.4.2
 	github.com/mattn/go-sqlite3 v1.14.42
-	github.com/minio/minlz v1.3.3-0.20261207155419-ea216686b5de
+	github.com/minio/minlz v1.3.3
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/parquet-go/parquet-go v0.33.0
 	github.com/pierrec/lz4/v4 v4.1.36-0.20261212211254-8812da3e29e4
