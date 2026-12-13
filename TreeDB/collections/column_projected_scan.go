@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -52,20 +53,21 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 // without materializing a redundant Dict []string slice. Valid is nil when
 // every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
-	Name        string
-	Kind        ProjectedColumnKind
-	Int64s      []int64
-	Float64s    []float64
-	Bools       []bool
-	Strings     []string
-	Bytes       [][]byte
-	Dict        []string
-	DictBytes   [][]byte
-	DictArena   []byte   // contiguous backing bytes for DictBytes when non-nil
-	DictOffsets []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
-	DictCodes   []int64
-	Valid       []bool
-	Missing     []bool // nil when no row in the batch is missing
+	Name         string
+	Kind         ProjectedColumnKind
+	Int64s       []int64
+	Float64s     []float64
+	Bools        []bool
+	Strings      []string
+	Bytes        [][]byte
+	Dict         []string
+	DictBytes    [][]byte
+	DictArena    []byte   // contiguous backing bytes for DictBytes when non-nil
+	DictOffsets  []uint32 // len(DictBytes)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictCodes    []int64
+	DictAllASCII bool // true when every byte in the dictionary values is 7-bit ASCII (< 0x80)
+	Valid        []bool
+	Missing      []bool // nil when no row in the batch is missing
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical
@@ -97,6 +99,12 @@ type ColumnarBatchScanOptions struct {
 	// DictArena/DictOffsets directly can enable this to avoid per-part []string
 	// header writes and GC write barriers.
 	SkipStringDictMaterialization bool
+	// SkipDictBytesMaterialization skips populating ProjectedColumnSlice.DictBytes
+	// ([][]byte) when a uint32 flat dictionary (DictArena + DictOffsets) is
+	// available. Callers that consume DictArena/DictOffsets directly can enable
+	// both SkipStringDictMaterialization and SkipDictBytesMaterialization for
+	// O(1) zero-copy, allocation-free dictionary attachment.
+	SkipDictBytesMaterialization bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -354,6 +362,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 	blockCache := activeColumnBlockCache()
 	allowBlockCache := blockCache != nil && readIntegrity != ColumnAssetReadIntegritySkipChecksums
+	cleanRootDir := ""
+	if view.ColumnAssetRootDir != "" {
+		cleanRootDir = filepath.Clean(view.ColumnAssetRootDir)
+	}
 
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -373,6 +385,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			var docIDs [][]byte
 			var batchScratch typedColumnProjectedBatchScratch
 			batchScratch.skipStringDict = opts.SkipStringDictMaterialization
+			batchScratch.skipDictBytes = opts.SkipDictBytesMaterialization
 			scanDst := make(map[string][]int64, len(resolvedNames))
 			var scanColNames []string
 			batch := ProjectedColumnBatch{
@@ -398,7 +411,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				rawScratch = raw
 
-				partKey, partCacheable := columnBlockPartKeyForRef(view.ColumnAssetRootDir, task.typedRef.Ref)
+				partKey, partCacheable := columnBlockPartKeyForCleanRoot(cleanRootDir, task.typedRef.Ref)
 				cacheable := allowBlockCache && partCacheable
 
 				parsed, err := typedColumnAdapterParseProjectedPartMetadataCached(adapterOpts, view.ColumnAssetRootDir, task.typedRef.Ref, raw, opts.IncludeDocIDs && hasSortKey, cacheable)

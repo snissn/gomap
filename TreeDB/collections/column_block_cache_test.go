@@ -1402,3 +1402,230 @@ func BenchmarkColumnBlockCache_DecodeProjectedBatchHot(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkColumnBlockCache_DecodeProjectedBatchHotFlatDictModes(b *testing.B) {
+	fields := []TypedStorageField{
+		{Name: "day", Path: "day", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "amount", Path: "amount", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "url", Path: "url", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 1024,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"url": {ValuesByCode: true},
+		},
+	}
+	rows := make([]typedColumnAdapterRow, 8192)
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"day":    {Type: ColumnStoreValueInt64, Present: true, Int64: int64(100000 + i)},
+				"amount": {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i * 7)},
+				"url":    {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("https://cdn.example.org/p/%05d", i%2048)},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		b.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	imgOpts := builtPart.imageOptions()
+	imgOpts.PerColumnDictionaryBlocks = true
+	img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, imgOpts)
+	if err != nil {
+		b.Fatalf("BuildColumnPartImage: %v", err)
+	}
+
+	cache := newColumnBlockCache(64 << 20)
+	defer cache.Close()
+	pk := i5BlockCachePartKey("/tmp/decode_hot_flat_bench", "ns", 1, 0)
+	parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, img.Bytes, false)
+	if err != nil {
+		b.Fatalf("parse: %v", err)
+	}
+	if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, cache, pk, true); err != nil {
+		b.Fatalf("decode dicts: %v", err)
+	}
+
+	names := []string{"day", "amount", "url"}
+	scanDst := make(map[string][]int64, len(names))
+	var scanColNames []string
+	var scratch typedColumnProjectedBatchScratch
+	batch := ProjectedColumnBatch{
+		Rows:     parsed.rowCount,
+		Granules: parsed.granuleCount,
+		Columns:  make([]ProjectedColumnSlice, len(names)),
+	}
+	if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, scanDst, &scanColNames, nil, &batch, cache, pk, true, &scratch); err != nil {
+		b.Fatalf("warm decode: %v", err)
+	}
+
+	b.Run("SkipStringDict", func(b *testing.B) {
+		scratch.skipStringDict = true
+		scratch.skipDictBytes = false
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			batch.Rows = parsed.rowCount
+			if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, scanDst, &scanColNames, nil, &batch, cache, pk, true, &scratch); err != nil {
+				b.Fatalf("decode: %v", err)
+			}
+		}
+	})
+
+	b.Run("FlatDictOnly", func(b *testing.B) {
+		scratch.skipStringDict = true
+		scratch.skipDictBytes = true
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			batch.Rows = parsed.rowCount
+			if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, scanDst, &scanColNames, nil, &batch, cache, pk, true, &scratch); err != nil {
+				b.Fatalf("decode: %v", err)
+			}
+			if !batch.Columns[2].DictAllASCII || batch.Columns[2].Dict != nil || batch.Columns[2].DictBytes != nil {
+				b.Fatalf("unexpected flat dict state: allASCII=%v dict=%v dictBytes=%v", batch.Columns[2].DictAllASCII, len(batch.Columns[2].Dict), len(batch.Columns[2].DictBytes))
+			}
+		}
+	})
+}
+
+func TestColumnBlockCache_HashPartPrefixParity(t *testing.T) {
+	for i := uint32(1); i <= 16; i++ {
+		k := columnBlockCompactKey{
+			part: columnBlockCompactPartKey{
+				rootID:           i,
+				namespaceID:      i * 3,
+				fileID:           i * 7,
+				verifiedChecksum: 0xdead0000 | i,
+				offset:           int64(i) * 4096,
+				length:           int64(i) * 8192,
+			},
+			colID:      i * 11,
+			granuleIdx: int32(i - 1),
+			kind:       columnBlockCacheKindGranule,
+			dictMode:   0,
+		}
+		got := hashColumnBlockCompactKeyWithPartPrefix(hashColumnBlockPartPrefix(k.part), k)
+		want := hashColumnBlockCompactKey(k)
+		if got != want {
+			t.Fatalf("i=%d hash mismatch: got=%x want=%x", i, got, want)
+		}
+	}
+}
+
+func TestColumnBlockCache_DictAllASCIIAndFlatOnlyDecode(t *testing.T) {
+	fields := []TypedStorageField{
+		{Name: "id", Path: "id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "ascii_col", Path: "ascii_col", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "utf8_2", Path: "utf8_2", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "utf8_3", Path: "utf8_3", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "utf8_4", Path: "utf8_4", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	adapterOpts := typedColumnAdapterOptions{
+		Fields:         fields,
+		SchemaVersion:  1,
+		RowsPerGranule: 32,
+		DictionaryModes: map[string]typedColumnAdapterDictionaryMode{
+			"ascii_col": {ValuesByCode: true},
+			"utf8_2":    {ValuesByCode: true},
+			"utf8_3":    {ValuesByCode: true},
+			"utf8_4":    {ValuesByCode: true},
+		},
+	}
+	rows := make([]typedColumnAdapterRow, 96)
+	for i := range rows {
+		rows[i] = typedColumnAdapterRow{
+			PrimaryID: int64(i),
+			Values: map[string]columnDeclaredValue{
+				"id":        {Type: ColumnStoreValueInt64, Present: true, Int64: int64(i)},
+				"ascii_col": {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("https://example.org/item/%03d", i%16)},
+				"utf8_2":    {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("café-%02d", i%8)},
+				"utf8_3":    {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("日本語-%02d", i%8)},
+				"utf8_4":    {Type: ColumnStoreValueString, Present: true, String: fmt.Sprintf("rocket-🚀-%02d", i%8)},
+			},
+		}
+	}
+	builtPart, err := buildTypedColumnAdapterPart(adapterOpts, rows)
+	if err != nil {
+		t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+	}
+	names := []string{"id", "ascii_col", "utf8_2", "utf8_3", "utf8_4"}
+	wantASCII := []bool{false, true, false, false, false}
+
+	for _, perCol := range []bool{false, true} {
+		imgOpts := builtPart.imageOptions()
+		imgOpts.PerColumnDictionaryBlocks = perCol
+		img, err := typedcolumn.BuildColumnPartImage(builtPart.Part, imgOpts)
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(perCol=%v): %v", perCol, err)
+		}
+
+		for _, useCache := range []bool{false, true} {
+			cache := newColumnBlockCache(16 << 20)
+			defer cache.Close()
+			pk := i5BlockCachePartKey("/tmp/all_ascii_test", "ns", 1, 0)
+
+			// Pass 0: cache miss (or uncached), Pass 1: cache hit (when useCache=true).
+			for pass := 0; pass < 2; pass++ {
+				for _, mode := range []struct {
+					name          string
+					skipStr       bool
+					skipDictBytes bool
+				}{
+					{name: "full", skipStr: false, skipDictBytes: false},
+					{name: "skip_str", skipStr: true, skipDictBytes: false},
+					{name: "skip_bytes", skipStr: false, skipDictBytes: true},
+					{name: "flat_only", skipStr: true, skipDictBytes: true},
+				} {
+					parsed, err := typedColumnAdapterParseProjectedPartMetadata(adapterOpts, img.Bytes, false)
+					if err != nil {
+						t.Fatalf("parse: %v", err)
+					}
+					if err := typedColumnAdapterDecodeProjectedPartDictionariesCached(&parsed, adapterOpts, cache, pk, useCache); err != nil {
+						t.Fatalf("decode dicts: %v", err)
+					}
+					var scratch typedColumnProjectedBatchScratch
+					scratch.skipStringDict = mode.skipStr
+					scratch.skipDictBytes = mode.skipDictBytes
+					scanDst := make(map[string][]int64, len(names))
+					var scanColNames []string
+					batch := ProjectedColumnBatch{
+						Rows:     parsed.rowCount,
+						Granules: parsed.granuleCount,
+						Columns:  make([]ProjectedColumnSlice, len(names)),
+					}
+					if _, _, err := typedColumnAdapterDecodeProjectedBatchWithCache(parsed.part, names, fields, scanDst, &scanColNames, nil, &batch, cache, pk, useCache, &scratch); err != nil {
+						t.Fatalf("decode batch (perCol=%v cache=%v pass=%d mode=%s): %v", perCol, useCache, pass, mode.name, err)
+					}
+					for ci := 1; ci < len(names); ci++ {
+						col := batch.Columns[ci]
+						if col.DictAllASCII != wantASCII[ci] {
+							t.Fatalf("perCol=%v cache=%v pass=%d mode=%s col=%s: DictAllASCII=%v want %v",
+								perCol, useCache, pass, mode.name, names[ci], col.DictAllASCII, wantASCII[ci])
+						}
+						if len(col.DictOffsets) < 2 || len(col.DictArena) == 0 {
+							t.Fatalf("perCol=%v cache=%v pass=%d mode=%s col=%s: expected flat DictArena+DictOffsets",
+								perCol, useCache, pass, mode.name, names[ci])
+						}
+						if mode.skipStr && col.Dict != nil {
+							t.Fatalf("mode=%s col=%s: expected Dict nil", mode.name, names[ci])
+						}
+						if !mode.skipStr && len(col.Dict) != len(col.DictOffsets)-1 {
+							t.Fatalf("mode=%s col=%s: Dict len=%d want %d", mode.name, names[ci], len(col.Dict), len(col.DictOffsets)-1)
+						}
+						if mode.skipDictBytes && col.DictBytes != nil {
+							t.Fatalf("mode=%s col=%s: expected DictBytes nil", mode.name, names[ci])
+						}
+						if !mode.skipDictBytes && len(col.DictBytes) != len(col.DictOffsets)-1 {
+							t.Fatalf("mode=%s col=%s: DictBytes len=%d want %d", mode.name, names[ci], len(col.DictBytes), len(col.DictOffsets)-1)
+						}
+					}
+				}
+			}
+		}
+	}
+}
