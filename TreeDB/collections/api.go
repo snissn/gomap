@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"runtime"
 	"runtime/pprof"
 	"slices"
@@ -20333,10 +20334,11 @@ func waitBeforeCollectionMutationRetry(attempt int) {
 		return
 	}
 	shift := attempt - 4
-	if shift > 6 {
-		shift = 6
+	if shift > 7 {
+		shift = 7
 	}
-	time.Sleep(time.Duration(1<<shift) * time.Microsecond)
+	maxUs := int64(1) << shift
+	time.Sleep(time.Duration(1+rand.Int64N(maxUs)) * time.Microsecond)
 }
 
 func collectionMutationRetryExhausted(err error) error {

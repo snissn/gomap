@@ -1934,10 +1934,19 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 			updateItems[i] = UpdateBatchItem{
 				DocumentID: it.id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					if !incarnationMatch || !bytes.Equal(current, it.expectedOld) {
+					if !incarnationMatch {
 						return nil, false, errNativeCoalescedPreconditionChanged
 					}
-					return it.stagedNew, true, nil
+					if bytes.Equal(current, it.expectedOld) {
+						return it.stagedNew, true, nil
+					}
+					if it.changeOp == ChangeOpReplace && len(it.replaceDoc) > 0 {
+						if bytes.Equal(current, it.replaceDoc) {
+							return current, false, nil
+						}
+						return it.replaceDoc, true, nil
+					}
+					return nil, false, errNativeCoalescedPreconditionChanged
 				},
 			}
 		}
@@ -1992,10 +2001,19 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 				singleItem := [...]UpdateBatchItem{{
 					DocumentID: it.id,
 					Update: func(current []byte) ([]byte, bool, error) {
-						if !incarnationMatch || !bytes.Equal(current, it.expectedOld) {
+						if !incarnationMatch {
 							return nil, false, errNativeCoalescedPreconditionChanged
 						}
-						return it.stagedNew, true, nil
+						if bytes.Equal(current, it.expectedOld) {
+							return it.stagedNew, true, nil
+						}
+						if it.changeOp == ChangeOpReplace && len(it.replaceDoc) > 0 {
+							if bytes.Equal(current, it.replaceDoc) {
+								return current, false, nil
+							}
+							return it.replaceDoc, true, nil
+						}
+						return nil, false, errNativeCoalescedPreconditionChanged
 					},
 				}}
 				ires, _, ierr := it.col.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(itx, singleItem[:], updateBatchModeAny, nil, nil, nil, nil, it.changeOp, it.replaceDoc, nil)
