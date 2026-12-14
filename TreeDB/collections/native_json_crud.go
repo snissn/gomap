@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 
@@ -1934,19 +1935,10 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 			updateItems[i] = UpdateBatchItem{
 				DocumentID: it.id,
 				Update: func(current []byte) ([]byte, bool, error) {
-					if !incarnationMatch {
+					if !incarnationMatch || !bytes.Equal(current, it.expectedOld) {
 						return nil, false, errNativeCoalescedPreconditionChanged
 					}
-					if bytes.Equal(current, it.expectedOld) {
-						return it.stagedNew, true, nil
-					}
-					if it.changeOp == ChangeOpReplace && len(it.replaceDoc) > 0 {
-						if bytes.Equal(current, it.replaceDoc) {
-							return current, false, nil
-						}
-						return it.replaceDoc, true, nil
-					}
-					return nil, false, errNativeCoalescedPreconditionChanged
+					return it.stagedNew, true, nil
 				},
 			}
 		}
@@ -2001,19 +1993,10 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 				singleItem := [...]UpdateBatchItem{{
 					DocumentID: it.id,
 					Update: func(current []byte) ([]byte, bool, error) {
-						if !incarnationMatch {
+						if !incarnationMatch || !bytes.Equal(current, it.expectedOld) {
 							return nil, false, errNativeCoalescedPreconditionChanged
 						}
-						if bytes.Equal(current, it.expectedOld) {
-							return it.stagedNew, true, nil
-						}
-						if it.changeOp == ChangeOpReplace && len(it.replaceDoc) > 0 {
-							if bytes.Equal(current, it.replaceDoc) {
-								return current, false, nil
-							}
-							return it.replaceDoc, true, nil
-						}
-						return nil, false, errNativeCoalescedPreconditionChanged
+						return it.stagedNew, true, nil
 					},
 				}}
 				ires, _, ierr := it.col.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(itx, singleItem[:], updateBatchModeAny, nil, nil, nil, nil, it.changeOp, it.replaceDoc, nil)
@@ -2038,31 +2021,84 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 	}
 }
 
+type nativeSingleRetryStripe struct {
+	mu      sync.Mutex
+	waiters atomic.Int32
+}
+
+func nativeRetryKeyStripe(id []byte) uint32 {
+	var h uint32 = 2166136261
+	for _, b := range id {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return h & 63
+}
+
 func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	var lastErr error
+	retryGateThreshold := 2
+	if changeOp == ChangeOpReplace && !c.RLSEnabled() {
+		retryGateThreshold = 1
+	}
+	var retryStripe *nativeSingleRetryStripe
+	if c != nil && c.nativeJSON != nil && c.nativeJSON.db != nil {
+		if coord := collectionSchemaCoordinatorForDBCollection(c.nativeJSON.db, c.name); coord != nil {
+			retryStripe = &coord.nativeSingleRetryKeyMu[nativeRetryKeyStripe(id)]
+		}
+	}
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		items := [...]UpdateBatchItem{{DocumentID: id, Update: update}}
-		var results []UpdateBatchResult
-		var err error
-		if changeOp == ChangeOpReplace {
-			if c.manager.isClosing() {
-				return false, false, backenddb.ErrClosed
-			}
-			lockVector, _, lockErr := c.prepareNativeProducerMutationLock()
-			if lockErr != nil {
-				err = lockErr
-			} else {
-				tx, txErr := c.nativeJSON.beginPreparedPooled(c.name)
-				if txErr != nil {
-					lockVector.unlock()
-					err = txErr
-				} else {
-					results, _, err = c.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx, items[:], updateBatchModeAny, nil, nil, nil, nil, changeOp, replaceDoc, nil)
-					lockVector.unlock()
+		var (
+			results []UpdateBatchResult
+			err     error
+			closed  bool
+		)
+		func() {
+			if retryStripe != nil && !durabilitycut.Enabled() {
+				retrying := attempt >= retryGateThreshold
+				if retrying {
+					retryStripe.waiters.Add(1)
+					defer retryStripe.waiters.Add(-1)
+				}
+				if retrying || retryStripe.waiters.Load() > 0 {
+					retryStripe.mu.Lock()
+					defer retryStripe.mu.Unlock()
+					// Wait for any in-flight change-stream durable commit to
+					// publish its new cut before capturing a fresh snapshot so
+					// retrying hot-key writers don't spin against an active fsync.
+					if c.manager != nil && c.manager.changeStreamEnabled() {
+						if commitMu := c.manager.changeStreamCommitLock(); commitMu != nil {
+							commitMu.Lock()
+							commitMu.Unlock()
+						}
+					}
 				}
 			}
-		} else {
-			results, err = c.nativeUpdateBatch(items[:])
+			items := [...]UpdateBatchItem{{DocumentID: id, Update: update}}
+			if changeOp == ChangeOpReplace {
+				if c.manager.isClosing() {
+					closed = true
+					return
+				}
+				lockVector, _, lockErr := c.prepareNativeProducerMutationLock()
+				if lockErr != nil {
+					err = lockErr
+				} else {
+					tx, txErr := c.nativeJSON.beginPreparedPooled(c.name)
+					if txErr != nil {
+						lockVector.unlock()
+						err = txErr
+					} else {
+						results, _, err = c.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx, items[:], updateBatchModeAny, nil, nil, nil, nil, changeOp, replaceDoc, nil)
+						lockVector.unlock()
+					}
+				}
+			} else {
+				results, err = c.nativeUpdateBatch(items[:])
+			}
+		}()
+		if closed {
+			return false, false, backenddb.ErrClosed
 		}
 		if nativeSingleMutationRetryable(err) {
 			lastErr = err
