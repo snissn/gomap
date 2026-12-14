@@ -25881,9 +25881,11 @@ planned:
 		// a prior rewrite/GC cycle.
 		return
 	}
-	if !explicitGC && !opts.bypassQuiet && !quiet && !hardRetainedPressure && !forceObservedSourceGC {
-		db.vlogGenerationMaintenanceSkipQuiet.Add(1)
-		return
+	if !explicitGC && !opts.bypassQuiet && !hardRetainedPressure && !forceObservedSourceGC {
+		if !db.foregroundActivityQuietFor(time.Now(), vlogGenerationMaintenanceQuietWindow, vlogForegroundReadQuietWindow) {
+			db.vlogGenerationMaintenanceSkipQuiet.Add(1)
+			return
+		}
 	}
 	if envBool(envDisableVlogGenerationGC) {
 		db.debugVlogMaintf(
@@ -26001,9 +26003,9 @@ planned:
 		defer cancel()
 		leafProgress := false
 		if runLeafGC {
-			leafGCPreStateVersion := uint64(0)
+			leafGCPreStateVersion, leafGCPrePinnedCount := uint64(0), uint64(0)
 			if isAutomaticPeriodic {
-				leafGCPreStateVersion = db.leafGenerationGCStateVersion()
+				leafGCPreStateVersion, leafGCPrePinnedCount = db.leafGenerationGCPrePassState()
 			}
 			leafStats, leafAttempted, err := db.runVlogGenerationLeafGC(ctx)
 			gcAttempted = leafAttempted
@@ -26014,7 +26016,7 @@ planned:
 			}
 			leafProgress = leafStats.GenerationsDeleted > 0 || leafStats.ManifestRevisionsDeleted > 0 || leafStats.FilesDeleted > 0
 			if isAutomaticPeriodic {
-				db.recordAutomaticPeriodicLeafGCOutcome(leafGCPreStateVersion, leafProgress, err)
+				db.recordAutomaticPeriodicLeafGCOutcome(leafGCPreStateVersion, leafGCPrePinnedCount, leafProgress, err)
 			}
 			if err != nil {
 				return fmt.Errorf("generational leaf gc: %w", err)
