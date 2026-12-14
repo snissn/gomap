@@ -20,7 +20,7 @@ import (
 
 const (
 	mongoFilterWriteMaxAttempts    = 4
-	mongoFilterUpdateManyChunkSize = 16384
+	mongoFilterUpdateManyChunkSize = 32768
 )
 
 // mongoFilterUpdateManyChunkHook is an optional test-only observer/injector
@@ -30,8 +30,9 @@ const (
 var mongoFilterUpdateManyChunkHook func(chunkLen int, bsonSetBatch bool) error
 
 type mongoFilterUpdateManyBatchScratch struct {
-	state      mongoFilterUpdateManyState
-	chunkItems []collections.UpdateBatchItem
+	state        mongoFilterUpdateManyState
+	chunkItems   []collections.UpdateBatchItem
+	bsonSetItems []collections.BSONSetUpdateBatchItem
 }
 
 var mongoFilterUpdateManyScratchPool = sync.Pool{
@@ -58,7 +59,13 @@ func (sc *mongoFilterUpdateManyBatchScratch) ensureCap(n int) {
 	}
 }
 
-func (sc *mongoFilterUpdateManyBatchScratch) resetForPool(used int) {
+func (sc *mongoFilterUpdateManyBatchScratch) ensureBSONSetCap(n int) {
+	if len(sc.bsonSetItems) < n {
+		sc.bsonSetItems = make([]collections.BSONSetUpdateBatchItem, n)
+	}
+}
+
+func (sc *mongoFilterUpdateManyBatchScratch) resetForPool(used, usedBSONSet int) {
 	sc.state.col = nil
 	sc.state.materializer = nil
 	sc.state.update = mongoUpdateItem{}
@@ -67,6 +74,9 @@ func (sc *mongoFilterUpdateManyBatchScratch) resetForPool(used int) {
 	sc.state.chunk = nil
 	for i := 0; i < used && i < len(sc.chunkItems); i++ {
 		sc.chunkItems[i].DocumentID = nil
+	}
+	for i := 0; i < usedBSONSet && i < len(sc.bsonSetItems); i++ {
+		sc.bsonSetItems[i] = collections.BSONSetUpdateBatchItem{}
 	}
 }
 
@@ -431,7 +441,12 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 			return bytes.Clone(id)
 		}
 		if cap(keySlab)-len(keySlab) < n {
-			slabCap := 4096
+			slabCap := cap(keySlab) * 2
+			if slabCap < 4096 {
+				slabCap = 4096
+			} else if slabCap > 65536 {
+				slabCap = 65536
+			}
 			if n > slabCap {
 				slabCap = n
 			}
@@ -937,12 +952,56 @@ func isUnconditionalFindPlan(plan findPlan) bool {
 
 func mongoFilterUpdateManyCanUseBSONSetBatch(format collections.DocumentFormat, update mongoUpdateItem) bool {
 	return format == collections.DocumentFormatBSON &&
-		isUnconditionalFindPlan(update.plan) &&
 		len(update.elemMatchPreds) == 0 &&
 		update.pureSet &&
 		update.bsonSetFieldsOK &&
 		len(update.bsonSetFields) > 0 &&
 		!mongoUpdateItemNeedsNestingValidation(update)
+}
+
+func bsonTypeSupportsExactByteEquality(t bson.Type) bool {
+	switch t {
+	case bson.TypeInt32, bson.TypeInt64, bson.TypeString, bson.TypeBoolean,
+		bson.TypeObjectID, bson.TypeDateTime, bson.TypeTimestamp:
+		return true
+	default:
+		return false
+	}
+}
+
+func buildMongoFilterBSONMatchFunc(plan findPlan) func([]byte) (bool, error) {
+	if isUnconditionalFindPlan(plan) {
+		return nil
+	}
+	if len(plan.predicates) == 1 && len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
+		pred := plan.predicates[0]
+		if !pred.negate && pred.op == findPredicateEq && len(pred.values) == 1 &&
+			pred.field != "" && strings.IndexByte(pred.field, '.') < 0 &&
+			bsonTypeSupportsExactByteEquality(pred.values[0].Type) {
+			field := pred.field
+			targetType := pred.values[0].Type
+			targetValue := pred.values[0].Value
+			return func(stored []byte) (bool, error) {
+				if err := validateStoredBSONFrame(stored); err != nil {
+					return false, err
+				}
+				val, ok := lookupTopLevelRawValue(bson.Raw(stored), field)
+				if !ok {
+					return false, nil
+				}
+				if val.Type == targetType {
+					return bytes.Equal(val.Value, targetValue), nil
+				}
+				return documentMatchesPlan(wire.Document(stored), plan)
+			}
+		}
+	}
+	return func(stored []byte) (bool, error) {
+		if err := validateStoredBSONFrame(stored); err != nil {
+			return false, err
+		}
+		return documentMatchesPlan(wire.Document(stored), plan)
+	}
 }
 
 func buildRawBSONSetIncPlan(update mongoUpdateItem) (rawBSONSetIncPlan, bool) {
@@ -1476,13 +1535,27 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	if s.filterWriteSelectedHook != nil {
 		s.filterWriteSelectedHook()
 	}
-	materializer, err := storedDocumentMaterializerForCollection(col)
-	if err != nil {
-		return 0, 0, false, err
+	var (
+		materializer     *collections.StoredDocumentJSONMaterializer
+		materializerInit bool
+	)
+	ensureMaterializer := func() error {
+		if materializerInit {
+			return nil
+		}
+		var matErr error
+		materializer, matErr = storedDocumentMaterializerForCollection(col)
+		if matErr != nil {
+			return matErr
+		}
+		materializerInit = true
+		return nil
 	}
-	if materializer != nil {
-		defer func() { _ = materializer.Close() }()
-	}
+	defer func() {
+		if materializer != nil {
+			_ = materializer.Close()
+		}
+	}()
 
 	var fastPlan rawBSONSetIncPlan
 	hasFastPlan := false
@@ -1492,14 +1565,15 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	chunkCap := min(len(keys), mongoFilterUpdateManyChunkSize)
 	scratch := mongoFilterUpdateManyScratchPool.Get().(*mongoFilterUpdateManyBatchScratch)
 	usedChunkItems := 0
+	usedBSONSetItems := 0
 	defer func() {
-		scratch.resetForPool(usedChunkItems)
+		scratch.resetForPool(usedChunkItems, usedBSONSetItems)
 		mongoFilterUpdateManyScratchPool.Put(scratch)
 	}()
 	state := &scratch.state
 	state.col = col
 	state.format = format
-	state.materializer = materializer
+	state.materializer = nil
 	state.update = update
 	state.unconditional = isUnconditionalFindPlan(update.plan)
 	state.fastPlan = fastPlan
@@ -1507,6 +1581,10 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 
 	var matched, modified int32
 	runSequentialChunk := func(chunk [][]byte) error {
+		if matErr := ensureMaterializer(); matErr != nil {
+			return matErr
+		}
+		state.materializer = materializer
 		for _, key := range chunk {
 			if deadlineErr := update.budget.checkDeadline(); deadlineErr != nil {
 				return deadlineErr
@@ -1535,70 +1613,83 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 	}
 
 	if mongoFilterUpdateManyCanUseBSONSetBatch(format, update) {
-		bsonSetItems := make([]collections.BSONSetUpdateBatchItem, chunkCap)
-		for offset := 0; offset < len(keys); {
-			if err := update.budget.checkDeadline(); err != nil {
-				return matched, modified, false, err
-			}
-			n := min(chunkSize, len(keys)-offset)
-			chunk := keys[offset : offset+n]
-			for i, key := range chunk {
-				bsonSetItems[i] = collections.BSONSetUpdateBatchItem{
-					DocumentID: key,
-					Fields:     update.bsonSetFields,
+		if bsonSetSpec, specErr := collections.PrepareBSONSetUpdateSpec(update.bsonSetFields); specErr == nil {
+			matchFn := buildMongoFilterBSONMatchFunc(update.plan)
+			scratch.ensureBSONSetCap(chunkCap)
+			bsonSetItems := scratch.bsonSetItems
+			for offset := 0; offset < len(keys); {
+				if err := update.budget.checkDeadline(); err != nil {
+					return matched, modified, false, err
 				}
-			}
-			var (
-				results  []collections.UpdateBatchResult
-				batched  bool
-				batchErr error
-			)
-			if mongoFilterUpdateManyChunkHook != nil {
-				batchErr = mongoFilterUpdateManyChunkHook(n, true)
-			}
-			if batchErr == nil {
-				results, batched, batchErr = col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(bsonSetItems[:n])
-			}
-			if !batched && batchErr == nil {
-				if seqErr := runSequentialChunk(chunk); seqErr != nil {
-					return matched, modified, false, seqErr
+				n := min(chunkSize, len(keys)-offset)
+				chunk := keys[offset : offset+n]
+				if n > usedBSONSetItems {
+					usedBSONSetItems = n
 				}
-				offset += n
-				continue
-			}
-			if batchErr != nil {
-				journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
-				preCommit := !journalCompleted && !errors.Is(batchErr, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(batchErr)
-				if n > 1 && preCommit && errors.Is(batchErr, memtable.ErrCOWCapacity) {
-					// COW memory budget rejected this chunk size pre-commit.
-					// Halve the active chunk size and retry from the same
-					// offset so large batches adapt cleanly without dropping
-					// straight to 1-doc-per-fsync sequential fallback.
-					chunkSize = max(n/2, 1)
-					continue
+				for i, key := range chunk {
+					bsonSetItems[i] = collections.BSONSetUpdateBatchItem{
+						DocumentID: key,
+						Fields:     update.bsonSetFields,
+						Spec:       bsonSetSpec,
+						Match:      matchFn,
+					}
 				}
-				if n > 1 && preCommit {
+				var (
+					results  []collections.UpdateBatchResult
+					batched  bool
+					batchErr error
+				)
+				if mongoFilterUpdateManyChunkHook != nil {
+					batchErr = mongoFilterUpdateManyChunkHook(n, true)
+				}
+				if batchErr == nil {
+					results, batched, batchErr = col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(bsonSetItems[:n])
+				}
+				if !batched && batchErr == nil {
 					if seqErr := runSequentialChunk(chunk); seqErr != nil {
 						return matched, modified, false, seqErr
 					}
 					offset += n
 					continue
 				}
-				return matched, modified, false, batchErr
-			}
-			for _, res := range results {
-				if res.Matched {
-					matched++
+				if batchErr != nil {
+					journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
+					preCommit := !journalCompleted && !errors.Is(batchErr, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(batchErr)
+					if n > 1 && preCommit && errors.Is(batchErr, memtable.ErrCOWCapacity) {
+						// COW memory budget rejected this chunk size pre-commit.
+						// Halve the active chunk size and retry from the same
+						// offset so large batches adapt cleanly without dropping
+						// straight to 1-doc-per-fsync sequential fallback.
+						chunkSize = max(n/2, 1)
+						continue
+					}
+					if n > 1 && preCommit {
+						if seqErr := runSequentialChunk(chunk); seqErr != nil {
+							return matched, modified, false, seqErr
+						}
+						offset += n
+						continue
+					}
+					return matched, modified, false, batchErr
 				}
-				if res.Modified {
-					modified++
+				for _, res := range results {
+					if res.Matched {
+						matched++
+					}
+					if res.Modified {
+						modified++
+					}
 				}
+				offset += n
 			}
-			offset += n
+			return matched, modified, false, nil
 		}
-		return matched, modified, false, nil
 	}
 
+	if err := ensureMaterializer(); err != nil {
+		return matched, modified, false, err
+	}
+	state.materializer = materializer
 	scratch.ensureCap(chunkCap)
 	chunkItems := scratch.chunkItems
 	for offset := 0; offset < len(keys); {

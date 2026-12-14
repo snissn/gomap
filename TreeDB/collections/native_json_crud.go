@@ -111,6 +111,8 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 	}
 	primaryOnlyBSONSet := bsonItems != nil &&
 		nativeBSONSetMeta(&g.probe.meta) &&
+		g.probe.meta.Options.ColumnSidecars == nil &&
+		g.probe.meta.Options.RowSchema == nil &&
 		len(g.probe.meta.TextIndexes) == 0 &&
 		len(g.probe.meta.VectorIndexes) == 0 &&
 		g.typed == nil &&
@@ -122,11 +124,12 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		if len(bsonItems) == 0 {
 			return nil, true, nil
 		}
-		skipOpeningClone = len(bsonItems) > 1 && len(g.probe.meta.Indexes) == 0 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
+		skipOpeningClone = len(bsonItems) > 1 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
 		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDstWithOptions("", bsonItems, resultDst, skipOpeningClone)
 	} else {
+		var bsonMatchUnmatched []bool
 		if bsonItems != nil {
-			items, err = tx.prepareNativeBSONSetItems(c.name, bsonItems)
+			items, bsonMatchUnmatched, err = tx.prepareNativeBSONSetItemsWithMatch(c.name, bsonItems)
 			if err != nil {
 				return nil, false, err
 			}
@@ -149,6 +152,13 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 			return make([]UpdateBatchResult, count), false, nil
 		}
 		results, err = tx.UpdateBatch(items)
+		if err == nil && len(bsonMatchUnmatched) != 0 {
+			for i, skip := range bsonMatchUnmatched {
+				if skip && i < len(results) {
+					results[i].Matched = false
+				}
+			}
+		}
 	}
 	if err != nil {
 		return nil, false, err
@@ -776,8 +786,18 @@ func bsonSetFieldsMayTouchAnyIndexPtr(meta *CollectionMeta, items []BSONSetUpdat
 	if !nativeBSONSetMeta(meta) || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
 		return true
 	}
-	for _, item := range items {
-		for _, field := range item.effectiveFields() {
+	var (
+		prevFieldsPtr *BSONSetField
+		prevFieldsLen int
+		hasPrevFields bool
+	)
+	for i := range items {
+		fields := items[i].effectiveFields()
+		fieldsPtr := unsafe.SliceData(fields)
+		if hasPrevFields && len(fields) == prevFieldsLen && fieldsPtr == prevFieldsPtr {
+			continue
+		}
+		for _, field := range fields {
 			if field.Key == "" {
 				return true
 			}
@@ -802,6 +822,9 @@ func bsonSetFieldsMayTouchAnyIndexPtr(meta *CollectionMeta, items []BSONSetUpdat
 				}
 			}
 		}
+		prevFieldsPtr = fieldsPtr
+		prevFieldsLen = len(fields)
+		hasPrevFields = true
 	}
 	return false
 }

@@ -212,45 +212,70 @@ func nativeBSONSetMeta(meta *CollectionMeta) bool {
 // transformer runs before Commit and no callback/spec enters an immutable cut
 // or canonical frame. Its output backing is admitted before allocation.
 func (t *NativeJSONTxn) prepareNativeBSONSetItems(name string, input []BSONSetUpdateBatchItem) ([]UpdateBatchItem, error) {
+	items, _, err := t.prepareNativeBSONSetItemsWithMatch(name, input)
+	return items, err
+}
+
+func (t *NativeJSONTxn) prepareNativeBSONSetItemsWithMatch(name string, input []BSONSetUpdateBatchItem) ([]UpdateBatchItem, []bool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	g := t.binding(name)
 	if t.core == nil {
-		return nil, backenddb.ErrClosed
+		return nil, nil, backenddb.ErrClosed
 	}
 	if g == nil || !nativeBSONSetMeta(&g.probe.meta) {
-		return nil, errBSONSetRequiresBSONFormat
+		return nil, nil, errBSONSetRequiresBSONFormat
 	}
 	if err := t.admitRowControls(g, len(input)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// newBSONSetUpdate's large-field map uses the same conservative map-entry
 	// backing reserve as maintained semantic construction. Include both used-bit
 	// arrays (same-shape probe and fallback), specs and callback environments.
 	controls, err := nativeTypedCheckedMul(uint64(len(input)), 2*preparedSemanticStreamMapEntryReserveBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	hasMatch := false
 	for _, item := range input {
+		if item.Match != nil {
+			hasMatch = true
+		}
 		n, err := nativeTypedCheckedMul(uint64(item.fieldCount()), uint64(unsafe.Sizeof(BSONSetField{}))+preparedSemanticStreamMapEntryReserveBytes+2)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err = nativeTypedCheckedAdd(&controls, n); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if err := t.admitStage(g, memtable.COWAllocationCharge(controls)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	specs, err := prepareBSONSetUpdateBatchItems(input)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var unmatched []bool
+	if hasMatch {
+		unmatched = make([]bool, len(input))
 	}
 	items := make([]UpdateBatchItem, len(input))
 	for i := range specs {
+		idx := i
 		spec := specs[i].bsonSet
+		matchFn := specs[i].bsonSetMatch
 		items[i] = UpdateBatchItem{DocumentID: specs[i].DocumentID, Update: func(current []byte) ([]byte, bool, error) {
+			if matchFn != nil {
+				ok, matchErr := callBSONSetMatchCallback(matchFn, current)
+				if matchErr != nil {
+					return nil, false, matchErr
+				}
+				if !ok {
+					unmatched[idx] = true
+					return nil, false, nil
+				}
+			}
 			// An upper bound for the unchanged original image plus every assigned
 			// element permits one exact destination allocation: appendReplacement can
 			// use the same-shape or growing-image algorithm without growing backing.
@@ -272,17 +297,22 @@ func (t *NativeJSONTxn) prepareNativeBSONSetItems(name string, input []BSONSetUp
 			return replacement, changed, err
 		}}
 	}
-	return items, nil
+	return items, unmatched, nil
 }
 
 func (t *NativeJSONTxn) stageNativeCommandWALBSONSet(name string, items []BSONSetUpdateBatchItem) (result NativeCommandWALApplyResult, docs []commitlog.CollectionDocument, err error) {
-	updates, err := t.prepareNativeBSONSetItems(name, items)
+	updates, unmatched, err := t.prepareNativeBSONSetItemsWithMatch(name, items)
 	if err != nil {
 		return result, nil, err
 	}
 	results, err := t.UpdateBatchInto(name, updates)
 	if err != nil {
 		return result, nil, err
+	}
+	for i, skip := range unmatched {
+		if skip && i < len(results) {
+			results[i].Matched = false
+		}
 	}
 	g := t.binding(name)
 	// prepareNativeBSONSetItems admitted the same per-row control inventory.
