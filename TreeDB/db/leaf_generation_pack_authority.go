@@ -348,6 +348,15 @@ func (authority *leafGenerationPackPromotionAuthority) createDirectDestinationSe
 		authority.metadataCharge -= totalCharge
 		return nil, rootpublication.StableIdentity{}, closeErr
 	}
+	if syncErr := leafGenerationPackAuthoritySyncDirectory(authority.destinationParent); syncErr != nil {
+		_ = rootpublication.RemoveStableChildFile(authority.destinationParent, intentName)
+		if authority.db != nil && authority.db.valueLogManager != nil {
+			authority.db.valueLogManager.UnhideUnpublishedSegment(fileID)
+		}
+		authority.metadata.RemovePending(totalCharge)
+		authority.metadataCharge -= totalCharge
+		return nil, rootpublication.StableIdentity{}, syncErr
+	}
 	handle, err := rootpublication.OpenStableChildFile(authority.destinationParent, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		_ = rootpublication.RemoveStableChildFile(authority.destinationParent, intentName)
@@ -1016,7 +1025,7 @@ func (authority *leafGenerationPackPromotionAuthority) releaseCaptured() error {
 
 var leafGenerationPackAuthorityCloseFile = func(file *os.File) error { return file.Close() }
 var leafGenerationPackAuthoritySyncFile = rootpublication.SyncStableFile
-var leafGenerationPackAuthoritySyncDirectory = func(file *os.File) error { return file.Sync() }
+var leafGenerationPackAuthoritySyncDirectory = rootpublication.SyncStableFile
 
 func (authority *leafGenerationPackPromotionAuthority) unhideDirectDestinationSegments() {
 	if authority == nil || authority.db == nil || authority.db.valueLogManager == nil {

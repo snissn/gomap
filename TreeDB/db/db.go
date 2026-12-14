@@ -3472,7 +3472,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if opts.CommandWAL || (gen.primary != nil && gen.primary.CapsuleFormatV6()) {
 		if opts.IndexOuterLeavesInValueLog {
 			manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
-			if err == nil && !selectedExact {
+			if err == nil && selectedExact {
+				err = cleanupLeafGenerationPackDirectIntentMarkers(layout.leafVLogDir, manifest)
+			} else if err == nil && !selectedExact {
 				manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, false, db.leafGenerationManifestStore, db.valueLogManager)
 			}
 			if err != nil {
@@ -3685,7 +3687,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	}
 	if opts.IndexOuterLeavesInValueLog {
 		manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
-		if err == nil && !selectedExact {
+		if err == nil && selectedExact {
+			err = cleanupLeafGenerationPackDirectIntentMarkers(layout.leafVLogDir, manifest)
+		} else if err == nil && !selectedExact {
 			manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, false, db.leafGenerationManifestStore, db.valueLogManager)
 		}
 		if err != nil {

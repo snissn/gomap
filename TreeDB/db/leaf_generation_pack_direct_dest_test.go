@@ -536,4 +536,74 @@ func TestLeafGenerationPackDirectDestination_PublishAndRollback(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("exact_durable_manifest_reopen_cleans_intent_marker", func(t *testing.T) {
+		d, leafLog, dir, packGenID, expected := setupDirectDestPackTestDB(t)
+		leafDir := LeafLogDirPath(dir)
+
+		// Run a real pack so the committed root carries an exact durable manifest
+		// token (causing reopen to take the selectedExact==true recovery path).
+		if _, err := d.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+			GenerationIDs: []uint64{packGenID},
+			Force:         true,
+			Sync:          true,
+		}); err != nil {
+			_ = leafLog.Close()
+			_ = d.Close()
+			t.Fatalf("LeafGenerationPack: %v", err)
+		}
+		if closer, ok := d.leafPageLog.(interface{ Close() error }); ok {
+			if err := closer.Close(); err != nil {
+				t.Fatalf("d.leafPageLog.Close: %v", err)
+			}
+		}
+		d.SetLeafPageLog(nil)
+		if err := leafLog.Close(); err != nil {
+			t.Fatalf("leafLog.Close: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("d.Close: %v", err)
+		}
+
+		// Synthesize a crash-left Mode B unpublished segment + intent marker.
+		unpublishedFileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 9998)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unpublishedPath := valuelog.SegmentPath(leafDir, unpublishedFileID)
+		unpublishedName := filepath.Base(unpublishedPath)
+		if err := os.WriteFile(unpublishedPath, []byte("crash-left-exact-manifest-pack"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(leafDir, leafGenerationPackDirectIntentName(unpublishedName)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(Options{
+			Dir:                        dir,
+			IndexOuterLeavesInValueLog: true,
+			KeepRecent:                 1,
+			DisableBackgroundPrune:     true,
+		})
+		if err != nil {
+			t.Fatalf("Reopen with exact durable manifest + crash-left marker: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		if _, selectedExact, err := reopened.loadSelectedDurableLeafGenerationManifest(); err != nil || !selectedExact {
+			t.Fatalf("expected selectedExact=true on reopened DB, got selectedExact=%t err=%v", selectedExact, err)
+		}
+		if _, err := os.Stat(unpublishedPath); !os.IsNotExist(err) {
+			t.Fatalf("crash-left unpublished segment %s was not removed on exact-manifest reopen: statErr=%v", unpublishedPath, err)
+		}
+		if _, err := os.Stat(filepath.Join(leafDir, leafGenerationPackDirectIntentName(unpublishedName))); !os.IsNotExist(err) {
+			t.Fatalf("crash-left intent marker was not removed on exact-manifest reopen: statErr=%v", err)
+		}
+		for k, want := range expected {
+			got, err := reopened.Get([]byte(k))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("Reopened Get(%s): err=%v len=%d want=%d", k, err, len(got), len(want))
+			}
+		}
+	})
 }
