@@ -3,6 +3,7 @@ package mongogateway
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -291,33 +292,61 @@ func (s *Server) findAndModifyAfterInsertConflictWithLimit(col *collections.Coll
 }
 
 func validateFindAndModifyCommand(command wire.Document) error {
-	elements, err := bson.Raw(command).Elements()
-	if err != nil {
+	if len(command) < 5 {
+		_, err := bson.Raw(command).Elements()
 		return err
 	}
-	for _, elem := range elements {
-		key, _ := elem.KeyErr()
-		if isMongoCommandMetadataField(key) {
-			continue
-		}
-		switch key {
-		case "findAndModify", "query", "update", "new", "upsert", "fields", "remove", "sort", "txnNumber", "stmtId", "stmtIds", "startTransaction", "autocommit":
-		case "arrayFilters", "hint", "collation":
-			return fmt.Errorf("Mongo gateway findAndModify does not support option %q", key)
-		default:
-			return fmt.Errorf("Mongo gateway findAndModify does not support option %q", key)
-		}
-	}
-	if _, err := optionalBoolField(command, "remove"); err != nil {
+	size := int(int32(binary.LittleEndian.Uint32(command[:4])))
+	if size != len(command) || command[size-1] != 0 {
+		_, err := bson.Raw(command).Elements()
 		return err
+	}
+	rem := command[4 : size-1]
+	checkedRemove := false
+	for len(rem) > 0 {
+		elem, next, ok := bsoncore.ReadElement(rem)
+		if !ok || len(elem) < 2 {
+			_, err := bson.Raw(command).Elements()
+			return err
+		}
+		nul := bytes.IndexByte(elem[1:], 0)
+		if nul < 0 {
+			_, err := bson.Raw(command).Elements()
+			return err
+		}
+		key := string(elem[1 : 1+nul])
+		if !isMongoCommandMetadataField(key) {
+			switch key {
+			case "remove":
+				if !checkedRemove {
+					checkedRemove = true
+					val := elem[2+nul:]
+					if bsoncore.Type(elem[0]) != bsoncore.TypeBoolean || len(val) != 1 || val[0] > 1 {
+						return fmt.Errorf("Mongo command field %q must be a boolean", "remove")
+					}
+				}
+			case "findAndModify", "query", "update", "new", "upsert", "fields", "sort", "txnNumber", "stmtId", "stmtIds", "startTransaction", "autocommit":
+			default:
+				return fmt.Errorf("Mongo gateway findAndModify does not support option %q", key)
+			}
+		}
+		rem = next
 	}
 	return nil
 }
 
 func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, sortSpec findSort, projection compiledProjection, maxResponseLen int32) (wire.Document, error) {
-	predicates, orBranches, norBranches, err := parseFindFilter(query)
-	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	var (
+		predicates  []findPredicate
+		orBranches  [][]findPredicate
+		norBranches [][]findPredicate
+		err         error
+	)
+	if len(query) != 0 && !(len(query) == 5 && query[0] == 5 && query[1] == 0 && query[2] == 0 && query[3] == 0 && query[4] == 0) {
+		predicates, orBranches, norBranches, err = parseFindFilter(query)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
 	}
 	col, err := s.openCollectionCached(name)
 	if errors.Is(err, collections.ErrCollectionNotFound) {
@@ -334,6 +363,9 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 		limit:       1,
 	})
 	format := col.MetaView().Options.DocumentFormat
+	isBSON := format == collections.DocumentFormatBSON
+	unconditional := isUnconditionalFindPlan(plan)
+	emptyProj := projectionIsEmpty(projection)
 	for attempt := 0; attempt < mongoFilterWriteMaxAttempts; attempt++ {
 		key, found, err := s.selectFindAndModifyCandidateKey(col, plan)
 		if err != nil {
@@ -345,29 +377,49 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 		if s.filterWriteSelectedHook != nil {
 			s.filterWriteSelectedHook()
 		}
-		decoder, err := newFindDocumentDecoder(col, format)
-		if err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		var decoder findDocumentDecoder
+		if !isBSON {
+			decoder, err = newFindDocumentDecoder(col, format)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
 		}
 		var (
 			predicateMatched bool
-			before           wire.Document
 			resp             wire.Document
 		)
 		deleted, delErr := col.DeleteDocumentIf(key, func(stored []byte) (bool, error) {
 			predicateMatched = false
-			before = before[:0]
 			resp = nil
-			raw, err := decoder.decode(stored)
-			if err != nil {
-				return false, err
+			var raw wire.Document
+			if isBSON {
+				raw = wire.Document(stored)
+			} else {
+				var decErr error
+				raw, decErr = decoder.decode(stored)
+				if decErr != nil {
+					return false, decErr
+				}
 			}
-			match, err := documentMatchesPlan(raw, plan)
-			if err != nil || !match {
-				return false, err
+			if !unconditional {
+				match, err := documentMatchesPlan(raw, plan)
+				if err != nil || !match {
+					return false, err
+				}
 			}
-			before = append(before[:0], raw...)
-			candidateResp, err := marshalFindAndModifyRemoveResponse(before, true, projection)
+			if emptyProj {
+				if wire.HeaderLen+4+1+findAndModifyRemoveResponseFastLen(raw) > int(maxResponseLen) {
+					return false, errors.New("findAndModify response too large")
+				}
+				candidateResp, err := marshalFindAndModifyRemoveResponseFast(raw, true)
+				if err != nil {
+					return false, err
+				}
+				predicateMatched = true
+				resp = candidateResp
+				return true, nil
+			}
+			candidateResp, err := marshalFindAndModifyRemoveResponse(raw, true, projection)
 			if err != nil {
 				return false, err
 			}
@@ -378,7 +430,9 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 			resp = candidateResp
 			return true, nil
 		})
-		_ = decoder.Close()
+		if !isBSON {
+			_ = decoder.Close()
+		}
 		if delErr != nil {
 			return commandError(commandCodeBadValue, "BadValue", delErr.Error())
 		}
@@ -389,7 +443,50 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 	return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway findAndModify remove exceeded %d predicate-drift retries", mongoFilterWriteMaxAttempts))
 }
 
+func findAndModifyRemoveResponseFastLen(value wire.Document) int {
+	// Outer document: 4-byte length + 1-byte terminator = 5.
+	// "lastErrorObject": 1 (type) + 15 (key) + 1 (nul) + 12 (leo doc: 5 + 7 ("n" int32)) = 29.
+	// "value": 1 (type) + 5 (key) + 1 (nul) [+ len(value) if non-nil] = 7 [+ len(value)].
+	// "ok": 1 (type) + 2 (key) + 1 (nul) + 8 (float64) = 12.
+	respLen := 5 + 29 + 7 + 12
+	if value != nil {
+		respLen += len(value)
+	}
+	return respLen
+}
+
+func marshalFindAndModifyRemoveResponseFast(value wire.Document, removed bool) (wire.Document, error) {
+	n := int32(0)
+	if removed {
+		n = 1
+	}
+	buf := make([]byte, 0, findAndModifyRemoveResponseFastLen(value))
+	idx, buf := bsoncore.AppendDocumentStart(buf)
+	var leoIdx int32
+	leoIdx, buf = bsoncore.AppendDocumentElementStart(buf, "lastErrorObject")
+	buf = bsoncore.AppendInt32Element(buf, "n", n)
+	var err error
+	buf, err = bsoncore.AppendDocumentEnd(buf, leoIdx)
+	if err != nil {
+		return nil, err
+	}
+	if value != nil {
+		buf = bsoncore.AppendDocumentElement(buf, "value", value)
+	} else {
+		buf = bsoncore.AppendNullElement(buf, "value")
+	}
+	buf = bsoncore.AppendDoubleElement(buf, "ok", 1.0)
+	buf, err = bsoncore.AppendDocumentEnd(buf, idx)
+	if err != nil {
+		return nil, err
+	}
+	return wire.Document(buf), nil
+}
+
 func marshalFindAndModifyRemoveResponse(value wire.Document, removed bool, projection compiledProjection) (wire.Document, error) {
+	if projectionIsEmpty(projection) {
+		return marshalFindAndModifyRemoveResponseFast(value, removed)
+	}
 	var output any
 	if value != nil {
 		var err error
