@@ -445,3 +445,56 @@ func TestQuicksilverCLIProfileArtifacts(t *testing.T) {
 	})
 
 }
+
+func TestWriteBenchprofArtifacts_ReadRegimesAndPrefixScanKeysOnly(t *testing.T) {
+	dir := t.TempDir()
+	run, err := runBenchmark(BenchConfig{
+		Keys:         200,
+		ValueSize:    32,
+		BatchSize:    50,
+		RangeQueries: 10,
+		RangeSpan:    10,
+		DBsArg:       "treedb",
+		TestsArg:     "batch_write,random_read,random_read_mixed,random_read_low_hit,random_read_miss,prefix_scan,prefix_scan_keys_only",
+		KeepDir:      false,
+		Progress:     false,
+		SeedUsed:     7,
+	})
+	if err != nil {
+		t.Fatalf("runBenchmark: %v", err)
+	}
+	if err := writeBenchprofArtifacts(dir, "", []BenchRun{run}); err != nil {
+		t.Fatalf("writeBenchprofArtifacts: %v", err)
+	}
+	rawJSON, err := os.ReadFile(filepath.Join(dir, "benchprof_results.json"))
+	if err != nil {
+		t.Fatalf("read benchprof_results.json: %v", err)
+	}
+	var exported benchprofExport
+	if err := json.Unmarshal(rawJSON, &exported); err != nil {
+		t.Fatalf("unmarshal benchprof_results.json: %v", err)
+	}
+	if len(exported.Runs) != 1 {
+		t.Fatalf("expected 1 run, got %d", len(exported.Runs))
+	}
+	for _, tn := range []string{"random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss", "prefix_scan_keys_only"} {
+		if _, ok := exported.Runs[0].Results[tn]; !ok {
+			t.Fatalf("benchprof_results.json missing results for %q", tn)
+		}
+	}
+	for _, tn := range []string{"random_read", "random_read_mixed", "random_read_low_hit", "random_read_miss"} {
+		if len(exported.Runs[0].ReadHitReports[tn]) == 0 {
+			t.Fatalf("benchprof_results.json missing read_hit_reports for %q", tn)
+		}
+	}
+	rawMD, err := os.ReadFile(filepath.Join(dir, "benchprof_results.md"))
+	if err != nil {
+		t.Fatalf("read benchprof_results.md: %v", err)
+	}
+	if !strings.Contains(string(rawMD), "## Read Hit/Miss Verification") {
+		t.Fatalf("benchprof_results.md missing Read Hit/Miss Verification section")
+	}
+	if err := benchprof.RunFromProfilesDir(dir); err != nil {
+		t.Fatalf("benchprof.RunFromProfilesDir: %v", err)
+	}
+}

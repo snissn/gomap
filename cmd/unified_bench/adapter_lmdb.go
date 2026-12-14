@@ -84,6 +84,9 @@ func (l *LMDBWrapper) Get(key []byte) ([]byte, error) {
 		}
 		// Must copy because v is invalid after txn closes
 		val = append([]byte(nil), v...)
+		if val == nil {
+			val = []byte{}
+		}
 		return nil
 	})
 	return val, err

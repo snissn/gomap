@@ -24,10 +24,12 @@ import (
 
 type errorBatchReaderDB struct {
 	readBatchCalls int
+	val            []byte
 }
 
 type fixedNameDB struct {
 	name string
+	val  []byte
 }
 
 type statsOnlyDB struct {
@@ -52,10 +54,11 @@ func (d *fixedNameDB) Close() error {
 }
 
 func (d *fixedNameDB) Get(key []byte) ([]byte, error) {
-	return nil, nil
+	return d.val, nil
 }
 
 func (d *fixedNameDB) Set(key, value []byte) error {
+	d.val = append(d.val[:0], value...)
 	return nil
 }
 
@@ -72,10 +75,11 @@ func (d *errorBatchReaderDB) Close() error {
 }
 
 func (d *errorBatchReaderDB) Get(key []byte) ([]byte, error) {
-	return nil, nil
+	return d.val, nil
 }
 
 func (d *errorBatchReaderDB) Set(key, value []byte) error {
+	d.val = append(d.val[:0], value...)
 	return nil
 }
 
@@ -89,7 +93,11 @@ func (d *errorBatchReaderDB) ReadBatch(keys [][]byte) error {
 }
 
 func (d *errorBatchReaderDB) GetMany(keys [][]byte) ([][]byte, error) {
-	return make([][]byte, len(keys)), nil
+	out := make([][]byte, len(keys))
+	for i := range out {
+		out[i] = d.val
+	}
+	return out, nil
 }
 
 type errorGetManyDB struct {
@@ -332,12 +340,14 @@ func (d *settleProbeDB) Delete(key []byte) error { return nil }
 type preferGetManyDB struct {
 	getCalls     int
 	getManyCalls int
+	val          []byte
 }
 
 type preferGetManyViewDB struct {
 	getCalls         int
 	getManyCalls     int
 	getManyViewCalls int
+	val              []byte
 }
 
 type scanViewOnlyDB struct {
@@ -593,6 +603,7 @@ type countingReadSnapshotDB struct {
 	snapshotGetCalls       atomic.Int64
 	snapshotGetAppendCalls atomic.Int64
 	snapshotCloseCalls     atomic.Int64
+	valLen                 atomic.Int64
 }
 
 type countingReadSnapshot struct {
@@ -609,11 +620,15 @@ func (d *countingReadSnapshotDB) Close() error {
 
 func (d *countingReadSnapshotDB) Get(key []byte) ([]byte, error) {
 	d.getCalls.Add(1)
+	if n := int(d.valLen.Load()); n > 0 {
+		return make([]byte, n), nil
+	}
 	return nil, nil
 }
 
 func (d *countingReadSnapshotDB) Set(key, value []byte) error {
 	d.setCalls.Add(1)
+	d.valLen.Store(int64(len(value)))
 	return nil
 }
 
@@ -628,11 +643,19 @@ func (d *countingReadSnapshotDB) AcquireReadSnapshot() (kvstore.ReadSnapshot, er
 
 func (s *countingReadSnapshot) Get(key []byte) ([]byte, error) {
 	s.parent.snapshotGetCalls.Add(1)
+	if n := int(s.parent.valLen.Load()); n > 0 {
+		return make([]byte, n), nil
+	}
 	return nil, nil
 }
 
 func (s *countingReadSnapshot) GetAppend(key, dst []byte) ([]byte, error) {
 	s.parent.snapshotGetAppendCalls.Add(1)
+	if n := int(s.parent.valLen.Load()); n > 0 {
+		for i := 0; i < n; i++ {
+			dst = append(dst, 0)
+		}
+	}
 	return dst, nil
 }
 
@@ -655,6 +678,7 @@ func (d *preferGetManyDB) Get(key []byte) ([]byte, error) {
 }
 
 func (d *preferGetManyDB) Set(key, value []byte) error {
+	d.val = append(d.val[:0], value...)
 	return nil
 }
 
@@ -664,7 +688,11 @@ func (d *preferGetManyDB) Delete(key []byte) error {
 
 func (d *preferGetManyDB) GetMany(keys [][]byte) ([][]byte, error) {
 	d.getManyCalls++
-	return make([][]byte, len(keys)), nil
+	out := make([][]byte, len(keys))
+	for i := range out {
+		out[i] = d.val
+	}
+	return out, nil
 }
 
 func (d *preferGetManyViewDB) Name() string {
@@ -681,6 +709,7 @@ func (d *preferGetManyViewDB) Get(key []byte) ([]byte, error) {
 }
 
 func (d *preferGetManyViewDB) Set(key, value []byte) error {
+	d.val = append(d.val[:0], value...)
 	return nil
 }
 
@@ -696,7 +725,7 @@ func (d *preferGetManyViewDB) GetMany(keys [][]byte) ([][]byte, error) {
 func (d *preferGetManyViewDB) GetManyView(keys [][]byte, fn kvstore.MultiGetViewFunc) error {
 	d.getManyViewCalls++
 	for i, key := range keys {
-		if err := fn(i, key, nil, false); err != nil {
+		if err := fn(i, key, d.val, d.val != nil); err != nil {
 			return err
 		}
 	}

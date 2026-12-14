@@ -666,8 +666,41 @@ func loadQuicksilverOps(profilesDir string) ([]quicksilverOpsRow, error) {
 	return rows, nil
 }
 
+var defaultKnownBenchTests = []string{
+	"sequential_write",
+	"random_write",
+	"random_write_parallel",
+	"dataset_write_random",
+	"dataset_write_sorted",
+	"batch_write",
+	"batch_write_steady",
+	"batch_random",
+	"batch_delete",
+	"batch_delete_range",
+	"batch_small_seq",
+	"random_delete",
+	"random_read",
+	"random_read_mixed",
+	"random_read_low_hit",
+	"random_read_miss",
+	"random_read_parallel",
+	"random_read_parallel_acquire_snapshot",
+	"random_read_batch",
+	"dataset_read_random",
+	"full_scan",
+	"full_scan2",
+	"prefix_scan",
+	"prefix_scan_keys_only",
+	"prefix_scan2",
+	"update_fork_choice",
+	"dataset_update_fork_choice",
+}
+
 func loadKnownTests(profilesDir string) map[string]struct{} {
-	tests := make(map[string]struct{})
+	tests := make(map[string]struct{}, len(defaultKnownBenchTests))
+	for _, name := range defaultKnownBenchTests {
+		tests[name] = struct{}{}
+	}
 	path := filepath.Join(strings.TrimSpace(profilesDir), "benchprof_results.json")
 	st, err := os.Stat(path)
 	if err != nil || st.IsDir() {

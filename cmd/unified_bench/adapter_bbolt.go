@@ -55,6 +55,9 @@ func (b *BboltWrapper) Get(key []byte) ([]byte, error) {
 		v := b.Get(key)
 		if v != nil {
 			val = append([]byte(nil), v...)
+			if val == nil {
+				val = []byte{}
+			}
 		}
 		return nil
 	})
