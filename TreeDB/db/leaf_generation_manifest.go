@@ -1264,6 +1264,20 @@ func reconcileLeafGenerationManifestWithFiles(manifest *leafGenerationManifest, 
 	return reconciled, true, nil
 }
 
+func filterUnpublishedLeafGenerationBootstrapFiles(files []leafGenerationBootstrapFile, vm *valuelog.Manager) []leafGenerationBootstrapFile {
+	if vm == nil || len(files) == 0 {
+		return files
+	}
+	out := files[:0]
+	for _, f := range files {
+		if f.rawFileID != 0 && vm.IsUnpublishedSegment(page.ValueLogFileID(f.rawFileID)) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
 func appendRemoteLeafGenerationBootstrapFiles(files []leafGenerationBootstrapFile, vm *valuelog.Manager) []leafGenerationBootstrapFile {
 	if vm == nil {
 		return files
@@ -1349,9 +1363,14 @@ func loadOrCreateLeafGenerationManifestWithStoreAndRemote(leafDir string, commit
 		if listErr != nil {
 			return nil, listErr
 		}
-		return appendRemoteLeafGenerationBootstrapFiles(files, vm), nil
+		return filterUnpublishedLeafGenerationBootstrapFiles(appendRemoteLeafGenerationBootstrapFiles(files, vm), vm), nil
 	}
 	if ok {
+		if !readOnly {
+			if err := cleanupLeafGenerationPackDirectIntentMarkers(leafDir, manifest); err != nil {
+				return nil, err
+			}
+		}
 		files, err := listFiles()
 		if err != nil {
 			return nil, err
@@ -1425,7 +1444,7 @@ func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bo
 	if err != nil {
 		return false, err
 	}
-	files = appendRemoteLeafGenerationBootstrapFiles(files, db.valueLogManager)
+	files = filterUnpublishedLeafGenerationBootstrapFiles(appendRemoteLeafGenerationBootstrapFiles(files, db.valueLogManager), db.valueLogManager)
 	reconciled, changed, err := reconcileLeafGenerationManifestWithFiles(db.leafGenerationManifest, files, commitSeq)
 	if err != nil || !changed {
 		return false, err

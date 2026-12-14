@@ -493,7 +493,7 @@ func TestCompactStorageFullStandaloneCOWIndexVacuumRequiredDebtUnsupported(t *te
 		Mode:          CompactStorageFull,
 		SyncEachPhase: true,
 	}
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		// On platforms without renameat2(RENAME_NOREPLACE) leaf-pack promotion,
 		// skip partially-live leaf packing so this test still exercises the real
 		// IndexVacuumRequired == true -> ErrVacuumUnsupported path end-to-end.

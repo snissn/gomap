@@ -147,7 +147,7 @@ func TestCOWOrderedRewriteCompactHeldPointerAndNewTailReopen(t *testing.T) {
 			if err != nil {
 				// Stable namespace promotion is a host capability. Preserve the
 				// existing platform contract, never waive another compact failure.
-				packSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+				packSupported := rootpublication.StableRelativeNamespaceSupported()
 				if packSupported || !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || len(report.Phases) == 0 || !strings.HasPrefix(report.Phases[len(report.Phases)-1].Name, "leaf-generation-pack-") {
 					t.Fatalf("actual ordered compact: phases=%+v error=%v", report.Phases, err)
 				}

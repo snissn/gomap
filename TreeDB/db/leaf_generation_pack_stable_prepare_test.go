@@ -41,7 +41,7 @@ func buildLeafGenerationPackStablePage(t testing.TB, tag byte) []byte {
 }
 
 func TestPrepareLeafGenerationPackStableClosureCloseAdmission(t *testing.T) {
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("stable packed promotion requires exact relative cross-parent namespace support")
 	}
 	leafPages := [][]byte{
@@ -694,7 +694,7 @@ func TestLeafGenerationPackStablePrepareValidationCleanupAmbiguityConcurrentClos
 }
 
 func TestLeafGenerationPackStablePrepareUnsupportedFailsBeforeVisibility(t *testing.T) {
-	if rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("platform supports packed promotion; positive lifecycle test covers this path")
 	}
 	database, err := Open(Options{Dir: t.TempDir(), IndexOuterLeavesInValueLog: true})

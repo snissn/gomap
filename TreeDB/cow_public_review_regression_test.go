@@ -225,7 +225,7 @@ func TestCOWPublicSelectedSourceRewriteKeepsOldCuts(t *testing.T) {
 			}
 			current.Close()
 			report, err := database.CompactStorage(context.Background(), CompactStorageOptions{})
-			packSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+			packSupported := rootpublication.StableRelativeNamespaceSupported()
 			if err != nil {
 				if packSupported || !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || len(report.Phases) == 0 || !strings.HasPrefix(report.Phases[len(report.Phases)-1].Name, "leaf-generation-pack-") {
 					t.Fatalf("ordinary compaction after selected rewrite: %v (phases=%+v)", err, report.Phases)
@@ -367,7 +367,7 @@ func TestCOWPublicEmptyCheckpointLeafRegistrationProgress(t *testing.T) {
 				}
 			}
 			compaction, err := database.CompactStorage(context.Background(), CompactStorageOptions{})
-			if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+			if !rootpublication.StableRelativeNamespaceSupported() {
 				hasUnsupportedPackPhase := false
 				for _, phase := range compaction.Phases {
 					if strings.HasPrefix(phase.Name, "leaf-generation-pack-") && phase.Status == CompactStoragePhaseStatusUnsupported {

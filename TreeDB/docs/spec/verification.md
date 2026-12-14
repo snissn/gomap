@@ -1830,6 +1830,12 @@ Coverage:
 - `TreeDB/db/leaf_generation_pack_authority_test.go`
   - dictionary closure lifetime, rollback after partial install, and post-install
     failure cleanup
+- `TreeDB/db/leaf_generation_pack_direct_dest_test.go`
+  - `TestLeafGenerationPackDirectDestination_PublishAndRollback`: Mode B
+    direct-in-destination `O_CREAT|O_EXCL` publication, `LeafGenerationGC`
+    reclamation, `CompactStorageFull`, pre-promotion abort orphan cleanup,
+    publish-conflict retry cleanup, and reopen key/value parity (run natively on
+    `darwin` and with forced `!crossParentMove` on Linux)
 - `TreeDB/compact_storage_cached_internal_test.go`
   - `TestCompactStorageCachedAdvancesWritersPastBackendSegments`
 

@@ -293,7 +293,7 @@ func TestStandaloneSharedCOWCrashReopen(t *testing.T) {
 // Build the dictionary through public, closed-owner maintenance, then exercise
 // the actual standalone BSON constructor and Collection.Get native point route.
 func TestStandaloneNativeDictionaryCachePolicy(t *testing.T) {
-	if !rootpublication.StableRelativeNamespaceSupported() || !rootpublication.StableCrossParentMoveNoReplaceSupported() {
+	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("leaf generation pack promotion requires exact retained-parent namespace support")
 	}
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_LOOP", "1")

@@ -132,7 +132,7 @@ func TestOpenBackendWithCachedLeafLog_ReclaimsSealedDeadGenerationsAndHandlesCom
 				t.Fatalf("CompactStorage(Full) failed: %v", err)
 			}
 
-			packSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+			packSupported := rootpublication.StableRelativeNamespaceSupported()
 			if !packSupported {
 				for _, p := range stats.Phases {
 					if strings.HasPrefix(p.Name, "leaf-generation-pack-") && p.Status != "" && p.Status != db.CompactStoragePhaseStatusUnsupported {

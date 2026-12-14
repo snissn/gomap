@@ -403,6 +403,25 @@ type leafRefRewriteRemap struct {
 	newID uint64
 }
 
+func (c *leafRefRewriteCtx) syncPrivateLeafReader() error {
+	if c == nil || c.privateLeafReader == nil {
+		return nil
+	}
+	if c.writer != nil && c.writer.leafDirectDest {
+		created, err := c.writer.createdSegmentsSnapshot()
+		if err != nil {
+			return err
+		}
+		for _, seg := range created {
+			if err := c.privateLeafReader.RegisterSegment(seg.path, seg.fileID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return c.privateLeafReader.Refresh()
+}
+
 func (c *leafRefRewriteCtx) readLeafPage(ptr page.ValuePtr) ([]byte, error) {
 	if c == nil {
 		return nil, fmt.Errorf("vlog-rewrite: value-log snapshot reader unavailable")
@@ -418,7 +437,7 @@ func (c *leafRefRewriteCtx) readLeafPage(ptr page.ValuePtr) ([]byte, error) {
 			if err := c.writer.Flush(); err != nil {
 				return nil, err
 			}
-			if err := c.privateLeafReader.Refresh(); err != nil {
+			if err := c.syncPrivateLeafReader(); err != nil {
 				return nil, err
 			}
 			break
@@ -2232,7 +2251,15 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
-	authority, err := newLeafGenerationPackPromotionAuthority(db, writer.leafStagingRoot, writer.leafDir, resolveStorageLayout(db.dir).leafVLogDir)
+	var authority *leafGenerationPackPromotionAuthority
+	if writer.leafDirectDest {
+		authority, err = newLeafGenerationPackDirectDestinationAuthority(db, resolveStorageLayout(db.dir).leafVLogDir)
+		if err == nil {
+			writer.setLeafDirectDestinationCreator(authority.createDirectDestinationSegment)
+		}
+	} else {
+		authority, err = newLeafGenerationPackPromotionAuthority(db, writer.leafStagingRoot, writer.leafDir, resolveStorageLayout(db.dir).leafVLogDir)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("vlog-rewrite: prepare packed promotion authority: %w", err)
 	}
@@ -2241,6 +2268,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	defer func() {
 		if !authority.retainedForRecovery {
+			if authority.directDestination && !authority.ownershipTransferred && authority.hasInstalledSegments() {
+				if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
+					authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+					db.publicationPoisoned.Store(true)
+					err = errors.Join(err, rollbackErr, ErrRecoveryRequired)
+					return
+				}
+			}
 			err = errors.Join(err, authority.release())
 		}
 	}()
@@ -2351,7 +2386,12 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			leafCtx.sourceGenerationByFile = snap.state.LeafGenerations.FileToGeneration
 		}
 	}
-	privateLeafReader, err := valuelog.NewManager(writer.leafDir)
+	var privateLeafReader *valuelog.Manager
+	if writer.leafDirectDest {
+		privateLeafReader, err = valuelog.NewEmptyManager(writer.leafDir)
+	} else {
+		privateLeafReader, err = valuelog.NewManager(writer.leafDir)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("vlog-rewrite: open private leaf reader: %w", err)
 	}
@@ -2468,7 +2508,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 				restoreSystemLeafDict()
 				return 0, 0, fmt.Errorf("vlog-rewrite: flush rewritten system leaf root: %w", err)
 			}
-			if err := privateLeafReader.Refresh(); err != nil {
+			if err := leafCtx.syncPrivateLeafReader(); err != nil {
 				restoreSystemLeafDict()
 				return 0, 0, fmt.Errorf("vlog-rewrite: refresh private leaf reader: %w", err)
 			}
@@ -2559,8 +2599,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		return 0, 0, fmt.Errorf("vlog-rewrite: promotion failpoint: %w", err)
 	}
 	var (
-		publishAlloc     *leafGenerationPackPublishAllocator
-		durableResources *rootpublication.StableResourceSet
+		publishAlloc       *leafGenerationPackPublishAllocator
+		durableResources   *rootpublication.StableResourceSet
+		segmentsRegistered bool
 	)
 	cleanupCreatedSegments := func(baseErr error) (int, int64, error) {
 		if publishAlloc != nil {
@@ -2574,6 +2615,17 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 				return 0, 0, errors.Join(baseErr, releaseErr)
 			}
 			durableResources = nil
+		}
+		// In direct-destination mode, when segments have not yet been registered
+		// in valueLogManager, unlink via exact retained handles and destinationParent
+		// FD before releasing pins so zero pathname re-resolution occurs.
+		if authority.directDestination && !segmentsRegistered && authority.hasInstalledSegments() {
+			if rollbackErr := authority.rollbackPromoted(); rollbackErr != nil {
+				authority.retainPromotedCleanupForRecovery(authority.installedSegmentsSnapshot(), "")
+				db.publicationPoisoned.Store(true)
+				return 0, 0, errors.Join(baseErr, rollbackErr, ErrRecoveryRequired)
+			}
+			return 0, 0, errors.Join(baseErr, authority.release())
 		}
 		// Release the candidate set and capture pins before asking the manager's
 		// deletion owner to acquire an exact-identity delete lease.
@@ -2774,12 +2826,14 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	}
 	registerStarted := time.Now()
 	if len(createdSegments) > 0 {
-		// Registration belongs to publish: staged files are invisible to Refresh
-		// until exact revalidation has succeeded under writeMu.
+		// Registration belongs to publish: staged/direct-dest files stay hidden
+		// from Refresh until exact revalidation has succeeded under writeMu.
+		authority.unhideDirectDestinationSegments()
 		for _, seg := range createdSegments {
 			if err := db.valueLogManager.RegisterSegment(seg.path, seg.fileID); err != nil {
 				return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: register rewritten leaf segment %d: %w", seg.fileID, err))
 			}
+			segmentsRegistered = true
 		}
 		if err := authority.verifyManagerRegistration(); err != nil {
 			return cleanupAndUnlock(fmt.Errorf("vlog-rewrite: verify registered packed segment identity: %w", err))
@@ -2925,6 +2979,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 			// Before target-meta mutation the exact COW/resource candidate remains
 			// retryable and owns its allocator reservations. Rolling back pages or
 			// unlinking packed children here would corrupt that retained candidate.
+			authority.ownershipTransferred = true
 			if releaseErr := authority.release(); releaseErr != nil {
 				finalizeErr = errors.Join(finalizeErr, releaseErr)
 			}
@@ -2947,6 +3002,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	// Metadata now makes the manager-owned exact identities reachable. Its
 	// observers take over deletion fencing, so the local packed candidate set
 	// can be released only at this point.
+	authority.ownershipTransferred = true
 	if err := authority.release(); err != nil {
 		db.publicationPoisoned.Store(true)
 		unlockPublish()

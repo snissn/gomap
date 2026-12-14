@@ -556,7 +556,7 @@ func TestColumnStoreCompact_WithVectorGraph_200BatchSoak(t *testing.T) {
 		t.Fatalf("column-assets/ size=%d > 1.3x steady-state=%d (fresh=%d)", soakColAssetBytes, maxColAssetBytes, freshColAssetBytes)
 	}
 	if runtime.GOOS != "windows" {
-		leafPackSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+		leafPackSupported := rootpublication.StableRelativeNamespaceSupported()
 		if leafPackSupported {
 			if maxTotalBytes := (freshTotalBytes * 15) / 10; soakTotalBytes > maxTotalBytes {
 				_ = closeDB()
@@ -896,7 +896,7 @@ func assertCompactStorageDebtCleared(tb testing.TB, plan CompactStorageStats, co
 	if rem.ValueLogRewriteSegments != 0 || rem.ValueLogGCSegments != 0 || rem.LeafGCGenerations != 0 || rem.ZeroByteValueLogFiles != 0 || rem.IndexVacuumRequired {
 		tb.Fatalf("expected non-leaf-pack storage debt=0, got %+v", rem)
 	}
-	leafPackSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+	leafPackSupported := rootpublication.StableRelativeNamespaceSupported()
 	if leafPackSupported && plan.HasDebt() {
 		tb.Fatalf("expected CompactStoragePlan.HasDebt()=false on leaf-pack-supported platform, got %+v", plan)
 	}

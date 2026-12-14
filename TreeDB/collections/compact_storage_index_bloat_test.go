@@ -252,7 +252,7 @@ func TestCompactStorageFullReclaimsIndexDBBloatDualProfile(t *testing.T) {
 				_ = closeDB()
 				t.Fatalf("second CompactStoragePlan retained unexpected non-pack debt: %+v", rem)
 			}
-			leafPackSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+			leafPackSupported := rootpublication.StableRelativeNamespaceSupported()
 			if leafPackSupported {
 				// Online index vacuum runs after pre-vacuum leaf-pack and can
 				// supersede a few outer-leaf metadata pages (~1-2 KiB) inside the

@@ -98,7 +98,7 @@ func TestCompactCommandWALSettlePreservesDataAndReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 			var receipt compactEndpointReceipt
-			packSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
+			packSupported := rootpublication.StableRelativeNamespaceSupported()
 			if mode == "exhaustive" && !packSupported {
 				// The CLI exits after emitting this same partial receipt. Call its
 				// endpoint seam to inspect the typed error without exiting the test.
