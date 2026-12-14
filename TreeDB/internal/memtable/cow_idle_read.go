@@ -39,7 +39,7 @@ func (b *COWBudget) putIdleReadScratch3Locked(value any, leases [3]*COWExternalL
 		if l == nil {
 			continue
 		}
-		if l.embedded || l.budget != b || l.closed || l.charge <= header {
+		if l.embedded || l.budget != b || !b.promoteFastLeaseLocked(l) || l.charge <= header {
 			return false
 		}
 		payload := l.charge - header
@@ -53,7 +53,7 @@ func (b *COWBudget) putIdleReadScratch3Locked(value any, leases [3]*COWExternalL
 	for _, e := range b.idleRead[:b.idleReadCount] {
 		charge += uint64(e.charges[0]) + uint64(e.charges[1]) + uint64(e.charges[2])
 	}
-	if b.idleReadCount == len(b.idleRead) || charge > cowIdleReadMaxBytes {
+	if int(b.idleReadCount) == len(b.idleRead) || charge > cowIdleReadMaxBytes {
 		return false
 	}
 	// Payload stays charged continuously. Retired capability wrappers are dropped
@@ -82,7 +82,7 @@ func (b *COWBudget) TakeIdleReadScratch() (any, [2]*COWExternalLease) {
 		b.mu.Unlock()
 		return nil, [2]*COWExternalLease{}
 	}
-	for i := b.idleReadCount - 1; i >= 0; i-- {
+	for i := int(b.idleReadCount) - 1; i >= 0; i-- {
 		if b.idleRead[i].charges[2] != 0 {
 			continue
 		}
@@ -172,6 +172,12 @@ func (l *COWExternalLease) closeLocked() {
 	}
 	l.closed = true
 	b := l.budget
+	if b.fastExt != nil && b.fastExt.carved != 0 {
+		inUse, _, _ := b.fastUsageLocked()
+		if combined := b.stats.TotalBytes + inUse; combined > b.stats.PeakBytes {
+			b.stats.PeakBytes = combined
+		}
+	}
 	b.stats.TotalBytes -= l.charge
 	b.stats.ReservedBytes -= l.charge
 	b.stats.ExternalBytes -= l.charge
@@ -200,10 +206,16 @@ func (b *COWBudget) reclaimReadScratchLocked() bool {
 }
 func (b *COWBudget) hasIdleReadScratchLocked() bool { return b.idleReadCount != 0 }
 func (b *COWBudget) inFlightFitsLocked(n uint64) bool {
-	for !cowFits(b.limits.MaxInFlightBytes, b.stats.ReservedBytes, n) {
+	for {
+		used, ok := cowAdd(b.stats.ReservedBytes, b.fastCarvedLocked())
+		if ok && cowFits(b.limits.MaxInFlightBytes, used, n) {
+			return true
+		}
+		if b.drainFastShardsLocked() {
+			continue
+		}
 		if !b.reclaimIdleScratchLocked() {
 			return false
 		}
 	}
-	return true
 }

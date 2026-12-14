@@ -231,7 +231,7 @@ func (c *cowReadCut) NativeEntriesAtRootInto(root uint64, keys [][]byte, dst []n
 func (b *cowBackendBasis) nativeEntriesAtRootWithAdmit(cache *cowCache, provider cowDictionaryReadProvider, root uint64, keys [][]byte, dst []node.LeafEntry, found []bool, copyValues bool, slab []byte, admitOutput func(uint64) error) ([]byte, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
 	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
-	if mu, owner, ok := b.tryLockReadLane(cowReadStripe(keys[0])); ok {
+	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(keys[0])); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
 		w, err := b.workspaceLocked(owner, cache.budget, limits)

@@ -37,7 +37,7 @@ func (b *COWBudget) ParkIdleBatchScratchFromLease(value any, lease *COWExternalL
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || value == nil || lease == nil || lease.embedded || lease.budget != b || lease.closed || retainedPayload == 0 {
+	if b.closed || value == nil || lease == nil || lease.embedded || lease.budget != b || !b.promoteFastLeaseLocked(lease) || retainedPayload == 0 {
 		return false
 	}
 	if neededCharge > lease.charge {
@@ -81,7 +81,7 @@ func (b *COWBudget) PutIdleBatchScratch(value any, lease *COWExternalLease, reta
 	header := cowAllocation(uint64(unsafe.Sizeof(COWExternalLease{})))
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || value == nil || lease == nil || lease.embedded || lease.budget != b || lease.closed || retainedPayload == 0 {
+	if b.closed || value == nil || lease == nil || lease.embedded || lease.budget != b || !b.promoteFastLeaseLocked(lease) || retainedPayload == 0 {
 		return false
 	}
 	if lease.charge <= header || retainedPayload > lease.charge-header {
@@ -162,7 +162,7 @@ func (b *COWBudget) TakeIdleBatchScratchIntoLease(lease *COWExternalLease) (any,
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || b.idleBatchCount == 0 || lease.embedded || lease.budget != b || lease.closed {
+	if b.closed || b.idleBatchCount == 0 || lease.embedded || lease.budget != b || !b.promoteFastLeaseLocked(lease) {
 		return nil, 0
 	}
 	e := b.idleBatch[b.idleBatchCount-1]

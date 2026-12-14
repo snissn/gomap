@@ -30,7 +30,7 @@ func (b *cowBackendBasis) nativeEntryAtRootInto(cache *cowCache, provider cowDic
 func (b *cowBackendBasis) nativeEntryAtRootWithAdmit(cache *cowCache, provider cowDictionaryReadProvider, root uint64, key []byte, copyValue bool, dst []byte, useDst bool, admitOutput func(uint64) error) (node.LeafEntry, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
 	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
-	if mu, owner, ok := b.tryLockReadLane(cowReadStripe(key)); ok {
+	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(key)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
 		w, err := b.workspaceLocked(owner, cache.budget, limits)
@@ -275,7 +275,7 @@ func (b *cowBackendBasis) nativeLeafPage(cache *cowCache, provider cowDictionary
 func (b *cowBackendBasis) nativeSeekLiveKeyAtRoot(cache *cowCache, provider cowDictionaryReadProvider, root uint64, start, end []byte) ([]byte, bool, error) {
 	limit := cache.budget.Limits().MaxInFlightBytes
 	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
-	if mu, owner, ok := b.tryLockReadLane(cowReadStripe(start)); ok {
+	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(start)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
 		w, err := b.workspaceLocked(owner, cache.budget, limits)
@@ -360,7 +360,7 @@ func (c *NativeSemanticCapture) NativeSeekLiveKeyAtRoot(root uint64, start, end 
 func (b *cowBackendBasis) nativeScanLiveKeysAtRoot(cache *cowCache, provider cowDictionaryReadProvider, root uint64, start, end []byte, visit func(key []byte) (bool, error)) error {
 	limit := cache.budget.Limits().MaxInFlightBytes
 	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
-	if mu, owner, ok := b.tryLockReadLane(cowReadStripe(start)); ok {
+	if mu, owner, ok := b.tryLockReadLane(cowReadKeyHash(start)); ok {
 		defer mu.Unlock()
 		fresh := *owner == nil
 		w, err := b.workspaceLocked(owner, cache.budget, limits)

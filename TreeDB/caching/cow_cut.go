@@ -21,21 +21,22 @@ import (
 // cowBackendBasis is shared by successor cuts. A handoff captures one new
 // backend snapshot before publication; readers never independently capture it.
 type cowBackendBasis struct {
-	readMu          sync.Mutex // serializes physical workspace reuse, never publication gates
-	reader          *cowReadWorkspace
-	_               [64 - unsafe.Sizeof(sync.Mutex{}) - unsafe.Sizeof(uintptr(0))]byte
-	readSlots       [15]cowBasisReadSlot // bounded, opportunistic 64B-padded parallel traversal owners
-	logicalSeq      uint64
-	refs            atomic.Int64
-	snapshot        *backenddb.Snapshot
-	lease           *memtable.COWExternalLease
-	pins            []*rootpublication.IdentityPin
-	metadata        *retainedalloc.Enrollment
-	completionMu    sync.Mutex
-	completed       bool
-	cleanupErr      error
-	primaryMetadata bool
-	originalCustody *rootpublication.OriginalCleanupCustody
+	readMu            sync.Mutex // serializes physical workspace reuse, never publication gates
+	reader            *cowReadWorkspace
+	_                 [64 - unsafe.Sizeof(sync.Mutex{}) - unsafe.Sizeof(uintptr(0))]byte
+	readSlots         [63]cowBasisReadSlot // bounded, opportunistic 64B-padded parallel traversal owners
+	logicalSeq        uint64
+	refs              atomic.Int64
+	snapshot          *backenddb.Snapshot
+	lease             *memtable.COWExternalLease
+	pins              []*rootpublication.IdentityPin
+	metadata          *retainedalloc.Enrollment
+	completionMu      sync.Mutex
+	completed         bool
+	cleanupErr        error
+	primaryMetadata   bool
+	originalCustody   *rootpublication.OriginalCleanupCustody
+	parallelReadLanes atomic.Bool // latched true on first lane-0 contention; read-only afterward
 }
 
 type cowBasisReadSlot struct {
@@ -44,16 +45,27 @@ type cowBasisReadSlot struct {
 	_      [64 - unsafe.Sizeof(sync.Mutex{}) - unsafe.Sizeof(uintptr(0))]byte
 }
 
-func (b *cowBackendBasis) tryLockReadLane(seed uint32) (*sync.Mutex, **cowReadWorkspace, bool) {
-	if b.readMu.TryLock() {
-		return &b.readMu, &b.reader, true
+func (b *cowBackendBasis) readLane(idx uint32) (*sync.Mutex, **cowReadWorkspace) {
+	if idx == 0 {
+		return &b.readMu, &b.reader
 	}
-	n := uint32(len(b.readSlots))
+	slot := &b.readSlots[idx-1]
+	return &slot.mu, &slot.reader
+}
+
+func (b *cowBackendBasis) tryLockReadLane(seed uint32) (*sync.Mutex, **cowReadWorkspace, bool) {
+	if !b.parallelReadLanes.Load() {
+		if b.readMu.TryLock() {
+			return &b.readMu, &b.reader, true
+		}
+		b.parallelReadLanes.Store(true)
+	}
+	n := uint32(len(b.readSlots) + 1)
 	start := seed % n
 	for i := uint32(0); i < n; i++ {
-		slot := &b.readSlots[(start+i)%n]
-		if slot.mu.TryLock() {
-			return &slot.mu, &slot.reader, true
+		mu, reader := b.readLane((start + i) % n)
+		if mu.TryLock() {
+			return mu, reader, true
 		}
 	}
 	return nil, nil, false
@@ -63,14 +75,10 @@ func (b *cowBackendBasis) lockReadLane(seed uint32) (*sync.Mutex, **cowReadWorks
 	if mu, reader, ok := b.tryLockReadLane(seed); ok {
 		return mu, reader
 	}
-	idx := seed % uint32(len(b.readSlots)+1)
-	if idx == uint32(len(b.readSlots)) {
-		b.readMu.Lock()
-		return &b.readMu, &b.reader
-	}
-	slot := &b.readSlots[idx]
-	slot.mu.Lock()
-	return &slot.mu, &slot.reader
+	n := uint32(len(b.readSlots) + 1)
+	mu, reader := b.readLane(seed % n)
+	mu.Lock()
+	return mu, reader
 }
 
 // physicalWorkspaceLocked borrows only the immutable backend snapshot. Each
@@ -434,7 +442,7 @@ func (g *cowReadGate) tryLockAll() bool {
 	return true
 }
 
-func cowReadStripe(key []byte) uint32 {
+func cowReadKeyHash(key []byte) uint32 {
 	n := len(key)
 	if n == 0 {
 		return 0
@@ -444,7 +452,7 @@ func cowReadStripe(key []byte) uint32 {
 		x ^= x >> 33
 		x *= 0xff51afd7ed558ccd
 		x ^= x >> 33
-		return uint32(x) & cowReadGateMask
+		return uint32(x)
 	}
 	var h uint32 = 2166136261
 	for _, b := range key {
@@ -454,7 +462,11 @@ func cowReadStripe(key []byte) uint32 {
 	h ^= h >> 16
 	h *= 0x85ebca6b
 	h ^= h >> 13
-	return h & cowReadGateMask
+	return h
+}
+
+func cowReadStripe(key []byte) uint32 {
+	return cowReadKeyHash(key) & cowReadGateMask
 }
 
 type cowCaptureCallStripe struct {
