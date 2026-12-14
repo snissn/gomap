@@ -79,7 +79,25 @@ A segment is eligible only when all of the following hold:
 2. the exact opened file identity remains stable through scan and immediate
    pre-unlink revalidation;
 3. a full frame scan validates the segment header and derives a complete
-   min/max LSN range from contents rather than from the filename;
+   min/max LSN range from contents rather than from the filename, **or** for an
+   already-closed non-active segment freshly created and sealed in the current
+   process (`inProcess == true` from creation through rotation, never
+   pre-existing before `Open()`), a bounded per-lane in-process
+   `SealedCommandWALSegmentSummary` (max 256 entries per lane, evicted on
+   unlink and cleared on `Close()`) passes every fail-closed hit predicate:
+   - a cached summary exists for `(lane, seq)`;
+   - `rootpublication.SamePhysicalIdentity(identity, summary.Identity)` holds
+     on the opened cleanup descriptor;
+   - `info.Size() == summary.FileSize` (and for stream segments,
+     `info.ModTime().Equal(summary.ModTime)` when recorded);
+   - `summary.ContiguousLSNs == true` (so the exact segment LSN set is the
+     contiguous range `[summary.MinLSN, summary.MaxLSN]` without gaps or
+     duplicates);
+   - `db.frameCipher == nil`, `db.testCommandWALCleanupHooks == nil`, and
+     `!durabilitycut.Enabled()`.
+   Any miss, pre-open/reopened segment, size/identity/mtime mismatch,
+   non-contiguous LSN range, encrypted WAL, durability cut, or test hook fails
+   closed to the full disk frame scan;
 4. complete LSNs in the retained replay interval
    `(cleanupThrough, durableWALLSN]` form one duplicate-free contiguous
    lineage; frames at or below the cleanup frontier may be sparse after
@@ -109,21 +127,38 @@ Ordinary cleanup is serialized per DB and follows this order:
    durable-publication lock;
 3. capture the journal namespace snapshot and reject pending rotation or
    successor ownership;
-4. scan every typed command segment completely and bind the exact decisions to
-   the proof. `CleanupCommandWALCoveredPrefix` takes the same path when a
+4. validate every typed command segment and bind the exact decisions to the
+   proof. For already-closed non-active segments in single-lane
+   `StartCommandWALClosedSegmentPreScan`, multi-lane
+   `startCommandWALClosedSegmentPoolPreScanLocked`, and synchronous
+   `commandWALCleanupScan.scanFile` (checkpoint, Close, and explicit
+   `CleanupCommandWALCoveredSegments`), cleanup first opens the segment,
+   checks `Stat()` and `rootpublication.StableIdentityFromFile`, and consults
+   the in-process sealed-segment summary cache under the fail-closed predicates
+   in eligibility rule 3. On a verified hit, cleanup skips disk payload reads
+   and CRC32 re-scans (`scannedBytes = 0`), populates the contiguous replay
+   lineage range `[MinLSN, MaxLSN]` directly from the immutable summary,
+   increments `treedb.command_wal.cleanup.cached_summary_hits_total`, and
+   proceeds through the exact same `WithCleanupScanSnapshot` proof, identity
+   revalidation, delete-lease, and unlink steps below (evicting the summary on
+   unlink). On any miss, mismatch, pre-open segment, or non-contiguous LSN
+   range, cleanup falls back cleanly to the full disk frame scan.
+   `CleanupCommandWALCoveredPrefix` takes the same path when a
    caller invokes it directly as when the deferred automatic checkpoint invokes
-   it after releasing writer admission. On a canonical single-lane inventory
-   with at least two sealed predecessors, select up to eight of the oldest
-   predecessors. When each selected predecessor uses the active file's format,
-   release append exclusion to scan the prefix through retained handles.
-   Reacquire exclusion to verify prefix links and identities, confirm captured
-   sizes and modification times for sealed streams, and finish scanning the
-   suffix. Ineligible inventories, `CleanupCommandWALCoveredSegments`,
-   synchronous checkpoint and Close keep the complete scan under exclusion.
-   Stream cleanup through `CleanupCommandWALCoveredPrefix` reuses a bounded
-   read-ahead buffer for closed stream segments. Frame validation and WAL
-   offsets use the bytes consumed by the decoder, including on short reads.
-   Active streams and fixed containers keep their original readers;
+   it after releasing writer admission, always executing detached-read full
+   frame validation rather than consuming cached summaries. On a canonical
+   single-lane inventory with at least two sealed predecessors, select up to
+   eight of the oldest predecessors. When each selected predecessor uses the
+   active file's format, release append exclusion to scan the prefix through
+   retained handles. Reacquire exclusion to verify prefix links and identities,
+   confirm captured sizes and modification times for sealed streams, and finish
+   scanning the suffix. Ineligible inventories,
+   `CleanupCommandWALCoveredSegments`, synchronous checkpoint and Close keep
+   validation under exclusion. Stream cleanup through
+   `CleanupCommandWALCoveredPrefix` reuses a bounded read-ahead buffer for
+   closed stream segments. Frame validation and WAL offsets use the bytes
+   consumed by the decoder, including on short reads. Active streams and fixed
+   containers keep their original readers;
 5. reacquire the durable-publication lock, freshly validate current root
    runtime, and require its minimum cleanup frontier and durable WAL LSN not to
    have regressed below the captured authority;
@@ -173,7 +208,8 @@ The `treedb.command_wal.cleanup.*` stats expose:
 
 - proof count/time, cleanup frontier, durable WAL LSN, selected/older root
   commit sequences, capture epoch, and namespace generation;
-- scan count/time, scanned frames, and scanned bytes;
+- scan count/time, scanned frames, scanned bytes, and cached sealed-segment
+  summary hits (`cached_summary_hits_total`);
 - covered, retained, and removed segments/bytes;
 - retained reasons: active, uncovered, pinned, and error;
 - cleanup retries and total cleanup latency;
