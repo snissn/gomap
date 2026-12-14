@@ -71,6 +71,11 @@ type BSONSetUpdateBatchItem struct {
 	DocumentID []byte
 	Fields     []BSONSetField
 	Spec       BSONSetUpdateSpec
+	// Match, if non-nil, is evaluated against the current stored BSON document
+	// before applying Fields. Returning (false, nil) leaves the document
+	// untouched and reports Matched=false, Modified=false. Callers must not
+	// mutate or retain the slice passed to Match.
+	Match func(current []byte) (bool, error)
 }
 
 // Prepare validates item.Fields and populates item.Spec in place so subsequent
@@ -557,6 +562,7 @@ func prepareBSONSetUpdateBatchItems(items []BSONSetUpdateBatchItem) ([]updateBat
 	}
 	for i := range items {
 		out[i] = newBSONSetUpdateBatchItem(items[i].DocumentID, specs[i])
+		out[i].bsonSetMatch = items[i].Match
 	}
 	return out, nil
 }
@@ -625,6 +631,34 @@ func prepareBSONSetUpdateSpecsInto(items []BSONSetUpdateBatchItem, dst []bsonSet
 			}
 			dst[i] = spec
 		}
+		return dst, nil
+	}
+	// Fast path for large batches already sorted in strictly ascending
+	// DocumentID order (common for indexed range/equality scans): verify strict
+	// ordering in O(N) with zero hash-map allocations, falling back to the hash
+	// table only if an out-of-order key is encountered.
+	sorted := true
+	for i, item := range items {
+		if len(item.DocumentID) == 0 {
+			return nil, fmt.Errorf("collections: document id cannot be empty at index %d", i)
+		}
+		if i > 0 {
+			cmp := bytes.Compare(items[i-1].DocumentID, item.DocumentID)
+			if cmp == 0 {
+				return nil, fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
+			}
+			if cmp > 0 {
+				sorted = false
+				break
+			}
+		}
+		spec, err := resolveBSONSetUpdate(item)
+		if err != nil {
+			return nil, updateBatchItemError(i, err)
+		}
+		dst[i] = spec
+	}
+	if sorted {
 		return dst, nil
 	}
 	seen := make(map[uint64]int, n)
@@ -979,15 +1013,25 @@ func (u bsonSetUpdate) appendReplacementNoSameShape(dst, current []byte) (return
 // exists in current with the exact same BSON type and byte length. Callers MUST
 // exclusively own current and must not retain any immutable alias to it.
 func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok bool) {
+	changed, ok, _ = u.patchSameShapeOrDetectPureAppend(current)
+	return changed, ok
+}
+
+// patchSameShapeOrDetectPureAppend mutates current in place when every $set
+// field already exists in current with the exact same BSON type and byte
+// length. When current is a validated BSON document and none of u.fields exist
+// in it, it returns pureAppend=true (without mutating current) so callers can
+// append the new fields directly without rescanning current.
+func (u bsonSetUpdate) patchSameShapeOrDetectPureAppend(current []byte) (changed bool, ok bool, pureAppend bool) {
 	if len(u.fields) == 0 {
-		return false, true
+		return false, true, false
 	}
 	if len(current) < 5 {
-		return false, false
+		return false, false, false
 	}
 	docEnd := int(int32(binary.LittleEndian.Uint32(current[:4])))
 	if docEnd < 5 || docEnd > len(current) || current[docEnd-1] != 0x00 {
-		return false, false
+		return false, false, false
 	}
 	var usedInline [8]bool
 	used := usedInline[:]
@@ -1003,12 +1047,13 @@ func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok b
 	var patchesInline [8]sameShapePatch
 	patchCount := 0
 	patchesOverflow := false
+	anyUsed := false
 	remaining := current[4:docEnd]
 	for len(remaining) > 1 {
 		elemStart := docEnd - len(remaining)
 		elemType, elemKey, valData, elemLen, elemOK := nextBSONElement(remaining)
 		if !elemOK {
-			return false, false
+			return false, false, false
 		}
 		remaining = remaining[elemLen:]
 		fieldIdx := u.fieldIndexBytes(elemKey)
@@ -1016,12 +1061,13 @@ func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok b
 			continue
 		}
 		used[fieldIdx] = true
+		anyUsed = true
 		field := u.fields[fieldIdx]
 		if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
 			continue
 		}
 		if elemType != bsoncore.Type(field.Value.Type) || len(valData) != len(field.Value.Value) {
-			return false, false
+			return false, false, false
 		}
 		valueOffset := elemStart + elemLen - len(valData)
 		if patchCount < len(patchesInline) {
@@ -1033,15 +1079,18 @@ func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok b
 		changed = true
 	}
 	if len(remaining) != 1 || remaining[0] != 0x00 {
-		return false, false
+		return false, false, false
+	}
+	if !anyUsed {
+		return false, false, true
 	}
 	for _, fieldUsed := range used {
 		if !fieldUsed {
-			return false, false
+			return false, false, false
 		}
 	}
 	if !changed {
-		return false, true
+		return false, true, false
 	}
 	if !patchesOverflow {
 		for i := 0; i < patchCount; i++ {
@@ -1067,7 +1116,32 @@ func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok b
 			copy(current[valueOffset:valueOffset+len(field.Value.Value)], field.Value.Value)
 		}
 	}
-	return true, true
+	return true, true, false
+}
+
+// appendPureAppendReplacementWithCapHint builds a replacement document for a
+// pre-validated BSON document where none of u.fields already exist, avoiding a
+// second element-by-element scan of current.
+func (u bsonSetUpdate) appendPureAppendReplacementWithCapHint(current []byte, growCapHint int) []byte {
+	docEnd := int(int32(binary.LittleEndian.Uint32(current[:4])))
+	needCap := docEnd
+	for _, field := range u.fields {
+		needCap += 1 + len(field.Key) + 1 + len(field.Value.Value)
+	}
+	if growCapHint > needCap {
+		needCap = growCapHint
+	}
+	out := make([]byte, 4, needCap)
+	out = append(out, current[4:docEnd-1]...)
+	for _, field := range u.fields {
+		out = bsoncore.AppendValueElement(out, field.Key, bsoncore.Value{
+			Type: bsoncore.Type(field.Value.Type),
+			Data: field.Value.Value,
+		})
+	}
+	out = append(out, 0x00)
+	binary.LittleEndian.PutUint32(out[:4], uint32(len(out)))
+	return out
 }
 
 func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned []byte, replacement []byte, changed bool, ok bool, err error) {
@@ -1162,6 +1236,29 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 		}
 	}
 	return out, out[start:len(out):len(out)], true, true, nil
+}
+
+func callBSONSetMatchCallback(match func([]byte) (bool, error), current []byte) (matched bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			matched = false
+			err = collectionUpdatePanicError("structured", recovered)
+		}
+	}()
+	return match(current)
+}
+
+func callBSONSetUpdatePatchInPlaceOrPureAppend(update bsonSetUpdate, current []byte) (modified bool, sameShape bool, pureAppend bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			modified = false
+			sameShape = false
+			pureAppend = false
+			err = collectionUpdatePanicError("structured", recovered)
+		}
+	}()
+	modified, sameShape, pureAppend = update.patchSameShapeOrDetectPureAppend(current)
+	return modified, sameShape, pureAppend, nil
 }
 
 func callBSONSetUpdatePatchInPlace(update bsonSetUpdate, current []byte) (modified bool, sameShape bool, err error) {

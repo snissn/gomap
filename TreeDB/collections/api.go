@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"runtime"
 	"runtime/pprof"
 	"slices"
@@ -296,6 +297,7 @@ type updateBatchItem struct {
 	typedProjection               *trustedFloat32Projection
 	typedRetained                 []byte
 	bsonSet                       bsonSetUpdate
+	bsonSetMatch                  func([]byte) (bool, error)
 	hasBSONSet                    bool
 	allowTemplateV1StoredDocument bool
 	trustedRowSchema              bool
@@ -20332,10 +20334,11 @@ func waitBeforeCollectionMutationRetry(attempt int) {
 		return
 	}
 	shift := attempt - 4
-	if shift > 6 {
-		shift = 6
+	if shift > 7 {
+		shift = 7
 	}
-	time.Sleep(time.Duration(1<<shift) * time.Microsecond)
+	maxUs := int64(1) << shift
+	time.Sleep(time.Duration(1+rand.Int64N(maxUs)) * time.Microsecond)
 }
 
 func collectionMutationRetryExhausted(err error) error {
@@ -22852,6 +22855,19 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 				return nil, updateBatchItemError(i, err)
 			}
 			current.buffered = false
+		}
+		if item.hasBSONSet && item.bsonSetMatch != nil {
+			matchedOne, matchErr := callBSONSetMatchCallback(item.bsonSetMatch, current.value)
+			if matchErr != nil {
+				_ = snap.Close()
+				return nil, updateBatchItemError(i, matchErr)
+			}
+			if !matchedOne {
+				if !current.buffered {
+					currentScratch = current.value[:0]
+				}
+				continue
+			}
 		}
 		results[i].Matched = true
 		var currentID bsonIDSnapshot

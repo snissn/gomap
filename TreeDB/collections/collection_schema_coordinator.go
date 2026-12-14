@@ -206,6 +206,7 @@ type collectionSchemaCoordinator struct {
 	nativeUpdateCommitMu          sync.Mutex
 	nativeUpdateCommitActive      bool
 	nativeUpdateCommitPending     []*nativeUpdateCommitItem
+	nativeSingleRetryKeyMu        [64]nativeSingleRetryStripe
 	schemaMu                      sync.RWMutex
 	// namespaceEpoch is incremented under schemaMu.Lock whenever this
 	// collection name is dropped or renamed away, fencing stale handles from

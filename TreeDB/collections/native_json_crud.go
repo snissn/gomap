@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 	"unsafe"
 
@@ -111,6 +112,8 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 	}
 	primaryOnlyBSONSet := bsonItems != nil &&
 		nativeBSONSetMeta(&g.probe.meta) &&
+		g.probe.meta.Options.ColumnSidecars == nil &&
+		g.probe.meta.Options.RowSchema == nil &&
 		len(g.probe.meta.TextIndexes) == 0 &&
 		len(g.probe.meta.VectorIndexes) == 0 &&
 		g.typed == nil &&
@@ -122,11 +125,12 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		if len(bsonItems) == 0 {
 			return nil, true, nil
 		}
-		skipOpeningClone = len(bsonItems) > 1 && len(g.probe.meta.Indexes) == 0 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
+		skipOpeningClone = len(bsonItems) > 1 && !c.manager.changeStreamEnabled() && !c.RLSEnabled()
 		results, err = tx.updatePrimaryOnlyBSONSetBatchIntoDstWithOptions("", bsonItems, resultDst, skipOpeningClone)
 	} else {
+		var bsonMatchUnmatched []bool
 		if bsonItems != nil {
-			items, err = tx.prepareNativeBSONSetItems(c.name, bsonItems)
+			items, bsonMatchUnmatched, err = tx.prepareNativeBSONSetItemsWithMatch(c.name, bsonItems)
 			if err != nil {
 				return nil, false, err
 			}
@@ -149,6 +153,13 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 			return make([]UpdateBatchResult, count), false, nil
 		}
 		results, err = tx.UpdateBatch(items)
+		if err == nil && len(bsonMatchUnmatched) != 0 {
+			for i, skip := range bsonMatchUnmatched {
+				if skip && i < len(results) {
+					results[i].Matched = false
+				}
+			}
+		}
 	}
 	if err != nil {
 		return nil, false, err
@@ -776,8 +787,18 @@ func bsonSetFieldsMayTouchAnyIndexPtr(meta *CollectionMeta, items []BSONSetUpdat
 	if !nativeBSONSetMeta(meta) || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
 		return true
 	}
-	for _, item := range items {
-		for _, field := range item.effectiveFields() {
+	var (
+		prevFieldsPtr *BSONSetField
+		prevFieldsLen int
+		hasPrevFields bool
+	)
+	for i := range items {
+		fields := items[i].effectiveFields()
+		fieldsPtr := unsafe.SliceData(fields)
+		if hasPrevFields && len(fields) == prevFieldsLen && fieldsPtr == prevFieldsPtr {
+			continue
+		}
+		for _, field := range fields {
 			if field.Key == "" {
 				return true
 			}
@@ -802,6 +823,9 @@ func bsonSetFieldsMayTouchAnyIndexPtr(meta *CollectionMeta, items []BSONSetUpdat
 				}
 			}
 		}
+		prevFieldsPtr = fieldsPtr
+		prevFieldsLen = len(fields)
+		hasPrevFields = true
 	}
 	return false
 }
@@ -1997,31 +2021,84 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 	}
 }
 
+type nativeSingleRetryStripe struct {
+	mu      sync.Mutex
+	waiters atomic.Int32
+}
+
+func nativeRetryKeyStripe(id []byte) uint32 {
+	var h uint32 = 2166136261
+	for _, b := range id {
+		h ^= uint32(b)
+		h *= 16777619
+	}
+	return h & 63
+}
+
 func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	var lastErr error
+	retryGateThreshold := 2
+	if changeOp == ChangeOpReplace && !c.RLSEnabled() {
+		retryGateThreshold = 1
+	}
+	var retryStripe *nativeSingleRetryStripe
+	if c != nil && c.nativeJSON != nil && c.nativeJSON.db != nil {
+		if coord := collectionSchemaCoordinatorForDBCollection(c.nativeJSON.db, c.name); coord != nil {
+			retryStripe = &coord.nativeSingleRetryKeyMu[nativeRetryKeyStripe(id)]
+		}
+	}
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		items := [...]UpdateBatchItem{{DocumentID: id, Update: update}}
-		var results []UpdateBatchResult
-		var err error
-		if changeOp == ChangeOpReplace {
-			if c.manager.isClosing() {
-				return false, false, backenddb.ErrClosed
-			}
-			lockVector, _, lockErr := c.prepareNativeProducerMutationLock()
-			if lockErr != nil {
-				err = lockErr
-			} else {
-				tx, txErr := c.nativeJSON.beginPreparedPooled(c.name)
-				if txErr != nil {
-					lockVector.unlock()
-					err = txErr
-				} else {
-					results, _, err = c.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx, items[:], updateBatchModeAny, nil, nil, nil, nil, changeOp, replaceDoc, nil)
-					lockVector.unlock()
+		var (
+			results []UpdateBatchResult
+			err     error
+			closed  bool
+		)
+		func() {
+			if retryStripe != nil && !durabilitycut.Enabled() {
+				retrying := attempt >= retryGateThreshold
+				if retrying {
+					retryStripe.waiters.Add(1)
+					defer retryStripe.waiters.Add(-1)
+				}
+				if retrying || retryStripe.waiters.Load() > 0 {
+					retryStripe.mu.Lock()
+					defer retryStripe.mu.Unlock()
+					// Wait for any in-flight change-stream durable commit to
+					// publish its new cut before capturing a fresh snapshot so
+					// retrying hot-key writers don't spin against an active fsync.
+					if c.manager != nil && c.manager.changeStreamEnabled() {
+						if commitMu := c.manager.changeStreamCommitLock(); commitMu != nil {
+							commitMu.Lock()
+							commitMu.Unlock()
+						}
+					}
 				}
 			}
-		} else {
-			results, err = c.nativeUpdateBatch(items[:])
+			items := [...]UpdateBatchItem{{DocumentID: id, Update: update}}
+			if changeOp == ChangeOpReplace {
+				if c.manager.isClosing() {
+					closed = true
+					return
+				}
+				lockVector, _, lockErr := c.prepareNativeProducerMutationLock()
+				if lockErr != nil {
+					err = lockErr
+				} else {
+					tx, txErr := c.nativeJSON.beginPreparedPooled(c.name)
+					if txErr != nil {
+						lockVector.unlock()
+						err = txErr
+					} else {
+						results, _, err = c.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx, items[:], updateBatchModeAny, nil, nil, nil, nil, changeOp, replaceDoc, nil)
+						lockVector.unlock()
+					}
+				}
+			} else {
+				results, err = c.nativeUpdateBatch(items[:])
+			}
+		}()
+		if closed {
+			return false, false, backenddb.ErrClosed
 		}
 		if nativeSingleMutationRetryable(err) {
 			lastErr = err
