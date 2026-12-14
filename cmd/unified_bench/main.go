@@ -3095,6 +3095,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			name := strings.ToLower(strings.TrimSpace(db.Name()))
 			return strings.Contains(name, "vlog=dict") || strings.Contains(name, "vlog_dict=on")
 		}
+		var batchSetValSlab []byte
+		if valSrc.unique && cfg.ValueSize > 0 && cfg.BatchSize > 0 {
+			batchSetValSlab = make([]byte, cfg.BatchSize*cfg.ValueSize)
+		}
 		if shouldWarmupDictBatchWrite() {
 			warmupKeys := total / 4
 			if warmupKeys < cfg.BatchSize {
@@ -3181,10 +3185,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 				} else {
 					var key [maxBenchKeyBytes]byte
-					var valBuf []byte
-					if valSrc.unique && cfg.ValueSize > 0 {
-						valBuf = make([]byte, cfg.ValueSize)
-					}
 					for j := i; j < end; j++ {
 						var keyView []byte
 						if precomputeKeys {
@@ -3192,7 +3192,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						} else {
 							keyView = encodeKey(key[:0], uint64(j)+warmupBase)
 						}
-						value := valSrc.valueFor(valPos, valBuf)
+						var dst []byte
+						if batchSetValSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = batchSetValSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
 						valPos++
 						if err := batch.Set(keyView, value); err != nil {
 							return 0, fmt.Errorf("%s warmup: set: %w", testLabel, err)
@@ -3321,10 +3326,6 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			} else {
 				var key [maxBenchKeyBytes]byte
-				var valBuf []byte
-				if valSrc.unique && cfg.ValueSize > 0 {
-					valBuf = make([]byte, cfg.ValueSize)
-				}
 				for j := i; j < end; j++ {
 					var keyView []byte
 					if precomputeKeys {
@@ -3333,7 +3334,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						keyView = encodeKey(key[:0], keyspacePlan.BatchWriteBase+uint64(j))
 					}
 					batchKeyBytes += int64(len(keyView))
-					value := valSrc.valueFor(valPos, valBuf)
+					var dst []byte
+					if batchSetValSlab != nil {
+						off := (j - i) * cfg.ValueSize
+						dst = batchSetValSlab[off : off+cfg.ValueSize]
+					}
+					value := valSrc.valueFor(valPos, dst)
 					valPos++
 					if err := batch.Set(keyView, value); err != nil {
 						return 0, fmt.Errorf("%s: set: %w", testLabel, err)
@@ -3397,9 +3403,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			return errors.New("batch_delete_range: empty value source")
 		}
 		var k [maxBenchKeyBytes]byte
-		var valBuf []byte
-		if valSrc.unique && cfg.ValueSize > 0 {
-			valBuf = make([]byte, cfg.ValueSize)
+		var batchValSlab []byte
+		if valSrc.unique && cfg.ValueSize > 0 && cfg.BatchSize > 0 {
+			batchValSlab = make([]byte, cfg.BatchSize*cfg.ValueSize)
 		}
 		valPos := uint64(0)
 		for i := 0; i < cfg.Keys; i += cfg.BatchSize {
@@ -3418,7 +3424,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			for j := i; j < end; j++ {
 				key := encodeKey(k[:0], uint64(j))
-				value := valSrc.valueFor(valPos, valBuf)
+				var dst []byte
+				if batchValSlab != nil {
+					off := (j - i) * cfg.ValueSize
+					dst = batchValSlab[off : off+cfg.ValueSize]
+				}
+				value := valSrc.valueFor(valPos, dst)
 				valPos++
 				if err := batch.Set(key, value); err != nil {
 					_ = batch.Close()
@@ -4064,6 +4075,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}()
 
 			// Reset timer to exclude setup
+			var batchSetValSlab []byte
+			if valSrc.unique && cfg.ValueSize > 0 && batchSize > 0 {
+				batchSetValSlab = make([]byte, batchSize*cfg.ValueSize)
+			}
 			start := time.Now()
 			pc := newPeriodicCheckpoint(cfg)
 			valPos := uint64(0)
@@ -4115,14 +4130,15 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 						}
 					}
 				} else {
-					var valBuf []byte
-					if valSrc.unique && cfg.ValueSize > 0 {
-						valBuf = make([]byte, cfg.ValueSize)
-					}
 					for j := i; j < end; j++ {
 						key := allKeys.at(j)
 						batchKeyBytes += int64(len(key))
-						value := valSrc.valueFor(valPos, valBuf)
+						var dst []byte
+						if batchSetValSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = batchSetValSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
 						valPos++
 						if err := batch.Set(key, value); err != nil {
 							return 0, fmt.Errorf("batch_random: set: %w", err)
@@ -4222,9 +4238,9 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			total := cfg.Keys
 			batchSize := 100 // Pathological: small enough to hurt if not buffered, sequential to trigger streaming
 			var k [maxBenchKeyBytes]byte
-			var valBuf []byte
-			if valSrc.unique && cfg.ValueSize > 0 {
-				valBuf = make([]byte, cfg.ValueSize)
+			var batchValSlab []byte
+			if valSrc.unique && cfg.ValueSize > 0 && batchSize > 0 {
+				batchValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			valPos := uint64(0)
 
@@ -4247,7 +4263,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				for j := i; j < end; j++ {
 					key := encodeKey(k[:0], keyspacePlan.SeqWriteBase+uint64(j)) // Sequential
 					batchKeyBytes += int64(len(key))
-					value := valSrc.valueFor(valPos, valBuf)
+					var dst []byte
+					if batchValSlab != nil {
+						off := (j - i) * cfg.ValueSize
+						dst = batchValSlab[off : off+cfg.ValueSize]
+					}
+					value := valSrc.valueFor(valPos, dst)
 					valPos++
 					if err := batch.Set(key, value); err != nil {
 						_ = batch.Close()
@@ -4287,8 +4308,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			}
 			var k [maxBenchKeyBytes]byte
 			var valBuf []byte
+			var batchValSlab []byte
 			if valSrc.unique && cfg.ValueSize > 0 {
 				valBuf = make([]byte, cfg.ValueSize)
+				batchValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			valPos := uint64(0)
 
@@ -4313,7 +4336,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					for j := i; j < end; j++ {
 						key := encodeKey(k[:0], uint64(rng.Intn(total*10)))
 						batchKeyBytes += int64(len(key))
-						value := valSrc.valueFor(valPos, valBuf)
+						var dst []byte
+						if batchValSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = batchValSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
 						valPos++
 						if err := batch.Set(key, value); err != nil {
 							_ = batch.Close()
@@ -4378,8 +4406,10 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 				}
 			}
 			var valBuf []byte
+			var batchValSlab []byte
 			if valSrc.unique && cfg.ValueSize > 0 {
 				valBuf = make([]byte, cfg.ValueSize)
+				batchValSlab = make([]byte, batchSize*cfg.ValueSize)
 			}
 			valPos := uint64(0)
 			// Build a bounded random 32-byte key pool specifically for this workload.
@@ -4420,7 +4450,12 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 					}
 					for j := i; j < end; j++ {
 						key := datasetKeys[rng.Intn(len(datasetKeys))]
-						value := valSrc.valueFor(valPos, valBuf)
+						var dst []byte
+						if batchValSlab != nil {
+							off := (j - i) * cfg.ValueSize
+							dst = batchValSlab[off : off+cfg.ValueSize]
+						}
+						value := valSrc.valueFor(valPos, dst)
 						valPos++
 						if err := batch.Set(key, value); err != nil {
 							_ = batch.Close()

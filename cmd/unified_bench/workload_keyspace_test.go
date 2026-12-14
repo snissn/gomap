@@ -912,3 +912,109 @@ func TestReadKeyOracle_DatasetWritesWithEncodedRandomRead(t *testing.T) {
 		})
 	}
 }
+
+type deferredCopyBatchDB struct {
+	name string
+	mu   sync.RWMutex
+	data map[string][]byte
+}
+
+func (d *deferredCopyBatchDB) Name() string { return d.name }
+func (d *deferredCopyBatchDB) Close() error { return nil }
+func (d *deferredCopyBatchDB) Get(key []byte) ([]byte, error) {
+	d.mu.RLock()
+	v, ok := d.data[string(key)]
+	d.mu.RUnlock()
+	if !ok {
+		return nil, nil
+	}
+	return append([]byte(nil), v...), nil
+}
+func (d *deferredCopyBatchDB) Set(key, value []byte) error {
+	d.mu.Lock()
+	d.data[string(key)] = append([]byte(nil), value...)
+	d.mu.Unlock()
+	return nil
+}
+func (d *deferredCopyBatchDB) Delete(key []byte) error {
+	d.mu.Lock()
+	delete(d.data, string(key))
+	d.mu.Unlock()
+	return nil
+}
+func (d *deferredCopyBatchDB) NewBatch() (kvstore.Batch, error) {
+	return &deferredCopyBatch{db: d}, nil
+}
+
+type deferredCopyBatch struct {
+	db  *deferredCopyBatchDB
+	ops []mockBatchOp
+}
+
+// Set intentionally retains the caller's value slice by reference until Commit
+// (matching BboltBatch / Bucket.Put semantics) to catch aliasing bugs.
+func (b *deferredCopyBatch) Set(key, value []byte) error {
+	b.ops = append(b.ops, mockBatchOp{
+		key: append([]byte(nil), key...),
+		val: value,
+	})
+	return nil
+}
+func (b *deferredCopyBatch) Delete(key []byte) error {
+	b.ops = append(b.ops, mockBatchOp{key: append([]byte(nil), key...), del: true})
+	return nil
+}
+func (b *deferredCopyBatch) Commit() error {
+	b.db.mu.Lock()
+	for _, op := range b.ops {
+		if op.del {
+			delete(b.db.data, string(op.key))
+		} else {
+			b.db.data[string(op.key)] = append([]byte(nil), op.val...)
+		}
+	}
+	b.db.mu.Unlock()
+	b.ops = b.ops[:0]
+	return nil
+}
+func (b *deferredCopyBatch) CommitSync() error { return b.Commit() }
+func (b *deferredCopyBatch) Close() error      { return nil }
+
+func TestValueUnique_BatchValuesImmutableUntilCommit(t *testing.T) {
+	for _, wl := range []string{"batch_write", "batch_random", "batch_small_seq", "update_fork_choice"} {
+		t.Run(wl, func(t *testing.T) {
+			dbName := "mock_deferred_batch_" + wl
+			db := &deferredCopyBatchDB{name: dbName, data: make(map[string][]byte)}
+			orig := dbFactories
+			copied := make(map[string]DBFactory, len(orig)+1)
+			for k, v := range orig {
+				copied[k] = v
+			}
+			copied[dbName] = func(string) (kvstore.DB, error) { return db, nil }
+			dbFactories = copied
+			t.Cleanup(func() { dbFactories = orig })
+
+			_, err := runBenchmark(BenchConfig{
+				Keys:         120,
+				ValueSize:    64,
+				BatchSize:    40,
+				ValuePattern: "random",
+				ValueUnique:  true,
+				DBsArg:       dbName,
+				TestsArg:     wl,
+				SeedUsed:     3,
+			})
+			if err != nil {
+				t.Fatalf("runBenchmark(%s): %v", wl, err)
+			}
+			seen := make(map[string]struct{}, len(db.data))
+			for _, v := range db.data {
+				seen[string(v)] = struct{}{}
+			}
+			if len(seen) != len(db.data) || len(seen) < 50 {
+				t.Fatalf("%s deferred-copy batch saw only %d distinct values across %d keys (aliased value buffer before Commit)",
+					wl, len(seen), len(db.data))
+			}
+		})
+	}
+}
