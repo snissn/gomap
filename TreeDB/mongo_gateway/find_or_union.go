@@ -9,7 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-const orUnionDefaultFetchBatchSize = 64
+const orUnionDefaultFetchBatchSize = 128
 
 var errOrUnionStop = errors.New("mongo gateway or union early stop")
 
@@ -334,7 +334,7 @@ func (s *Server) findOrUnionUnsortedDocuments(col *collections.Collection, meta 
 	if orPlan.allEmpty {
 		return nil, true, nil
 	}
-	docs, err := s.executeOrUnion(col, view, decoder, plan, orPlan, true, s.maxFindScanDocuments())
+	docs, err := s.executeOrUnion(col, meta, view, decoder, plan, orPlan, true, s.maxFindScanDocuments())
 	return docs, true, err
 }
 
@@ -350,11 +350,11 @@ func (s *Server) findOrUnionCandidateDocuments(col *collections.Collection, meta
 	if orPlan.allEmpty {
 		return nil, true, nil
 	}
-	docs, err := s.executeOrUnion(col, view, decoder, plan, orPlan, false, maxDocuments)
+	docs, err := s.executeOrUnion(col, meta, view, decoder, plan, orPlan, false, maxDocuments)
 	return docs, true, err
 }
 
-func (s *Server) executeOrUnion(col *collections.Collection, view *collections.CollectionReadView, decoder findDocumentDecoder, plan findPlan, orPlan orUnionPlan, unsorted bool, maxDocuments int) ([]wire.Document, error) {
+func (s *Server) executeOrUnion(col *collections.Collection, meta collections.CollectionMeta, view *collections.CollectionReadView, decoder findDocumentDecoder, plan findPlan, orPlan orUnionPlan, unsorted bool, maxDocuments int) ([]wire.Document, error) {
 	if view == nil {
 		localView, err := col.OpenCollectionReadView()
 		if err != nil {
@@ -367,17 +367,26 @@ func (s *Server) executeOrUnion(col *collections.Collection, view *collections.C
 	if unsorted && plan.limit > 0 {
 		initDocsCap = min(int(plan.limit), orUnionDefaultFetchBatchSize)
 	}
+	nonEmptyBranches := 0
+	for _, b := range orPlan.branches {
+		if b.kind != orUnionBranchEmpty {
+			nonEmptyBranches++
+		}
+	}
 	exec := orUnionExecutor{
-		col:            col,
-		view:           view,
-		decoder:        decoder,
-		plan:           plan,
-		maxDocuments:   maxDocuments,
-		unsorted:       unsorted,
-		seenIDs:        make(map[string]struct{}, min(orUnionDefaultFetchBatchSize, max(maxDocuments, 16))),
-		pendingIDs:     make([][]byte, 0, orUnionDefaultFetchBatchSize),
-		pendingScratch: make([]byte, 0, orUnionDefaultFetchBatchSize*16),
-		docs:           make([]wire.Document, 0, initDocsCap),
+		col:               col,
+		view:              view,
+		decoder:           decoder,
+		plan:              plan,
+		matcher:           compileSinglePassBSONPlanMatcher(plan),
+		maxDocuments:      maxDocuments,
+		unsorted:          unsorted,
+		allowArrayInIndex: meta.Options.AllowArrayValuesInIndex,
+		nonEmptyBranches:  nonEmptyBranches,
+		initDocsCap:       initDocsCap,
+		pendingIDs:        make([][]byte, 0, min(orUnionDefaultFetchBatchSize, max(initDocsCap, 16))),
+		pendingScratch:    make([]byte, 0, min(orUnionDefaultFetchBatchSize, max(initDocsCap, 16))*16),
+		docs:              make([]wire.Document, 0, initDocsCap),
 	}
 	if err := exec.run(orPlan); err != nil {
 		return nil, err
@@ -386,16 +395,27 @@ func (s *Server) executeOrUnion(col *collections.Collection, view *collections.C
 }
 
 type orUnionExecutor struct {
-	col          *collections.Collection
-	view         *collections.CollectionReadView
-	decoder      findDocumentDecoder
-	plan         findPlan
-	maxDocuments int
-	unsorted     bool
+	col               *collections.Collection
+	view              *collections.CollectionReadView
+	decoder           findDocumentDecoder
+	plan              findPlan
+	matcher           singlePassBSONPlanMatcher
+	maxDocuments      int
+	unsorted          bool
+	allowArrayInIndex bool
+	nonEmptyBranches  int
+	initDocsCap       int
 
-	seenIDs        map[string]struct{}
+	seenIDs           map[string]struct{}
+	skipDedupBranch   bool
+	recordFirstBranch bool
+	firstBranchIDs    [][]byte
+	firstBranchArena  []byte
+
 	pendingIDs     [][]byte
 	pendingScratch []byte
+	docScratch     []byte
+	docArena       []byte
 
 	inspected int
 	matched   int
@@ -404,11 +424,50 @@ type orUnionExecutor struct {
 	overflow  bool
 }
 
+func (e *orUnionExecutor) branchUniqueIDs(branch orUnionBranchPlan) bool {
+	if e.allowArrayInIndex {
+		return false
+	}
+	if branch.kind == orUnionBranchIndexEq && !branch.idx.MultiKey && len(branch.pred.values) == 1 {
+		return true
+	}
+	if branch.kind == orUnionBranchPrimary && len(branch.pred.values) == 1 {
+		return true
+	}
+	return false
+}
+
+func (e *orUnionExecutor) ensureSeenIDs() {
+	if e.seenIDs != nil {
+		return
+	}
+	capHint := max(len(e.firstBranchIDs)*2, min(orUnionDefaultFetchBatchSize, max(e.maxDocuments, 16)))
+	e.seenIDs = make(map[string]struct{}, capHint)
+	for _, id := range e.firstBranchIDs {
+		e.seenIDs[string(id)] = struct{}{}
+	}
+	e.firstBranchIDs = nil
+	e.firstBranchArena = nil
+}
+
 func (e *orUnionExecutor) run(orPlan orUnionPlan) error {
+	nonEmptySeen := 0
 	for _, branch := range orPlan.branches {
 		if e.done {
 			break
 		}
+		if branch.kind == orUnionBranchEmpty {
+			continue
+		}
+		if nonEmptySeen == 0 && e.branchUniqueIDs(branch) {
+			e.skipDedupBranch = true
+			e.recordFirstBranch = e.nonEmptyBranches > 1
+		} else {
+			e.skipDedupBranch = false
+			e.recordFirstBranch = false
+			e.ensureSeenIDs()
+		}
+		nonEmptySeen++
 		if err := e.runBranch(branch); err != nil {
 			return err
 		}
@@ -530,8 +589,10 @@ func (e *orUnionExecutor) enqueueAndMaybeFlush(id []byte) (bool, error) {
 	if e.done {
 		return true, nil
 	}
-	if _, dup := e.seenIDs[string(id)]; dup {
-		return false, nil
+	if !e.skipDedupBranch {
+		if _, dup := e.seenIDs[string(id)]; dup {
+			return false, nil
+		}
 	}
 	if e.maxDocuments > 0 && e.inspected+len(e.pendingIDs) >= e.maxDocuments {
 		if len(e.pendingIDs) > 0 && e.unsorted && e.plan.limit > 0 {
@@ -545,7 +606,15 @@ func (e *orUnionExecutor) enqueueAndMaybeFlush(id []byte) (bool, error) {
 		e.overflow = true
 		return true, nil
 	}
-	e.seenIDs[string(id)] = struct{}{}
+	if e.skipDedupBranch {
+		if e.recordFirstBranch {
+			fStart := len(e.firstBranchArena)
+			e.firstBranchArena = append(e.firstBranchArena, id...)
+			e.firstBranchIDs = append(e.firstBranchIDs, e.firstBranchArena[fStart:len(e.firstBranchArena):len(e.firstBranchArena)])
+		}
+	} else {
+		e.seenIDs[string(id)] = struct{}{}
+	}
 	start := len(e.pendingScratch)
 	e.pendingScratch = append(e.pendingScratch, id...)
 	e.pendingIDs = append(e.pendingIDs, e.pendingScratch[start:len(e.pendingScratch):len(e.pendingScratch)])
@@ -586,6 +655,79 @@ func (e *orUnionExecutor) flushPending() error {
 	hasStats := e.plan.stats != nil
 	format := e.decoder.format
 	isBSON := format == collections.DocumentFormatBSON
+	if isBSON {
+		for _, id := range e.pendingIDs {
+			stored, storedFormat, found, err := e.view.GetIntoWithFormat(id, e.docScratch[:0])
+			e.docScratch = stored
+			if err != nil {
+				return err
+			}
+			e.inspected++
+			if hasStats {
+				e.plan.recordCandidate()
+			}
+			if !found || len(stored) == 0 {
+				continue
+			}
+			var doc wire.Document
+			if storedFormat == collections.DocumentFormatBSON {
+				if err := validateStoredBSONFrame(stored); err != nil {
+					return err
+				}
+				doc = wire.Document(stored)
+			} else {
+				decoded, err := e.decoder.decode(stored)
+				if err != nil {
+					return err
+				}
+				doc = decoded
+			}
+			budget := mongoQueryMaxDecimal128Normalizations
+			match, err := e.matcher.matchWithBudget(doc, &budget)
+			if err != nil {
+				return err
+			}
+			if !match {
+				continue
+			}
+			if e.unsorted && e.matched < int(e.plan.skip) {
+				e.matched++
+				continue
+			}
+			if hasStats {
+				e.plan.recordMaterialized()
+				e.plan.recordMaterializedBytes(len(doc))
+			}
+			if storedFormat == collections.DocumentFormatBSON {
+				if e.docArena == nil {
+					const maxInitialDocArenaBytes = 256 << 10
+					perDoc := len(doc) + 16
+					count := max(e.initDocsCap, 16)
+					initBytes := min(count*perDoc, maxInitialDocArenaBytes)
+					if initBytes < len(doc) {
+						initBytes = len(doc)
+					}
+					e.docArena = make([]byte, 0, initBytes)
+				}
+				start := len(e.docArena)
+				e.docArena = append(e.docArena, doc...)
+				end := len(e.docArena)
+				doc = wire.Document(e.docArena[start:end:end])
+			}
+			e.docs = append(e.docs, doc)
+			if e.unsorted {
+				e.matched++
+				if e.plan.limit > 0 && len(e.docs) >= int(e.plan.limit) {
+					e.done = true
+					return nil
+				}
+			}
+		}
+		if e.overflow && !e.done {
+			return fmt.Errorf("%w: Mongo gateway find candidate set exceeded %d documents", errMongoFindScanCapExceeded, e.maxDocuments)
+		}
+		return nil
+	}
 	hasTopPreds := len(e.plan.predicates) > 0
 	offset := 0
 	for offset < len(e.pendingIDs) {

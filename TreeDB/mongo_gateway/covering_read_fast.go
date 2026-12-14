@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -334,6 +335,313 @@ func coveringDistinctNumericBound(v collections.CoveringIndexValue, idxType coll
 	default:
 		return nil, false
 	}
+}
+
+func appendCoveringIndexValueBSONCore(dst []byte, key string, v collections.CoveringIndexValue) ([]byte, int, bool) {
+	if v.IsBSONTimestamp {
+		return bsoncore.AppendTimestampElement(dst, key, v.TimestampT, v.TimestampI), 8, true
+	}
+	if v.IsTime {
+		return bsoncore.AppendDateTimeElement(dst, key, v.Timestamp), 8, true
+	}
+	if v.IsObjectID {
+		oid, err := bson.ObjectIDFromHex(v.String)
+		if err != nil {
+			return dst, 0, false
+		}
+		return bsoncore.AppendObjectIDElement(dst, key, oid), 12, true
+	}
+	if v.IsDecimal {
+		return dst, 0, false
+	}
+	switch v.Kind {
+	case collections.ProjectedScalarBool:
+		return bsoncore.AppendBooleanElement(dst, key, v.Bool), 1, true
+	case collections.ProjectedScalarString:
+		return bsoncore.AppendStringElement(dst, key, v.String), 4 + len(v.String) + 1, true
+	default:
+		return dst, 0, false
+	}
+}
+
+func coveringDistinctSelectIndex(col *collections.Collection, field string, predicates []findPredicate, lower, upper collections.IndexRangeBound, sample any) (string, collections.IndexValueType, bool) {
+	var chosen string
+	var chosenType collections.IndexValueType
+	inspected, err := col.InspectNativeMeta(func(meta *collections.CollectionMeta) error {
+		if meta.Options.AllowArrayValuesInIndex {
+			return nil
+		}
+		for _, idx := range meta.Indexes {
+			// Legacy single-field typed indexes omit explicit null values even when
+			// Sparse==false, so an unfiltered distinct must fall back to document
+			// reads to preserve null values.
+			if len(predicates) == 0 && idx.ValueType != collections.IndexValueBSONOrderedV2 {
+				continue
+			}
+			if coveringIndexMatchesField(idx, field, sample) && coveringBoundsSafeForIndex(idx, lower, upper) {
+				chosen = idx.Name
+				chosenType = idx.ValueType
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil || !inspected {
+		meta := col.MetaView()
+		if meta.Options.AllowArrayValuesInIndex {
+			return "", "", false
+		}
+		for _, idx := range meta.Indexes {
+			if len(predicates) == 0 && idx.ValueType != collections.IndexValueBSONOrderedV2 {
+				continue
+			}
+			if coveringIndexMatchesField(idx, field, sample) && coveringBoundsSafeForIndex(idx, lower, upper) {
+				chosen = idx.Name
+				chosenType = idx.ValueType
+				break
+			}
+		}
+	}
+	return chosen, chosenType, chosen != ""
+}
+
+func tryCoveringDistinctDocument(ctx context.Context, col *collections.Collection, field string, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, maxScan, maxOutputBytes int) (wire.Document, bool, error) {
+	if col == nil || len(orBranches) > 0 || len(norBranches) > 0 || field == "" || field == "_id" {
+		return nil, false, nil
+	}
+	predField, lower, upper, sample, ok := buildCoveringRangeBounds(predicates)
+	if !ok {
+		return nil, false, nil
+	}
+	if len(predicates) > 0 && predField != field {
+		return nil, false, nil
+	}
+	chosen, chosenType, ok := coveringDistinctSelectIndex(col, field, predicates, lower, upper, sample)
+	if !ok {
+		return nil, false, nil
+	}
+	distinctLimit := 0
+	if maxScan > 0 && maxScan < math.MaxInt {
+		distinctLimit = maxScan + 1
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	res, err := col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
+		IndexName:      chosen,
+		Kind:           collections.CoveringIndexQueryDistinct,
+		Lower:          lower,
+		Upper:          upper,
+		Limit:          distinctLimit,
+		MaxScanEntries: int64(maxScan),
+	})
+	if errors.Is(err, collections.ErrCoveringIndexScanLimitExceeded) {
+		return nil, false, fmt.Errorf("Mongo gateway distinct requires a bounded scan and exceeded %d documents", maxScan)
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	if maxScan > 0 && len(res.DistinctValues) > maxScan {
+		return nil, false, fmt.Errorf("Mongo gateway distinct requires a bounded scan and exceeded %d documents", maxScan)
+	}
+	numericCount := 0
+	for _, dv := range res.DistinctValues {
+		if dv.Kind == collections.ProjectedScalarNull {
+			return nil, false, nil
+		}
+		if isCoveringNumericValue(dv) {
+			numericCount++
+			if numericCount > maxCoveringDistinctNumericSamples {
+				return nil, false, nil
+			}
+		}
+	}
+
+	var view *collections.CollectionReadView
+	var materializer *collections.StoredDocumentJSONMaterializer
+	var materializerInit bool
+	var docScratch [512]byte
+	docBuf := docScratch[:0]
+	var idScratch [64]byte
+	var valArenaStack [128]byte
+	var valArena []byte
+	var rawNumericStack [16]bson.RawValue
+	var rawNumeric []bson.RawValue
+	remainingDecimal128Normalizations := mongoQueryMaxDecimal128Normalizations
+	equalityComparisons := 0
+	if numericCount > 0 {
+		view, err = col.OpenCollectionReadView()
+		if err != nil {
+			return nil, false, nil
+		}
+		defer func() { _ = view.Close() }()
+		if numericCount*8 <= len(valArenaStack) {
+			valArena = valArenaStack[:0]
+		} else {
+			valArena = make([]byte, 0, numericCount*8)
+		}
+		if numericCount <= len(rawNumericStack) {
+			rawNumeric = rawNumericStack[:0]
+		} else {
+			rawNumeric = make([]bson.RawValue, 0, numericCount)
+		}
+	}
+
+	estBytes := 32 + len(res.DistinctValues)*16
+	docIdx, respBuf := bsoncore.AppendDocumentStart(make([]byte, 0, estBytes))
+	arrIdx, respBuf := bsoncore.AppendArrayElementStart(respBuf, "values")
+	outCount := 0
+	outputBytes := findBatchOverheadBytes
+	hasCtx := ctx != nil && ctx.Done() != nil
+	for idxVal, dv := range res.DistinctValues {
+		if hasCtx && idxVal&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		elemKey := bsonArrayIndexKey(outCount)
+		if nextBuf, approxBytes, convOK := appendCoveringIndexValueBSONCore(respBuf, elemKey, dv); convOK {
+			if maxOutputBytes > 0 {
+				valBytes := approxBytes + bsonArrayElementOverhead(outCount)
+				if valBytes > maxOutputBytes-outputBytes {
+					return nil, false, fmt.Errorf("Mongo gateway distinct result exceeds %d bytes", maxOutputBytes)
+				}
+				outputBytes += valBytes
+			}
+			respBuf = nextBuf
+			outCount++
+			continue
+		}
+		if !isCoveringNumericValue(dv) {
+			return nil, false, nil
+		}
+		boundVal, boundOK := coveringDistinctNumericBound(dv, chosenType)
+		if !boundOK {
+			return nil, false, nil
+		}
+		bound := collections.IndexRangeBound{Value: boundVal, Inclusive: true}
+		var sampleID []byte
+		var foundID bool
+		_, err := view.VisitIndexRangeIDs(chosen, collections.IndexRangeOptions{
+			Lower: bound,
+			Upper: bound,
+			Limit: 1,
+		}, func(id []byte) (bool, error) {
+			sampleID = append(idScratch[:0], id...)
+			foundID = true
+			return false, nil
+		})
+		if err != nil || !foundID {
+			return nil, false, nil
+		}
+		stored, format, foundDoc, err := view.GetIntoWithFormat(sampleID, docBuf[:0])
+		docBuf = stored
+		if err != nil || !foundDoc {
+			return nil, false, nil
+		}
+		var rawVal bson.RawValue
+		var foundField bool
+		if format == collections.DocumentFormatBSON {
+			if err := validateStoredBSONFrame(stored); err != nil {
+				return nil, false, nil
+			}
+			rawVal, foundField = lookupTopLevelRawValue(bson.Raw(stored), field)
+		} else {
+			if !materializerInit {
+				materializer, err = storedDocumentMaterializerForCollection(col)
+				if err != nil {
+					return nil, false, nil
+				}
+				materializerInit = true
+			}
+			bsonDoc, err := storedDocumentToBSON(col, materializer, stored)
+			if err != nil {
+				return nil, false, nil
+			}
+			rawVal, foundField = lookupTopLevelRawValue(bson.Raw(bsonDoc), field)
+		}
+		if !foundField || rawVal.IsZero() || rawVal.Type == bson.TypeArray || !rawVal.IsNumber() {
+			return nil, false, nil
+		}
+		if rawVal.Type == bson.TypeDouble {
+			if f, ok := rawVal.DoubleOK(); !ok || math.IsNaN(f) {
+				return nil, false, nil
+			}
+		} else if rawVal.Type == bson.TypeDecimal128 {
+			if d, ok := rawVal.Decimal128OK(); !ok || d.IsNaN() {
+				return nil, false, nil
+			}
+		}
+		start := len(valArena)
+		valArena = append(valArena, rawVal.Value...)
+		candidate := bson.RawValue{
+			Type:  rawVal.Type,
+			Value: valArena[start:len(valArena):len(valArena)],
+		}
+		duplicate := false
+		for _, existing := range rawNumeric {
+			if candidate.Type == existing.Type {
+				if bytes.Equal(candidate.Value, existing.Value) {
+					duplicate = true
+					break
+				}
+				if candidate.Type == bson.TypeInt32 || candidate.Type == bson.TypeInt64 {
+					continue
+				}
+			}
+			if !rawValuesMayNeedSemanticEquality(candidate, existing) {
+				continue
+			}
+			equalityComparisons++
+			if equalityComparisons > mongoDistinctMaxEqualityComparisons {
+				return nil, false, fmt.Errorf("Mongo gateway distinct equality exceeds %d comparisons", mongoDistinctMaxEqualityComparisons)
+			}
+			equal, err := rawValuesEqualModeBudget(candidate, existing, true, &remainingDecimal128Normalizations)
+			if err != nil {
+				return nil, false, fmt.Errorf("Mongo gateway distinct equality exceeds %d Decimal128 normalizations", mongoQueryMaxDecimal128Normalizations)
+			}
+			if equal {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		rawNumeric = append(rawNumeric, candidate)
+		if maxOutputBytes > 0 {
+			valBytes := len(candidate.Value) + bsonArrayElementOverhead(outCount)
+			if valBytes > maxOutputBytes-outputBytes {
+				return nil, false, fmt.Errorf("Mongo gateway distinct result exceeds %d bytes", maxOutputBytes)
+			}
+			outputBytes += valBytes
+		}
+		respBuf = bsoncore.AppendValueElement(respBuf, elemKey, bsoncore.Value{
+			Type: bsoncore.Type(candidate.Type),
+			Data: candidate.Value,
+		})
+		outCount++
+	}
+	if hasCtx {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	respBuf, err = bsoncore.AppendArrayEnd(respBuf, arrIdx)
+	if err != nil {
+		return nil, false, err
+	}
+	respBuf = bsoncore.AppendDoubleElement(respBuf, "ok", 1.0)
+	respBuf, err = bsoncore.AppendDocumentEnd(respBuf, docIdx)
+	if err != nil {
+		return nil, false, err
+	}
+	return wire.Document(respBuf), true, nil
 }
 
 func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field string, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, maxScan, maxOutputBytes int) (bson.A, bool, error) {

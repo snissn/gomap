@@ -1828,7 +1828,8 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 		maxDocs := s.maxFindScanDocuments()
 		isRangeCand := pureIndexedRangeLimitCandidate(plan, maxDocs)
 		isEqCand := !isRangeCand && pureIndexedEqualityLimitCandidate(plan, maxDocs)
-		if isRangeCand || isEqCand {
+		isRegexCand := !isRangeCand && !isEqCand && pureIndexedRegexPrefixCandidate(plan, maxDocs)
+		if isRangeCand || isEqCand || isRegexCand {
 			var (
 				fastIndexName string
 				fastFormat    collections.DocumentFormat
@@ -1848,6 +1849,18 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 					fastOpts = opts
 					fastLimit = limit
 					fastEmpty = empty
+					fastMatched = true
+					return nil
+				}
+				if isRegexCand {
+					idx, opts, limit, ok, planErr := pureIndexedRegexPrefixPlanMeta(meta, plan, maxDocs)
+					if planErr != nil || !ok {
+						return planErr
+					}
+					fastIndexName = idx.Name
+					fastFormat = meta.Options.DocumentFormat
+					fastOpts = opts
+					fastLimit = limit
 					fastMatched = true
 					return nil
 				}
@@ -1882,7 +1895,7 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 						raw:  rawCursorDocumentsResponse{ns: ns, cursorID: 0, batchKey: "firstBatch"},
 					}, nil
 				}
-				if normalizedBatchSize >= fastLimit {
+				if fastLimit > 0 && normalizedBatchSize >= fastLimit {
 					fastOpts.Limit = fastLimit
 					return findResponsePayload{
 						kind: findResponsePayloadIndexedRange,
@@ -1897,6 +1910,26 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 							maxBatchBytes: s.maxFindBatchBytes(),
 							cursorOwner:   cursorOwner,
 							singleBatch:   singleBatch,
+						},
+					}, nil
+				}
+				if isRegexCand && fastLimit == 0 && !singleBatch && normalizedBatchSize > 0 {
+					fastOpts.Limit = candidateLimitWithOverflowSlot(maxDocs)
+					return findResponsePayload{
+						kind: findResponsePayloadIndexedRange,
+						indexedRange: indexedRangeCursorResponse{
+							col:           col,
+							format:        fastFormat,
+							server:        s,
+							ns:            ns,
+							indexName:     fastIndexName,
+							opts:          fastOpts,
+							batchKey:      "firstBatch",
+							maxBatchBytes: s.maxFindBatchBytes(),
+							maxBatchDocs:  normalizedBatchSize,
+							maxScanDocs:   maxDocs,
+							cursorOwner:   cursorOwner,
+							singleBatch:   false,
 						},
 					}, nil
 				}
@@ -7159,6 +7192,8 @@ type indexedRangeCursorResponse struct {
 	opts          collections.IndexRangeOptions
 	batchKey      string
 	maxBatchBytes int
+	maxBatchDocs  int
+	maxScanDocs   int
 	cursorOwner   int64
 	singleBatch   bool
 }
@@ -7178,7 +7213,7 @@ func (r *indexedRangeCursorResponse) marshalDocument() (wire.Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc, err := marshalIndexedRangeCursorDocumentWithDecoder(r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes)
+	doc, err := marshalIndexedRangeCursorDocumentWithDecoderBounds(r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes, r.maxBatchDocs, r.maxScanDocs)
 	retry := shouldRetryBorrowedRangeMaterialization(format, err)
 	_ = decoder.Close()
 	if !retry {
@@ -7189,7 +7224,7 @@ func (r *indexedRangeCursorResponse) marshalDocument() (wire.Document, error) {
 		return nil, decoderErr
 	}
 	defer func() { _ = decoder.Close() }()
-	return marshalIndexedRangeCursorDocumentWithDecoder(r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes)
+	return marshalIndexedRangeCursorDocumentWithDecoderBounds(r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes, r.maxBatchDocs, r.maxScanDocs)
 }
 
 func (r *indexedRangeCursorResponse) marshalMsgIntoWithMaxLength(dst []byte, requestID, responseTo int32, maxMessageLength int) ([]byte, error) {
@@ -7198,7 +7233,7 @@ func (r *indexedRangeCursorResponse) marshalMsgIntoWithMaxLength(dst []byte, req
 	if err != nil {
 		return nil, err
 	}
-	msg, err := marshalIndexedRangeCursorMsgIntoWithDecoder(dst, requestID, responseTo, r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes, maxMessageLength)
+	msg, err := marshalIndexedRangeCursorMsgIntoWithDecoderBounds(dst, requestID, responseTo, r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes, r.maxBatchDocs, r.maxScanDocs, maxMessageLength)
 	retry := shouldRetryBorrowedRangeMaterialization(format, err)
 	_ = decoder.Close()
 	if !retry {
@@ -7209,7 +7244,7 @@ func (r *indexedRangeCursorResponse) marshalMsgIntoWithMaxLength(dst []byte, req
 		return nil, decoderErr
 	}
 	defer func() { _ = decoder.Close() }()
-	return marshalIndexedRangeCursorMsgIntoWithDecoder(dst, requestID, responseTo, r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes, maxMessageLength)
+	return marshalIndexedRangeCursorMsgIntoWithDecoderBounds(dst, requestID, responseTo, r.server, r.cursorOwner, r.singleBatch, r.col, decoder, r.ns, r.indexName, r.opts, r.batchKey, r.maxBatchBytes, r.maxBatchDocs, r.maxScanDocs, maxMessageLength)
 }
 
 func shouldRetryBorrowedRangeMaterialization(format collections.DocumentFormat, err error) bool {
@@ -7231,8 +7266,19 @@ func marshalIndexedRangeCursorDocument(server *Server, cursorOwner int64, single
 }
 
 func marshalIndexedRangeCursorDocumentWithDecoder(server *Server, cursorOwner int64, singleBatch bool, col *collections.Collection, decoder findDocumentDecoder, ns, indexName string, opts collections.IndexRangeOptions, batchKey string, maxBatchBytes int) (wire.Document, error) {
-	builder := newRawCursorDocumentBuilder(make([]byte, 0, rawCursorResponseCapacityHint(ns, opts.Limit, maxBatchBytes)), ns, batchKey, maxBatchBytes)
-	retainedDocs, err := collectIndexedRangeCursorDocs(col, decoder, indexName, opts, &builder, singleBatch)
+	return marshalIndexedRangeCursorDocumentWithDecoderBounds(server, cursorOwner, singleBatch, col, decoder, ns, indexName, opts, batchKey, maxBatchBytes, 0, 0)
+}
+
+func marshalIndexedRangeCursorDocumentWithDecoderBounds(server *Server, cursorOwner int64, singleBatch bool, col *collections.Collection, decoder findDocumentDecoder, ns, indexName string, opts collections.IndexRangeOptions, batchKey string, maxBatchBytes, maxBatchDocs, maxScanDocs int) (wire.Document, error) {
+	hintLimit := opts.Limit
+	if maxBatchDocs > 0 && (hintLimit <= 0 || maxBatchDocs < hintLimit) {
+		hintLimit = maxBatchDocs
+	}
+	if maxScanDocs > 0 && hintLimit > 64 {
+		hintLimit = 64
+	}
+	builder := newRawCursorDocumentBuilder(make([]byte, 0, rawCursorResponseCapacityHint(ns, hintLimit, maxBatchBytes)), ns, batchKey, maxBatchBytes)
+	retainedDocs, err := collectIndexedRangeCursorDocs(col, decoder, indexName, opts, &builder, singleBatch, maxBatchDocs, maxScanDocs)
 	if err != nil {
 		return nil, err
 	}
@@ -7251,10 +7297,14 @@ func marshalIndexedRangeCursorDocumentWithDecoder(server *Server, cursorOwner in
 }
 
 func marshalIndexedRangeCursorMsgInto(dst []byte, requestID, responseTo int32, server *Server, cursorOwner int64, singleBatch bool, col *collections.Collection, materializer *collections.StoredDocumentJSONMaterializer, ns, indexName string, opts collections.IndexRangeOptions, batchKey string, maxBatchBytes int, maxMessageLength int) ([]byte, error) {
-	return marshalIndexedRangeCursorMsgIntoWithDecoder(dst, requestID, responseTo, server, cursorOwner, singleBatch, col, findDocumentDecoderFromMaterializer(col, materializer), ns, indexName, opts, batchKey, maxBatchBytes, maxMessageLength)
+	return marshalIndexedRangeCursorMsgIntoWithDecoderBounds(dst, requestID, responseTo, server, cursorOwner, singleBatch, col, findDocumentDecoderFromMaterializer(col, materializer), ns, indexName, opts, batchKey, maxBatchBytes, 0, 0, maxMessageLength)
 }
 
 func marshalIndexedRangeCursorMsgIntoWithDecoder(dst []byte, requestID, responseTo int32, server *Server, cursorOwner int64, singleBatch bool, col *collections.Collection, decoder findDocumentDecoder, ns, indexName string, opts collections.IndexRangeOptions, batchKey string, maxBatchBytes int, maxMessageLength int) ([]byte, error) {
+	return marshalIndexedRangeCursorMsgIntoWithDecoderBounds(dst, requestID, responseTo, server, cursorOwner, singleBatch, col, decoder, ns, indexName, opts, batchKey, maxBatchBytes, 0, 0, maxMessageLength)
+}
+
+func marshalIndexedRangeCursorMsgIntoWithDecoderBounds(dst []byte, requestID, responseTo int32, server *Server, cursorOwner int64, singleBatch bool, col *collections.Collection, decoder findDocumentDecoder, ns, indexName string, opts collections.IndexRangeOptions, batchKey string, maxBatchBytes, maxBatchDocs, maxScanDocs int, maxMessageLength int) ([]byte, error) {
 	if maxMessageLength <= 0 || maxMessageLength > wire.DefaultMaxMessageLength {
 		maxMessageLength = int(server.maxMessageLength())
 	}
@@ -7264,7 +7314,14 @@ func marshalIndexedRangeCursorMsgIntoWithDecoder(dst []byte, requestID, response
 		}
 		maxBatchBytes = maxBatchLimit
 	}
-	need := wire.HeaderLen + 5 + rawCursorResponseCapacityHint(ns, opts.Limit, maxBatchBytes)
+	hintLimit := opts.Limit
+	if maxBatchDocs > 0 && (hintLimit <= 0 || maxBatchDocs < hintLimit) {
+		hintLimit = maxBatchDocs
+	}
+	if maxScanDocs > 0 && hintLimit > 64 {
+		hintLimit = 64
+	}
+	need := wire.HeaderLen + 5 + rawCursorResponseCapacityHint(ns, hintLimit, maxBatchBytes)
 	if need > maxMessageLength {
 		need = maxMessageLength
 	}
@@ -7278,7 +7335,7 @@ func marshalIndexedRangeCursorMsgIntoWithDecoder(dst []byte, requestID, response
 	msg = appendWireInt32(msg, 0)
 	msg = append(msg, wire.MsgSectionBody)
 	builder := newRawCursorDocumentBuilder(msg, ns, batchKey, maxBatchBytes)
-	retainedDocs, err := collectIndexedRangeCursorDocs(col, decoder, indexName, opts, &builder, singleBatch)
+	retainedDocs, err := collectIndexedRangeCursorDocs(col, decoder, indexName, opts, &builder, singleBatch, maxBatchDocs, maxScanDocs)
 	if err != nil {
 		return msg[:base], err
 	}
@@ -7312,18 +7369,33 @@ func cursorDocumentsMsgResponseLength(ns, batchKey string, batchBytes int) int {
 	return messageHeaderAndMsgBodyBytes + responseDocumentFixedBytes + len(ns) + len(batchKey) + batchBytes
 }
 
-func collectIndexedRangeCursorDocs(col *collections.Collection, decoder findDocumentDecoder, indexName string, opts collections.IndexRangeOptions, builder *rawCursorDocumentBuilder, singleBatch bool) ([]wire.Document, error) {
+func collectIndexedRangeCursorDocs(col *collections.Collection, decoder findDocumentDecoder, indexName string, opts collections.IndexRangeOptions, builder *rawCursorDocumentBuilder, singleBatch bool, maxBatchDocs, maxScanDocs int) ([]wire.Document, error) {
 	var retainedDocs []wire.Document
 	retainOnly := false
+	totalDocs := 0
+	var scanCapErr error
 	_, err := col.ScanBorrowedDocumentsByIndexRange(indexName, opts, func(record collections.BorrowedDocumentRecord) (bool, error) {
 		if len(record.Document) == 0 {
 			return true, nil
+		}
+		totalDocs++
+		if maxScanDocs > 0 && totalDocs > maxScanDocs {
+			scanCapErr = fmt.Errorf("%w: Mongo gateway find candidate set exceeded %d documents", errMongoFindScanCapExceeded, maxScanDocs)
+			return false, nil
 		}
 		doc, err := decoder.decodeBorrowed(record.Document)
 		if err != nil {
 			return false, fmt.Errorf("%w: %w", errBorrowedRangeMaterialization, err)
 		}
 		if retainOnly {
+			retainedDocs = append(retainedDocs, append(wire.Document(nil), doc...))
+			return true, nil
+		}
+		if maxBatchDocs > 0 && builder.count >= maxBatchDocs {
+			if singleBatch {
+				return false, nil
+			}
+			retainOnly = true
 			retainedDocs = append(retainedDocs, append(wire.Document(nil), doc...))
 			return true, nil
 		}
@@ -7338,6 +7410,9 @@ func collectIndexedRangeCursorDocs(col *collections.Collection, decoder findDocu
 		retainedDocs = append(retainedDocs, append(wire.Document(nil), doc...))
 		return true, nil
 	})
+	if scanCapErr != nil {
+		return nil, scanCapErr
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -115,13 +115,45 @@ func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire
 	return marshalDocument(bson.D{{Key: "n", Value: int64(len(result.docs))}, {Key: "ok", Value: 1.0}})
 }
 
+var distinctAllowedCommandFields = map[string]struct{}{
+	"distinct":    {},
+	"key":         {},
+	"query":       {},
+	"readConcern": {},
+	"maxTimeMS":   {},
+}
+
+func marshalDistinctRawValuesResponse(values []bson.RawValue) (wire.Document, error) {
+	est := 32
+	for i := range values {
+		est += len(values[i].Value) + bsonArrayElementOverhead(i)
+	}
+	docIdx, doc := bsoncore.AppendDocumentStart(make([]byte, 0, est))
+	arrIdx, doc := bsoncore.AppendArrayElementStart(doc, "values")
+	for i := range values {
+		doc = bsoncore.AppendValueElement(doc, bsonArrayIndexKey(i), bsoncore.Value{
+			Type: bsoncore.Type(values[i].Type),
+			Data: values[i].Value,
+		})
+	}
+	var err error
+	doc, err = bsoncore.AppendArrayEnd(doc, arrIdx)
+	if err != nil {
+		return nil, err
+	}
+	doc = bsoncore.AppendDoubleElement(doc, "ok", 1.0)
+	doc, err = bsoncore.AppendDocumentEnd(doc, docIdx)
+	if err != nil {
+		return nil, err
+	}
+	return wire.Document(doc), nil
+}
+
 func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (wire.Document, error) {
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
-	if err := validateMongoReadCommandFields(command, "distinct", map[string]struct{}{
-		"distinct": {}, "key": {}, "query": {}, "readConcern": {}, "maxTimeMS": {},
-	}); err != nil {
+	if err := validateMongoReadCommandFields(command, "distinct", distinctAllowedCommandFields); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	ctx, cancel, err := applyCommandMaxTimeMS(ctx, command)
@@ -153,15 +185,15 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	}
 	col, err := s.openCollectionCached(name)
 	if errors.Is(err, collections.ErrCollectionNotFound) {
-		return marshalDocument(bson.D{{Key: "values", Value: bson.A{}}, {Key: "ok", Value: 1.0}})
+		return marshalDistinctRawValuesResponse(nil)
 	}
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
-	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches, s.maxFindScanDocuments(), s.maxFindBatchBytes()); err != nil {
+	if respDoc, handled, err := tryCoveringDistinctDocument(ctx, col, field, predicates, orBranches, norBranches, s.maxFindScanDocuments(), s.maxFindBatchBytes()); err != nil {
 		return readCommandError(ctx, err)
 	} else if handled {
-		return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
+		return respDoc, nil
 	}
 	result, err := s.executeFindContext(ctx, col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches}))
 	if err != nil {
@@ -170,20 +202,31 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	if ctx != nil && ctx.Err() != nil {
 		return readCommandError(ctx, ctx.Err())
 	}
-	values, err := s.distinctValues(ctx, result.docs, field)
+	rawValues, err := s.distinctRawValues(ctx, result.docs, field)
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return readCommandError(ctx, ctx.Err())
 	}
-	return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
+	return marshalDistinctRawValuesResponse(rawValues)
 }
 
 func (s *Server) distinctValues(ctx context.Context, docs []wire.Document, field string) (bson.A, error) {
+	rawValues, err := s.distinctRawValues(ctx, docs, field)
+	if err != nil {
+		return nil, err
+	}
+	values := make(bson.A, len(rawValues))
+	for i := range rawValues {
+		values[i] = rawValues[i]
+	}
+	return values, nil
+}
+
+func (s *Server) distinctRawValues(ctx context.Context, docs []wire.Document, field string) ([]bson.RawValue, error) {
 	hasCtx := ctx != nil && ctx.Done() != nil
 	limit := s.maxFindScanDocuments()
-	values := make(bson.A, 0)
 	rawValues := make([]bson.RawValue, 0)
 	exact := make(map[string]struct{})
 	remainingDecimal128Normalizations := mongoQueryMaxDecimal128Normalizations
@@ -198,8 +241,8 @@ func (s *Server) distinctValues(ctx context.Context, docs []wire.Document, field
 				return nil, err
 			}
 		}
-		value := bson.Raw(doc).Lookup(field)
-		if value.IsZero() {
+		value, ok := lookupTopLevelRawValue(bson.Raw(doc), field)
+		if !ok {
 			continue
 		}
 		visit := func(candidate bson.RawValue) error {
@@ -246,13 +289,12 @@ func (s *Server) distinctValues(ctx context.Context, docs []wire.Document, field
 			if duplicate {
 				return nil
 			}
-			rawValues = append(rawValues, candidate)
-			valueBytes := len(candidate.Value) + bsonArrayElementOverhead(len(values))
+			valueBytes := len(candidate.Value) + bsonArrayElementOverhead(len(rawValues))
 			if valueBytes > maxOutputBytes-outputBytes {
 				return fmt.Errorf("Mongo gateway distinct result exceeds %d bytes", maxOutputBytes)
 			}
 			outputBytes += valueBytes
-			values = append(values, candidate)
+			rawValues = append(rawValues, candidate)
 			return nil
 		}
 		if value.Type == bson.TypeArray {
@@ -263,7 +305,7 @@ func (s *Server) distinctValues(ctx context.Context, docs []wire.Document, field
 			return nil, err
 		}
 	}
-	return values, nil
+	return rawValues, nil
 }
 
 func forEachRawArrayValue(value bson.RawValue, visit func(bson.RawValue) error) error {
