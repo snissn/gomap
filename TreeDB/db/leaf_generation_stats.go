@@ -121,6 +121,53 @@ func (db *DB) collectLeafGenerationMetrics(set *valuelog.Set, excludePinIDs []ui
 	return m
 }
 
+// LeafGenerationHasGCCandidates reports in O(generations) (without scanning the
+// index tree, cloning the manifest, or acquiring maintenanceMu) whether any
+// unpinned sealed, retiring, or deleted leaf-log generation (segment candidates)
+// or obsolete immutable manifest revision (revision candidates) currently
+// exists, along with the current CommitSeq, LeafGenerationStateVersion,
+// manifest revision, and total leaf-generation pin count so callers can skip
+// redundant periodic full-tree reachability scans while keeping revision
+// cleanup independently eligible across identity-pin releases.
+func (db *DB) LeafGenerationHasGCCandidates() (hasSegmentCandidates bool, hasRevisionCandidates bool, commitSeq uint64, stateVersion uint64, manifestRevision uint64, pinnedCount uint64) {
+	if db == nil || !db.indexOuterLeavesInValueLog {
+		return false, false, 0, 0, 0, 0
+	}
+	db.writeMu.RLock()
+	db.mu.RLock()
+	if state := db.state.Load(); state != nil {
+		commitSeq = state.CommitSeq
+		stateVersion = state.LeafGenerationStateVersion
+	}
+	manifest := db.leafGenerationManifest
+	store := db.leafGenerationManifestStore
+	if manifest != nil {
+		for _, gen := range manifest.Generations {
+			if db.leafGenerationHasRemoteSegment(nil, gen) {
+				continue
+			}
+			pins := db.leafGenerationPins.count(gen.GenerationID)
+			pinnedCount += pins
+			switch gen.State {
+			case leafGenerationStateWritable:
+				continue
+			case leafGenerationStateSealed:
+				if pins == 0 {
+					hasSegmentCandidates = true
+				}
+			case leafGenerationStateRetiring, leafGenerationStateDeleted:
+				hasSegmentCandidates = true
+			}
+		}
+	}
+	db.mu.RUnlock()
+	db.writeMu.RUnlock()
+	if store != nil {
+		hasRevisionCandidates, manifestRevision = store.revisionGCCandidateInfo()
+	}
+	return hasSegmentCandidates, hasRevisionCandidates, commitSeq, stateVersion, manifestRevision, pinnedCount
+}
+
 func leafGenerationRawFileSizeBestEffort(rootDir string, set *valuelog.Set, rawFileID uint32) int64 {
 	if rawFileID == 0 {
 		return 0

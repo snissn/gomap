@@ -170,6 +170,9 @@ func (s *leafGenerationManifestStore) gcRevisionsWithHeldViews(ctx context.Conte
 			return err
 		}
 		if opts.DryRun || len(pending) == 0 {
+			if !opts.DryRun && stats.ManifestRevisionsTotal-stats.ManifestRevisionsDeleted <= 1 {
+				s.obsoleteRevisionsPossible = false
+			}
 			return nil
 		}
 	}

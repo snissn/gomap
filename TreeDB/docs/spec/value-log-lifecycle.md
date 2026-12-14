@@ -701,6 +701,17 @@ even when value collection has no eligible bytes. A leaf-only eligibility pass
 consumes the same interval; errors remain errors rather than successful no-ops.
 The existing quiet, priority, WAL-mode and maintenance-phase guards still apply;
 this is not an independent timer or a promise of foreground maintenance progress.
+Automatic periodic GC defers while foreground activity is active (rechecking the
+quiet window immediately before GC admission) unless hard retained-space
+pressure (`ValueLog.MaxRetainedBytesHard`) is breached; caller-explicit
+`ValueLogGC()`, `LeafGenerationGC()`, `CompactStorage()`, bypass, and
+observed-source GC passes continue to run immediately. Before acquiring the
+checkpoint/maintenance fence on an automatic periodic pass, caching maintenance
+prechecks ordinary `value_vlog` closed non-active segments (skipping
+`ValueLogGC` when none exist) and inspects `leafGenerationManifest` and
+`leafGenerationManifestStore` in O(generations) with zero allocations for
+unpinned `Sealed`, `Retiring`, or `Deleted` generations and obsolete immutable
+manifest revisions.
 
 `treedb.cache.vlog_generation.leaf_gc.*` reports attempted runs, errors, cumulative
 execution milliseconds, deleted generations/files, logical retirement bytes, and
@@ -716,9 +727,14 @@ costs; cancellation does not turn them
 into a fixed-RSS or strict wall-time bound. Pinned roots, active heads and
 partly live segments may prevent deletion indefinitely. This can add a full-index
 reachability scan and foreground write fencing even when value GC is below its
-eligibility floor. No same-DATA-root shortcut is used: releasing snapshot or
-recoverable-root resource pins can expose reclamation debt without a DATA root
-change. A joint no-op is retried after the existing three-minute cooldown.
+eligibility floor. Automatic periodic segment-only no-progress scans memoize
+`(CommitSeq, LeafGenerationStateVersion, ManifestRevision, PinnedCount)` only
+when both `LeafGenerationStateVersion` and `PinnedCount` remain unchanged across
+the pass; any commit, manifest transition, snapshot-pin change, or pending
+obsolete immutable manifest revision invalidates or bypasses the memo so
+releasing snapshot or recoverable-root/identity resource pins exposes
+reclamation debt without requiring a DATA root change. A joint no-op is retried
+after the existing three-minute cooldown.
 
 The focused small-target test deliberately crosses an 8 KiB leaf target through
 fixed logical churn, preserves an old snapshot, releases it, advances durable
