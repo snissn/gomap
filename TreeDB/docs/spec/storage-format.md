@@ -5911,12 +5911,29 @@ exclusion to validate sealed frames and, for fixed containers, their complete
 reserves. It then reacquires exclusion to verify the prefix and validate the
 remaining inventory. It checks sealed streams' size and modification time
 against the captured handles. Ineligible inventories, `CleanupCommandWALCoveredSegments`, synchronous
-checkpoint and Close use the complete locked scan (reusing one read-ahead
+checkpoint and Close use the locked cleanup validation path (reusing one read-ahead
 `CleanupReadBuffer` across closed stream segments while fixed-container
 `loadFixedWAL` validates extent and inner frame CRCs in a single pass via exact
 CRC-32 IEEE combination and serves `ReadValidatedCommandFrameLSN` from those
 validated frame summaries without weakening extent, frame, footer,
-`MaxSegmentSize`, or zero-reserve validation). When opportunistic checkpoint/close
+`MaxSegmentSize`, or zero-reserve validation). For closed non-active segments
+freshly created and sealed in the current process (`inProcess == true` from
+creation through rotation, never pre-existing before `Open()`), `CommandJournal`
+captures an immutable `SealedCommandWALSegmentSummary` on rotation (bounded FIFO
+cache of 256 entries per lane, evicted on unlink and cleared on `Close()`). In
+single-lane/multi-lane background pre-scan and synchronous locked cleanup, a
+closed segment may skip disk payload reads and CRC32 re-scans only when all
+fail-closed hit predicates hold: a cached summary exists for `(lane, seq)`,
+`rootpublication.SamePhysicalIdentity(identity, summary.Identity)` matches the
+opened descriptor, `info.Size() == summary.FileSize` (plus `info.ModTime()`
+equality for stream segments), `summary.ContiguousLSNs == true`,
+`db.frameCipher == nil`, `db.testCommandWALCleanupHooks == nil`, and
+`!durabilitycut.Enabled()`. On any miss, pre-open/reopened segment,
+size/identity/mtime mismatch, non-contiguous LSN range, or inside
+`CleanupCommandWALCoveredPrefix`, cleanup falls back cleanly to the full disk
+frame scan; cached hits still pass through the exact same
+`WithCleanupScanSnapshot` lineage proof, identity revalidation, delete-lease,
+and unlink steps. When opportunistic checkpoint/close
 cleanup (`CleanupCommandWALCoveredSegmentsAtCheckpoint` or `Close`) observes
 cleanup frontier `0`, it inspects closed non-active segment headers (and for
 fixed containers, the first extent witness at offset 4096) under append
@@ -5924,7 +5941,9 @@ exclusion and skips full frame scanning when no potentially empty
 fixed-container segment is present (since stream segments and non-empty fixed
 containers can never be reclaimed at frontier `0`), while still flushing any
 pending WAL deletion-directory sync debt; explicit
-`CleanupCommandWALCoveredSegments` always executes the full scan.
+`CleanupCommandWALCoveredSegments` always executes the cleanup validation path
+(using verified in-process sealed summaries where eligible and full disk scans
+otherwise).
 Cleanup releases append exclusion before publication revalidation and never
 flushes buffered commands as a maintenance side effect.
 

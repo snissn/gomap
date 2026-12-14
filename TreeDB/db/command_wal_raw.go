@@ -1401,6 +1401,13 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 			continue
 		}
 		removed++
+		if decision.generationKnown {
+			if proof.journalPool != nil {
+				proof.journalPool.EvictSealedSegmentSummary(decision.lane, decision.seq)
+			} else if proof.journalOwner != nil {
+				proof.journalOwner.EvictSealedSegmentSummary(decision.seq)
+			}
+		}
 		if decision.Size > 0 {
 			removedBytes += uint64(decision.Size)
 		}

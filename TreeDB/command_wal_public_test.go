@@ -2355,15 +2355,16 @@ func TestPublicCommandWALCheckpointCleansCoveredCommandJournalSegment(t *testing
 		t.Fatalf("cleanup.scan.count_total=0, want >0")
 	}
 	// Very short cleanup scans can complete below the clock's observable
-	// granularity on Windows; count/byte/frame stats below prove the scan ran.
+	// granularity on Windows; frame count plus either scanned bytes or cached
+	// sealed-segment summary hits prove the cleanup validation ran.
 	_ = statMapUint64(t, stats, "treedb.command_wal.cleanup.scan.ns_total")
-	for _, key := range []string{
-		"treedb.command_wal.cleanup.scanned_bytes_total",
-		"treedb.command_wal.cleanup.scanned_frames_total",
-	} {
-		if got := statMapUint64(t, stats, key); got == 0 {
-			t.Fatalf("%s=0, want >0", key)
-		}
+	if got := statMapUint64(t, stats, "treedb.command_wal.cleanup.scanned_frames_total"); got == 0 {
+		t.Fatalf("treedb.command_wal.cleanup.scanned_frames_total=0, want >0")
+	}
+	scannedBytes := statMapUint64(t, stats, "treedb.command_wal.cleanup.scanned_bytes_total")
+	cachedHits := statMapUint64(t, stats, "treedb.command_wal.cleanup.cached_summary_hits_total")
+	if scannedBytes == 0 && cachedHits == 0 {
+		t.Fatalf("expected either scanned_bytes_total>0 or cached_summary_hits_total>0 (stats=%#v)", stats)
 	}
 	if got := stats["treedb.command_wal.segments.active"]; got != "1" {
 		t.Fatalf("segments.active=%q, want 1 (stats=%#v)", got, stats)

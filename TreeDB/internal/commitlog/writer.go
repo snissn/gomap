@@ -979,6 +979,13 @@ func RotationInstalled(err error) bool {
 type writerRotationOutcome struct {
 	Installed             bool
 	SuccessorMayBeVisible bool
+	ClosedValid           bool
+	ClosedIdentity        rootpublication.StableIdentity
+	ClosedFileSize        int64
+	ClosedModTime         time.Time
+	ClosedLogicalSize     int64
+	ClosedFixed           bool
+	ClosedEmptyFixed      bool
 }
 
 func (w *Writer) rotateToWithSyncObserved(path string, syncCurrent bool, root string, observe bool) (writerRotationOutcome, error) {
@@ -1095,6 +1102,24 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 			return preInstall, errors.Join(err, file.Close())
 		}
 	}
+	outcome := writerRotationOutcome{Installed: true}
+	if old != nil {
+		if info, statErr := old.Stat(); statErr == nil {
+			if id, idErr := rootpublication.StableIdentityFromFile(old); idErr == nil {
+				outcome.ClosedValid = true
+				outcome.ClosedIdentity = id
+				outcome.ClosedFileSize = info.Size()
+				outcome.ClosedModTime = info.ModTime()
+				outcome.ClosedFixed = oldFixed != nil
+				if oldFixed != nil {
+					outcome.ClosedLogicalSize = oldFixed.logical
+					outcome.ClosedEmptyFixed = oldFixed.logical == 0 && oldFixed.physical == fixedWALHeaderSize
+				} else {
+					outcome.ClosedLogicalSize = info.Size()
+				}
+			}
+		}
+	}
 	transferFixedWALPendingBuf(state, oldFixed)
 	w.f = file
 	w.fixed = state
@@ -1120,7 +1145,7 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 		w.syncFn = stableio.SyncFile
 	}
 	w.scratch = w.scratch[:0]
-	return writerRotationOutcome{Installed: true}, w.closeRotatedResource(old)
+	return outcome, w.closeRotatedResource(old)
 }
 
 func (w *Writer) resetBufioForContainer() {

@@ -101,20 +101,61 @@ func commandWALCleanupHasDescriptorHeadroom(dir string) (room bool, err error) {
 }
 
 type preScannedClosedWALEntry struct {
-	segment      logSegment
-	file         *os.File
-	info         os.FileInfo
-	identity     rootpublication.StableIdentity
-	fixed        bool
-	logicalSize  int64
-	scannedBytes int64
-	frames       uint64
-	minLSN       uint64
-	maxLSN       uint64
-	typed        bool
-	emptyFixed   bool
-	extraLSNs    commandWALSeenLSNSet
-	err          error
+	segment       logSegment
+	file          *os.File
+	info          os.FileInfo
+	identity      rootpublication.StableIdentity
+	fixed         bool
+	cachedSummary bool
+	logicalSize   int64
+	scannedBytes  int64
+	frames        uint64
+	minLSN        uint64
+	maxLSN        uint64
+	typed         bool
+	emptyFixed    bool
+	extraLSNs     commandWALSeenLSNSet
+	err           error
+}
+
+func populatePreScannedEntryFromSummary(entry *preScannedClosedWALEntry, summary commitlog.SealedCommandWALSegmentSummary, seenLSNFloor uint64) {
+	entry.fixed = summary.Fixed
+	entry.cachedSummary = true
+	entry.logicalSize = summary.LogicalSize
+	entry.scannedBytes = 0
+	entry.frames = summary.Frames
+	entry.minLSN = summary.MinLSN
+	entry.maxLSN = summary.MaxLSN
+	entry.typed = summary.Typed
+	entry.emptyFixed = summary.EmptyFixed
+	if summary.Frames > 0 && summary.MinLSN > 0 && summary.MaxLSN >= summary.MinLSN {
+		if seenLSNFloor == 0 || summary.MaxLSN > seenLSNFloor {
+			first := summary.MinLSN
+			if seenLSNFloor >= first {
+				first = seenLSNFloor + 1
+			}
+			entry.extraLSNs.addRange(first, summary.MaxLSN)
+		}
+	}
+}
+
+func (db *DB) commandWALSealedSummaryLookup(proof *durableWALCleanupProofV1) func(int, uint64, rootpublication.StableIdentity, int64) (commitlog.SealedCommandWALSegmentSummary, bool) {
+	if db == nil || proof == nil || db.testCommandWALCleanupHooks != nil || db.frameCipher != nil || durabilitycut.Enabled() {
+		return nil
+	}
+	if proof.journalPool != nil {
+		pool := proof.journalPool
+		return func(lane int, seq uint64, identity rootpublication.StableIdentity, fileSize int64) (commitlog.SealedCommandWALSegmentSummary, bool) {
+			return pool.LookupSealedSegmentSummary(lane, seq, identity, fileSize)
+		}
+	}
+	if proof.journalOwner != nil {
+		journal := proof.journalOwner
+		return func(_ int, seq uint64, identity rootpublication.StableIdentity, fileSize int64) (commitlog.SealedCommandWALSegmentSummary, bool) {
+			return journal.LookupSealedSegmentSummary(seq, identity, fileSize)
+		}
+	}
+	return nil
 }
 
 // CommandWALClosedSegmentPreScan holds an opportunistic background read-only
@@ -150,6 +191,9 @@ func (p *CommandWALClosedSegmentPreScan) Close() {
 }
 
 func (db *DB) scanPreScannedClosedWALEntry(entry *preScannedClosedWALEntry, maxSegmentBytes int64, seenLSNFloor uint64, maxWorkers int) {
+	if entry.cachedSummary {
+		return
+	}
 	opts := commitlog.Options{
 		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 		Cipher:         db.frameCipher,
@@ -327,8 +371,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 				}
 				info, statErr := file.Stat()
 				identity, idErr := rootpublication.StableIdentityFromFile(file)
-				fixed, fmtErr := commitlog.HasFixedWALMagic(file)
-				if err := errors.Join(statErr, idErr, fmtErr); err != nil {
+				if err := errors.Join(statErr, idErr); err != nil {
 					_ = file.Close()
 					return err
 				}
@@ -336,13 +379,27 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 					_ = file.Close()
 					return errors.New("pre-scan segment mismatch")
 				}
-				staged = append(staged, preScannedClosedWALEntry{
+				entry := preScannedClosedWALEntry{
 					segment:  seg,
 					file:     file,
 					info:     info,
 					identity: identity,
-					fixed:    fixed,
-				})
+				}
+				if db.frameCipher == nil && db.testCommandWALCleanupHooks == nil && !durabilitycut.Enabled() {
+					if summary, ok := journal.LookupSealedSegmentSummary(seg.seq, identity, info.Size()); ok &&
+						summary.ContiguousLSNs && (summary.Fixed || summary.ModTime.IsZero() || info.ModTime().Equal(summary.ModTime)) {
+						populatePreScannedEntryFromSummary(&entry, summary, pre.seenLSNFloor)
+						staged = append(staged, entry)
+						continue
+					}
+				}
+				fixed, fmtErr := commitlog.HasFixedWALMagic(file)
+				if fmtErr != nil {
+					_ = file.Close()
+					return fmtErr
+				}
+				entry.fixed = fixed
+				staged = append(staged, entry)
 			}
 			return nil
 		})
@@ -464,8 +521,7 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 				}
 				info, statErr := file.Stat()
 				identity, idErr := rootpublication.StableIdentityFromFile(file)
-				fixed, fmtErr := commitlog.HasFixedWALMagic(file)
-				if err := errors.Join(statErr, idErr, fmtErr); err != nil {
+				if err := errors.Join(statErr, idErr); err != nil {
 					_ = file.Close()
 					return err
 				}
@@ -477,13 +533,27 @@ func (db *DB) startCommandWALClosedSegmentPoolPreScanLocked() *CommandWALClosedS
 					_ = file.Close()
 					return errors.New("pre-scan segment matches active identity")
 				}
-				staged = append(staged, preScannedClosedWALEntry{
+				entry := preScannedClosedWALEntry{
 					segment:  seg,
 					file:     file,
 					info:     info,
 					identity: identity,
-					fixed:    fixed,
-				})
+				}
+				if db.frameCipher == nil && db.testCommandWALCleanupHooks == nil && !durabilitycut.Enabled() {
+					if summary, ok := pool.LookupSealedSegmentSummary(seg.lane, seg.seq, identity, info.Size()); ok &&
+						summary.ContiguousLSNs && (summary.Fixed || summary.ModTime.IsZero() || info.ModTime().Equal(summary.ModTime)) {
+						populatePreScannedEntryFromSummary(&entry, summary, pre.seenLSNFloor)
+						staged = append(staged, entry)
+						continue
+					}
+				}
+				fixed, fmtErr := commitlog.HasFixedWALMagic(file)
+				if fmtErr != nil {
+					_ = file.Close()
+					return fmtErr
+				}
+				entry.fixed = fixed
+				staged = append(staged, entry)
 			}
 			return nil
 		})
@@ -568,14 +638,21 @@ func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProof
 		// single-lane relaxed journals can mix closed stream segments under a
 		// fixed active segment).
 		scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
+		scan.lookupSealedSummary = db.commandWALSealedSummaryLookup(&proof)
+		var scanErr error
 		if proof.journalPool != nil {
-			return scan.finish(proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(_ []commitlog.CommandJournalCleanupSnapshot) error {
+			scanErr = proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(_ []commitlog.CommandJournalCleanupSnapshot) error {
 				return scan.scanLockedDirectory(db.dir)
-			}))
+			})
+		} else {
+			scanErr = proof.journalOwner.WithCleanupScan(proof.journal, func() error {
+				return scan.scanLockedDirectory(db.dir)
+			})
 		}
-		return scan.finish(proof.journalOwner.WithCleanupScan(proof.journal, func() error {
-			return scan.scanLockedDirectory(db.dir)
-		}))
+		if scan.cachedSummaryHits > 0 {
+			db.commandWALCleanupCachedSummaryHits.Add(scan.cachedSummaryHits)
+		}
+		return scan.finish(scanErr)
 	}
 	dir := resolveStorageLayout(db.dir).walDir
 	var prefix []cleanupClosedWALFile
@@ -856,7 +933,9 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 	dir := resolveStorageLayout(db.dir).walDir
 	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, nil, &proof.journal)
 	scan.cipher = db.frameCipher
+	scan.lookupSealedSummary = db.commandWALSealedSummaryLookup(&proof)
 	usedPreScan := false
+	var preScanCachedHits uint64
 	err := proof.journalOwner.WithCleanupScanSnapshot(proof.journal, func(current commitlog.CommandJournalCleanupSnapshot) error {
 		segments, invErr := simpleCommandWALCleanupInventory(dir, current)
 		if invErr != nil || len(segments) <= len(preScan.entries) {
@@ -882,6 +961,9 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 		scan.decisions = make([]commandWALSegmentCleanupDecision, 0, len(segments))
 		for i := range preScan.entries {
 			entry := &preScan.entries[i]
+			if entry.cachedSummary {
+				preScanCachedHits++
+			}
 			if _, ok := scan.options.seenLSNs.mergeFiltered(&entry.extraLSNs, scan.options.seenLSNAppliedLSN, scan.options.seenLSNMax); !ok {
 				scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
 			}
@@ -921,11 +1003,17 @@ func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, pre
 		return nil
 	})
 	if err != nil {
+		if totalHits := preScanCachedHits + scan.cachedSummaryHits; totalHits > 0 {
+			db.commandWALCleanupCachedSummaryHits.Add(totalHits)
+		}
 		decisions, finishErr := scan.finish(err)
 		return decisions, true, finishErr
 	}
 	if !usedPreScan {
 		return nil, false, nil
+	}
+	if totalHits := preScanCachedHits + scan.cachedSummaryHits; totalHits > 0 {
+		db.commandWALCleanupCachedSummaryHits.Add(totalHits)
 	}
 	decisions, finishErr := scan.finish(nil)
 	return decisions, true, finishErr
@@ -935,7 +1023,9 @@ func (db *DB) finishCommandWALCleanupPoolPreScan(proof durableWALCleanupProofV1,
 	dir := resolveStorageLayout(db.dir).walDir
 	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, nil, &proof.journal)
 	scan.cipher = db.frameCipher
+	scan.lookupSealedSummary = db.commandWALSealedSummaryLookup(&proof)
 	usedPreScan := false
+	var preScanCachedHits uint64
 	err := proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(current []commitlog.CommandJournalCleanupSnapshot) error {
 		segments, invErr := listSegments(dir, true)
 		if invErr != nil {
@@ -985,6 +1075,9 @@ func (db *DB) finishCommandWALCleanupPoolPreScan(proof durableWALCleanupProofV1,
 				remaining = append(remaining, seg)
 				continue
 			}
+			if entry.cachedSummary {
+				preScanCachedHits++
+			}
 			if _, ok := scan.options.seenLSNs.mergeFiltered(&entry.extraLSNs, scan.options.seenLSNAppliedLSN, scan.options.seenLSNMax); !ok {
 				scan.lineageErr = errors.Join(scan.lineageErr, fmt.Errorf("scan command WAL segment %s: %w", filepath.Base(entry.segment.path), commitlog.ErrCommandWALDuplicateLSN))
 			}
@@ -1033,11 +1126,17 @@ func (db *DB) finishCommandWALCleanupPoolPreScan(proof durableWALCleanupProofV1,
 		return nil
 	})
 	if err != nil {
+		if totalHits := preScanCachedHits + scan.cachedSummaryHits; totalHits > 0 {
+			db.commandWALCleanupCachedSummaryHits.Add(totalHits)
+		}
 		decisions, finishErr := scan.finish(err)
 		return decisions, true, finishErr
 	}
 	if !usedPreScan {
 		return nil, false, nil
+	}
+	if totalHits := preScanCachedHits + scan.cachedSummaryHits; totalHits > 0 {
+		db.commandWALCleanupCachedSummaryHits.Add(totalHits)
 	}
 	decisions, finishErr := scan.finish(nil)
 	return decisions, true, finishErr
