@@ -407,3 +407,87 @@ func TestW55aDistinctDirectEncodingEdgeCases(t *testing.T) {
 	}
 	_ = fmt.Sprintf("%v", gotStr)
 }
+
+func TestW55aCodexSinglePredOrAndZeroBatchSizeRegex(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	server := NewServer()
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	}
+	server.MaxFindScanDocuments = 10000
+	server.Collections = collections.NewCollectionManager(db)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "items"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "name", Value: int32(1)}}}, {Key: "name", Value: "name_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "name", Value: "abc"}},
+			bson.D{{Key: "_id", Value: int32(2)}, {Key: "name", Value: "abz"}},
+			bson.D{{Key: "_id", Value: int32(3)}, {Key: "name", Value: "a123z"}},
+			bson.D{{Key: "_id", Value: int32(4)}, {Key: "name", Value: "bbb"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 1. Single-predicate $or with non-pure anchored regex ("^a.*z") must NOT
+	// drop the plan when single-pass matcher is disabled (must exclude "abc").
+	resp := serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "$or", Value: bson.A{
+			bson.D{{Key: "name", Value: bson.D{{Key: "$regex", Value: "^a.*z"}}}},
+		}}}},
+		{Key: "limit", Value: int32(2)},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp)
+	batch, _ := bson.Raw(resp).Lookup("cursor", "firstBatch").Array().Values()
+	if len(batch) != 2 {
+		t.Fatalf("single-predicate $or regex got %d docs, want 2", len(batch))
+	}
+	for _, v := range batch {
+		name := v.Document().Lookup("name").StringValue()
+		if name != "abz" && name != "a123z" {
+			t.Fatalf("single-predicate $or regex returned non-matching doc name=%q", name)
+		}
+	}
+
+	// 2. Indexed pure-prefix regex find with explicit batchSize: 0 and no limit
+	// must return an empty firstBatch and a non-zero cursor ID that yields all
+	// 3 matching documents on getMore.
+	resp = serveCommand(t, server, 4, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "name", Value: bson.D{{Key: "$regex", Value: "^a"}}}}},
+		{Key: "batchSize", Value: int32(0)},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp)
+	firstBatch, _ := bson.Raw(resp).Lookup("cursor", "firstBatch").Array().Values()
+	cursorID, _ := bson.Raw(resp).Lookup("cursor", "id").Int64OK()
+	if len(firstBatch) != 0 {
+		t.Fatalf("explicit batchSize:0 returned %d docs in firstBatch, want 0", len(firstBatch))
+	}
+	if cursorID == 0 {
+		t.Fatalf("explicit batchSize:0 returned cursor id=0, want non-zero")
+	}
+	getMoreResp := serveCommand(t, server, 5, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "items"},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, getMoreResp)
+	nextBatch, _ := bson.Raw(getMoreResp).Lookup("cursor", "nextBatch").Array().Values()
+	if len(nextBatch) != 3 {
+		t.Fatalf("getMore after batchSize:0 returned %d docs, want 3", len(nextBatch))
+	}
+}

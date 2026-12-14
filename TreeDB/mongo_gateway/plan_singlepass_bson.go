@@ -49,7 +49,7 @@ func compileSinglePassBSONPlanMatcher(plan findPlan) singlePassBSONPlanMatcher {
 	// Single-pass extraction only pays off when there are >= 2 predicates
 	// (otherwise a single lookupTopLevelRawValue is already optimal).
 	if totalPreds < 2 {
-		return singlePassBSONPlanMatcher{}
+		return singlePassBSONPlanMatcher{plan: plan}
 	}
 
 	m := singlePassBSONPlanMatcher{
@@ -129,7 +129,7 @@ func compileSinglePassBSONPlanMatcher(plan findPlan) singlePassBSONPlanMatcher {
 		}
 	}
 	if m.numTop == 0 {
-		return singlePassBSONPlanMatcher{}
+		return singlePassBSONPlanMatcher{plan: plan}
 	}
 	m.allFoundMask = uint16((uint32(1) << uint(m.numTop)) - 1)
 	m.enabled = true

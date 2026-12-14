@@ -1913,7 +1913,7 @@ func (s *Server) findResponsePayload(ctx context.Context, command wire.Document,
 						},
 					}, nil
 				}
-				if isRegexCand && fastLimit == 0 && !singleBatch {
+				if isRegexCand && fastLimit == 0 && !singleBatch && normalizedBatchSize > 0 {
 					fastOpts.Limit = candidateLimitWithOverflowSlot(maxDocs)
 					return findResponsePayload{
 						kind: findResponsePayloadIndexedRange,
