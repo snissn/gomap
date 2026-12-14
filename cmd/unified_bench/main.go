@@ -5402,21 +5402,23 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		return BenchRun{}, err
 	}
 
-	// If the user selects only read/scan/delete tests, the DBs are empty unless we
-	// preload a baseline dataset. We intentionally keep this setup out of the
-	// per-test timings so that read/scan numbers reflect a populated DB.
-	hasMeasuredWrites := containsAny(finalTestOrder,
+	// If the user selects only read/scan/delete tests (or dataset_write_* paired
+	// with encoded-key reads/scans), preload a baseline encoded-key dataset out
+	// of per-test timings so read/scan numbers reflect a populated encoded domain.
+	hasEncodedKeyWrites := containsAny(finalTestOrder,
 		"sequential_write",
 		"random_write",
 		"random_write_parallel",
-		"dataset_write_random",
-		"dataset_write_sorted",
 		"batch_write",
 		"batch_write_steady",
 		"batch_random",
 		"batch_small_seq",
 	)
-	needsExistingData := containsAny(finalTestOrder,
+	hasDatasetWrites := containsAny(finalTestOrder,
+		"dataset_write_random",
+		"dataset_write_sorted",
+	)
+	needsEncodedReadData := containsAny(finalTestOrder,
 		"random_read",
 		"random_read_mixed",
 		"random_read_low_hit",
@@ -5426,12 +5428,13 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 		"random_read_batch",
 		"random_delete",
 		"batch_delete",
-		"full_scan",
 		"prefix_scan",
 		"prefix_scan_keys_only",
 	)
-	preloadedOnly := needsExistingData && !hasMeasuredWrites
-	if preloadedOnly {
+	needsExistingData := needsEncodedReadData || contains(finalTestOrder, "full_scan")
+	needsEncodedPreload := (needsEncodedReadData && !hasEncodedKeyWrites) || (needsExistingData && !hasEncodedKeyWrites && !hasDatasetWrites)
+	preloadedOnly := needsExistingData && !hasEncodedKeyWrites && !hasDatasetWrites
+	if needsEncodedPreload {
 		valSrc, err := getWriteValueSource()
 		if err != nil {
 			return BenchRun{}, fmt.Errorf("preload values: %w", err)
@@ -5669,7 +5672,7 @@ func runBenchmark(cfg BenchConfig) (result BenchRun, resultErr error) {
 			// ignore output errors
 		}
 
-		if testUsesWriteValuePool(testName) {
+		if testUsesWriteValuePool(testName) || (testName == "random_write_parallel" && cfg.ValueUnique) {
 			if _, err := getWriteValueSource(); err != nil {
 				return BenchRun{}, fmt.Errorf("%s values: %w", testName, err)
 			}

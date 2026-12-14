@@ -96,7 +96,7 @@ func computeTestAllocMetrics(before, after runtime.MemStats, ops int) testAllocM
 
 func testUsesWriteValuePool(testName string) bool {
 	switch testName {
-	case "sequential_write", "random_write", "random_write_parallel", "batch_write", "batch_write_steady",
+	case "sequential_write", "random_write", "batch_write", "batch_write_steady",
 		"batch_random", "batch_small_seq", "update_fork_choice", "dataset_update_fork_choice":
 		return true
 	default:

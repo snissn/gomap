@@ -888,3 +888,27 @@ func TestValueUnique_AllWriteWorkloads(t *testing.T) {
 		})
 	}
 }
+
+func TestReadKeyOracle_DatasetWritesWithEncodedRandomRead(t *testing.T) {
+	for _, testsArg := range []string{"dataset_write_random,random_read", "dataset_write_sorted,random_read,random_read_miss"} {
+		t.Run(testsArg, func(t *testing.T) {
+			dbName := "mock_dataset_plus_read_" + strings.ReplaceAll(testsArg, ",", "_")
+			registerMockDBForTest(t, dbName)
+			run, err := runBenchmark(BenchConfig{
+				Keys:      100,
+				ValueSize: 32,
+				BatchSize: 50,
+				DBsArg:    dbName,
+				TestsArg:  testsArg,
+				SeedUsed:  5,
+			})
+			if err != nil {
+				t.Fatalf("runBenchmark(%s): %v", testsArg, err)
+			}
+			rep := run.ReadHitReports["random_read"][dbName]
+			if rep.Hits != 100 || rep.Misses != 0 {
+				t.Fatalf("%s random_read = %+v, want 100 hits / 0 misses", testsArg, rep)
+			}
+		})
+	}
+}
