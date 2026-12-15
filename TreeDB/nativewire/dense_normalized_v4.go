@@ -685,10 +685,11 @@ func (s *Server) handleDenseNormalizedVectorSearch(ctx context.Context, state *c
 	}
 	meta := appendDenseNormalizedResponse(state.denseMeta[:0], response)
 	state.denseMeta = meta
-	route, err := appendDenseNormalizedRouteIdentity(nil, *response.RouteIdentity, s.limits)
+	route, err := appendDenseNormalizedRouteIdentity(state.denseRoute[:0], *response.RouteIdentity, s.limits)
 	if err != nil {
 		return nil, err
 	}
+	state.denseRoute = retainSmallPayloadScratch(route)
 	var work, score []byte
 	if diagnostics {
 		if proof == nil || !proof.Completed {
