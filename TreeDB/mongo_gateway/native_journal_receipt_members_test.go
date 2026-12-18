@@ -42,7 +42,7 @@ func TestStandaloneNativeJournalReceiptCoalescerMembership(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		for _, split := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/split=%t", profile, split), func(t *testing.T) {
-				s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
+				s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -141,7 +141,7 @@ func TestStandaloneNativeJournalReceiptCoalescerMembership(t *testing.T) {
 func TestStandaloneNativeJournalReceiptFallbackAndFailure(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		t.Run(string(profile), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -31,7 +31,7 @@ func TestStandaloneNativeSharedBoundaryHeldSyncExactACK(t *testing.T) {
 		t.Run(string(profile), func(t *testing.T) {
 			const wait = 5 * time.Second
 			opts := StandaloneOptions{Dir: t.TempDir(), Profile: profile, InsertCoalescingMaxBatchSet: true, InsertCoalescingMaxBatch: 0, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}}
-			standalone, err := OpenStandaloneServer(opts)
+			standalone, err := openStandaloneReceiptFixture(opts)
 			if err != nil {
 				t.Fatalf("open original native owner: %v", err)
 			}
@@ -468,7 +468,7 @@ func newNativeSharedSafetyFixture(t *testing.T, dir string, profile treedb.Profi
 	if len(productDefault) == 0 || !productDefault[0] {
 		opts.InsertCoalescingMaxBatchSet = true
 	}
-	s, err := OpenStandaloneServer(opts)
+	s, err := openStandaloneReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1342,7 +1342,7 @@ func TestStandaloneNativeJournalBoundaryEligibility(t *testing.T) {
 	}
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALRelaxed, treedb.ProfileCommandWALDurable, treedb.ProfileNoWALFast} {
 		t.Run(string(profile), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1392,7 +1392,7 @@ func TestStandaloneNativeJournalBoundaryEligibility(t *testing.T) {
 func TestStandaloneNativeJournalCustomBoundaryRemainsExclusive(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		t.Run(string(profile), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1460,7 +1460,7 @@ func TestStandaloneNativeJournalSharedBoundaryUnlocksAfterSyncPanic(t *testing.T
 	for _, outcome := range []string{"panic", "goexit"} {
 		t.Run(outcome, func(t *testing.T) {
 			// Exercise the gateway caller directly; the default worker is independent.
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable, InsertCoalescingMaxBatchSet: true, InsertCoalescingMaxBatch: 0, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable, InsertCoalescingMaxBatchSet: true, InsertCoalescingMaxBatch: 0, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1533,7 +1533,7 @@ func TestStandaloneNativeJournalSharedBoundaryUnlocksAfterSyncPanic(t *testing.T
 func TestStandaloneNativeJournalSharedBoundaryUnlocksAfterSyncPanic_ActiveWatch(t *testing.T) {
 	for _, outcome := range []string{"panic", "goexit"} {
 		t.Run(outcome, func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{
 				Dir:                         t.TempDir(),
 				Profile:                     treedb.ProfileCommandWALDurable,
 				InsertCoalescingMaxBatchSet: true,

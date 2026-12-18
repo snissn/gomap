@@ -25,7 +25,7 @@ import (
 func TestStandaloneNativeJournalCoalescedInsertPhysicalReceiptNoRefence(t *testing.T) {
 	const wait = 5 * time.Second
 	opts := StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}}
-	s, err := OpenStandaloneServer(opts)
+	s, err := openStandaloneReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
