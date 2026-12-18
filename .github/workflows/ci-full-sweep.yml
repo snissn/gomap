@@ -238,7 +238,9 @@ jobs:
     needs: guard
     if: ${{ needs.guard.outputs.should_run == 'true' && needs.guard.outputs.run_macos == 'true' }}
     runs-on: macos-latest
-    timeout-minutes: 35
+    # Cold vet and compilation took 31 minutes on macos-3 in run 50334501395.
+    # Keep the per-package test timeout independent of runner setup.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
