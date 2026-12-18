@@ -9,7 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// Compose the unchanged genuine-eviction helper with the receipt-enabled API.
+// Compose the genuine-eviction helper with the receipt-enabled API.
 // This requires success after one clean reconstruction; it never accepts an
 // error as success or alters the original helper's assignment/lifecycle checks.
 func TestNativeBSONJournalReceiptGenuineHistoryExpiry(t *testing.T) {
@@ -37,5 +37,5 @@ func TestNativeBSONJournalReceiptGenuineHistoryExpiry(t *testing.T) {
 				return ids, CollectionInsertStats{}, fmt.Errorf("receipt insert lacks its assigned physical completion: attempted=%t completed=%t assigned_lsn=%d", completion.Attempted(), completion.Completed(), completion.AssignedLSN())
 			}
 			return ids, CollectionInsertStats{}, nil
-		}, nil)
+		}, nil, requireReceiptFixedWriter)
 }
