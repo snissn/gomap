@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"syscall"
@@ -305,10 +306,20 @@ func syncDirDefault(dir string) error {
 	if err != nil {
 		return err
 	}
+	// Windows cannot flush a read-only directory handle. Keep directory
+	// open/stat/close errors visible and rely on the mandatory log file
+	// Sync after replay. Directory fsync is a POSIX-only guarantee.
+	if runtime.GOOS == "windows" {
+		info, statErr := d.Stat()
+		if statErr == nil && !info.IsDir() {
+			statErr = syscall.ENOTDIR
+		}
+		return errors.Join(statErr, d.Close())
+	}
 	syncErr := d.Sync()
 	closeErr := d.Close()
 	if syncErr != nil {
-		// Some platforms/filesystems (e.g. Windows or virtual filesystems) do
+		// Some platforms/filesystems (e.g. virtual filesystems) do
 		// not support fsync on directory descriptors and return EINVAL/ENOSYS/ENOTSUP/EBADF.
 		if errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.ENOSYS) || errors.Is(syncErr, syscall.ENOTSUP) || errors.Is(syncErr, syscall.EBADF) {
 			return closeErr
