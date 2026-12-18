@@ -1242,6 +1242,30 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 		t.Fatalf("unexpected initial shard-2 status: %+v", s2Initial)
 	}
 
+	shard1, err := cluster.submitter.group("shard-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shard2, err := cluster.submitter.group("shard-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireReadIndexes := func(readCtx context.Context, phase string) {
+		t.Helper()
+		for _, shard := range []*RaftShardGroup{shard1, shard2} {
+			leader, term, err := shard.ResolveLeader(readCtx)
+			if err != nil {
+				t.Fatalf("%s: resolve %s leader: %v", phase, shard.GroupID, err)
+			}
+			if err := waitLeaderReadIndex(readCtx, shard.GroupID, leader, term); err != nil {
+				t.Fatalf("%s: %s ReadIndex for leader %q term %d: %v", phase, shard.GroupID, leader.NodeID, term, err)
+			}
+		}
+	}
+	// /readyz observes elected leaders. The ReadIndex barrier confirms quorum
+	// and a current-term commit even before a shard has applied a TreeDB command.
+	requireReadIndexes(ctx, "before failover")
+
 	mongoConn, err := net.DialTimeout("tcp", cluster.MongoAddr(), 5*time.Second)
 	if err != nil {
 		t.Fatalf("dial MongoAddr %s: %v", cluster.MongoAddr(), err)
@@ -1249,6 +1273,19 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 	defer func() { _ = mongoConn.Close() }()
 
 	lsid := testSessionDoc(0xF1)
+	commitTransaction := func(requestID int32, txnNumber int64) {
+		t.Helper()
+		reply := bson.Raw(sendMongoTCPCommand(t, mongoConn, requestID, bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "$db", Value: "admin"},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNumber},
+			{Key: "autocommit", Value: false},
+		}))
+		if ok, okType := reply.Lookup("ok").DoubleOK(); !okType || ok != 1.0 {
+			t.Fatalf("commitTransaction txnNumber=%d: ok=%v typeOK=%v want 1.0, reply=%s", txnNumber, ok, okType, reply.String())
+		}
+	}
 
 	// 1. Commit cross-shard 2PC txn #1 before failover.
 	assertOK(t, sendMongoTCPCommand(t, mongoConn, 1, bson.D{
@@ -1268,32 +1305,16 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 		{Key: "txnNumber", Value: int64(1)},
 		{Key: "autocommit", Value: false},
 	}))
-	assertOK(t, sendMongoTCPCommand(t, mongoConn, 3, bson.D{
-		{Key: "commitTransaction", Value: int32(1)},
-		{Key: "$db", Value: "admin"},
-		{Key: "lsid", Value: lsid},
-		{Key: "txnNumber", Value: int64(1)},
-		{Key: "autocommit", Value: false},
-	}))
+	commitTransaction(3, 1)
 
 	// 2. Shut down the current Raft leader replica of shard-1 to trigger failover.
-	var killedLeader bool
-	for _, sh := range cluster.shards {
-		if sh.groupID != "shard-1" {
-			continue
-		}
-		for _, rep := range sh.replicas {
-			if string(rep.nodeID) == s1Initial.LeaderNodeID {
-				if err := rep.provider.Close(); err != nil {
-					t.Fatalf("close shard-1 leader %q: %v", rep.nodeID, err)
-				}
-				killedLeader = true
-				break
-			}
-		}
+	leader, leaderTerm, err := shard1.ResolveLeader(ctx)
+	if err != nil {
+		t.Fatalf("resolve shard-1 leader before shutdown: %v", err)
 	}
-	if !killedLeader {
-		t.Fatalf("failed to find shard-1 leader replica %q", s1Initial.LeaderNodeID)
+	leaderID := string(leader.NodeID)
+	if err := leader.Provider.Close(); err != nil {
+		t.Fatalf("close shard-1 leader %q term %d: %v", leaderID, leaderTerm, err)
 	}
 
 	// 3. Wait for /readyz to recover to HTTP 200 with a new shard-1 leader and higher term.
@@ -1308,7 +1329,7 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 				var st ClusterBootstrapStatus
 				if jerr := json.Unmarshal(body, &st); jerr == nil && st.Ready {
 					s1Now, ok := findShardStatus(st, "shard-1")
-					if ok && s1Now.HasLeader && s1Now.LeaderNodeID != "" && s1Now.LeaderNodeID != s1Initial.LeaderNodeID && s1Now.Term > s1Initial.Term {
+					if ok && s1Now.HasLeader && s1Now.LeaderNodeID != "" && s1Now.LeaderNodeID != leaderID && s1Now.Term > leaderTerm {
 						recoveredStatus = st
 						break
 					}
@@ -1317,14 +1338,17 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 		}
 		if time.Now().After(failoverDeadline) {
 			t.Fatalf("timed out waiting for shard-1 failover from leader=%q term=%d (latest status=%+v)",
-				s1Initial.LeaderNodeID, s1Initial.Term, cluster.Status(ctx))
+				leaderID, leaderTerm, cluster.Status(ctx))
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	s1After, _ := findShardStatus(recoveredStatus, "shard-1")
-	if s1After.LeaderNodeID == s1Initial.LeaderNodeID || s1After.Term <= s1Initial.Term {
-		t.Fatalf("expected new shard-1 leader and higher term: before=%+v after=%+v", s1Initial, s1After)
+	if s1After.LeaderNodeID == leaderID || s1After.Term <= leaderTerm {
+		t.Fatalf("expected new shard-1 leader and higher term: before leader=%q term=%d after=%+v", leaderID, leaderTerm, s1After)
 	}
+	failoverCtx, cancelFailover := context.WithDeadline(ctx, failoverDeadline)
+	defer cancelFailover()
+	requireReadIndexes(failoverCtx, "after failover")
 
 	// 4. Commit cross-shard 2PC txn #2 after leader failover.
 	assertOK(t, sendMongoTCPCommand(t, mongoConn, 4, bson.D{
@@ -1344,13 +1368,7 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 		{Key: "txnNumber", Value: int64(2)},
 		{Key: "autocommit", Value: false},
 	}))
-	assertOK(t, sendMongoTCPCommand(t, mongoConn, 6, bson.D{
-		{Key: "commitTransaction", Value: int32(1)},
-		{Key: "$db", Value: "admin"},
-		{Key: "lsid", Value: lsid},
-		{Key: "txnNumber", Value: int64(2)},
-		{Key: "autocommit", Value: false},
-	}))
+	commitTransaction(6, 2)
 
 	// 5. Verify both pre-failover and post-failover 2PC txns are durably readable.
 	acctPreFind := sendMongoTCPCommand(t, mongoConn, 7, bson.D{
@@ -1406,11 +1424,5 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 		t.Fatalf("expected ledg-post in ledger find response, got %s", bson.Raw(ledgPostFind).String())
 	}
 
-	assertOK(t, sendMongoTCPCommand(t, mongoConn, 11, bson.D{
-		{Key: "commitTransaction", Value: int32(1)},
-		{Key: "$db", Value: "admin"},
-		{Key: "lsid", Value: lsid},
-		{Key: "txnNumber", Value: int64(3)},
-		{Key: "autocommit", Value: false},
-	}))
+	commitTransaction(11, 3)
 }
