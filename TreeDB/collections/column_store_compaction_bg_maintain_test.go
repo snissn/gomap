@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 func listColumnAssetSegmentFiles(t *testing.T, rootDir string) map[string]int64 {
@@ -307,7 +309,7 @@ func TestColumnStoreCompactFencesInFlightBgStorageMaintainAndCompletesCleanly(t 
 // TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup proves
 // the #7212 P1 fix:
 //   - Pre-apply / preflight failures and cancellations in durable GlobalSortMerge
-//     clean up all unpublished .tca segments (0 leaked files, 0 leaked pins).
+//     release all pins and remove unpublished segments where exact deletion is supported.
 //   - Ambiguous commit errors (!columnAssetRewritePublishFailedBeforeApply)
 //     preserve all prepared .tca segments intact for crash recovery / ColumnAssetGC.
 func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *testing.T) {
@@ -416,7 +418,9 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 		baselinePins := registry.ActivePins()
 		baselineIdentities := registry.ActiveIdentities()
 		beforeFiles := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
+		var preparedFiles map[string]int64
 		restoreHook := setColumnStoreCompactionAfterPrepareTestHook(func(_ ColumnPublishPreparedAssets) error {
+			preparedFiles = listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
 			return context.Canceled
 		})
 		defer restoreHook()
@@ -431,15 +435,22 @@ func TestColumnStoreCompactGlobalSortMergeUnpublishedDurableSegmentCleanup(t *te
 		}
 
 		afterFiles := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
-		var leaked []string
-		for path := range afterFiles {
-			if _, existed := beforeFiles[path]; !existed {
-				leaked = append(leaked, path)
+		if len(preparedFiles) <= len(beforeFiles) {
+			t.Fatal("cancellation did not exercise newly prepared segments")
+		}
+		for path, size := range beforeFiles {
+			if got, ok := afterFiles[path]; !ok || got != size {
+				t.Fatalf("preexisting segment %q changed after cancellation: present=%t size=%d want %d", path, ok, got, size)
 			}
 		}
-		sort.Strings(leaked)
-		if len(leaked) != 0 {
-			t.Fatalf("leaked %d unpublished durable compaction .tca segment(s) after cancellation: %v", len(leaked), leaked)
+		wantFiles := beforeFiles
+		if !rootpublication.StableRelativeNamespaceSupported() {
+			// Without exact parent-relative removal the cleaner must leave
+			// prepared segments intact rather than unlinking by path.
+			wantFiles = preparedFiles
+		}
+		if !maps.Equal(afterFiles, wantFiles) {
+			t.Fatalf("segments after cancellation: got %v want %v", afterFiles, wantFiles)
 		}
 		if got := registry.ActivePins(); got != baselinePins {
 			t.Fatalf("stable pins after cancellation=%d want baseline %d", got, baselinePins)
