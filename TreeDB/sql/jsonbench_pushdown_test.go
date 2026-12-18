@@ -4,13 +4,16 @@ import (
 	"context"
 	stdsql "database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
@@ -154,15 +157,27 @@ func openJSONBenchBlueskyCollection(t *testing.T, withAggregateMetadata bool) (*
 		MaxWorkers:       1,
 		MaxInFlightBytes: 64 << 20,
 	})
-	if err != nil {
-		_ = closeReopen()
-		t.Fatalf("PrepareQueryReadyColumnGeneration: %v", err)
-	}
-
-	return reopenMgr, reopenCol, func() {
-		_ = prepared.Close()
+	closePrepared := func() {
+		if prepared != nil {
+			_ = prepared.Close()
+		}
 		_ = closeReopen()
 	}
+	if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		if err != nil {
+			closePrepared()
+			t.Fatalf("PrepareQueryReadyColumnGeneration: %v", err)
+		}
+	} else {
+		var openErr *typedcolumn.QueryReadyGenerationOpenError
+		if prepared != nil || !errors.As(err, &openErr) ||
+			openErr.State != typedcolumn.QueryReadyOpenUnsupportedOrStale ||
+			!strings.Contains(openErr.Error(), "mmap range is unsupported") {
+			closePrepared()
+			t.Fatalf("PrepareQueryReadyColumnGeneration: prepared=%p err=%v, want unsupported mmap", prepared, err)
+		}
+	}
+	return reopenMgr, reopenCol, closePrepared
 }
 
 func assertSQLUsesColumnSidecar(t *testing.T, db *stdsql.DB, col *collections.Collection, mgr *collections.CollectionManager, sqlQuery string) {

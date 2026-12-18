@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 func openGlobalSortCompactTestDB(t *testing.T, dir string) *backenddb.DB {
@@ -146,6 +149,35 @@ func runGlobalSortMergeCompact(ctx context.Context, col *Collection, targetRows 
 	return runGlobalSortMergeCompactWithAutoCodec(ctx, col, targetRows, memBudget, false)
 }
 
+func globalSortFixtureCloser(t *testing.T, mgr *CollectionManager, d *backenddb.DB) func() {
+	t.Helper()
+	closeFixture := sync.OnceFunc(func() {
+		if err := errors.Join(mgr.Close(), d.Close()); err != nil {
+			t.Fatalf("close global sort fixture: %v", err)
+		}
+	})
+	t.Cleanup(closeFixture)
+	return closeFixture
+}
+
+func checkGlobalSortGC(t *testing.T, ctx context.Context, col *Collection, root string) {
+	t.Helper()
+	before := listColumnAssetSegmentFiles(t, root)
+	stats, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{})
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if err != nil {
+			t.Fatalf("ColumnAssetGC: %v", err)
+		}
+		return
+	}
+	if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || stats.SegmentsDeleted != 0 {
+		t.Fatalf("expected destructive GC refusal, stats=%+v err=%v", stats, err)
+	}
+	if after := listColumnAssetSegmentFiles(t, root); !maps.Equal(after, before) {
+		t.Fatalf("segments changed after refused GC: got %v want %v", after, before)
+	}
+}
+
 func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.T) {
 	ctx := context.Background()
 	for _, omitPK := range []bool{false, true} {
@@ -157,6 +189,7 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 			dir := t.TempDir()
 			d := openGlobalSortCompactTestDB(t, dir)
 			mgr := NewCollectionManager(d)
+			closeFixture := globalSortFixtureCloser(t, mgr, d)
 			col := createGlobalSortHitsSchemaCollection(t, mgr, "hits", omitPK)
 
 			// Insert 12 overlapping batches where EVERY batch spans CounterID 1..240
@@ -256,17 +289,10 @@ func TestColumnStoreCompactGlobalSortMerge_DisjointZoneMapsAndParity(t *testing.
 			if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 				t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
 			}
-			if _, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{}); err != nil {
-				t.Fatalf("ColumnAssetGC: %v", err)
-			}
+			checkGlobalSortGC(t, ctx, col, d.ColumnAssetRootDir())
 
 			// Close & reopen to verify full crash-safe durability.
-			if err := mgr.Close(); err != nil {
-				t.Fatalf("mgr.Close: %v", err)
-			}
-			if err := d.Close(); err != nil {
-				t.Fatalf("d.Close: %v", err)
-			}
+			closeFixture()
 			d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
@@ -675,6 +701,7 @@ func TestGlobalSortMerge_ParallelParityAndSortOrder(t *testing.T) {
 		dir := t.TempDir()
 		d := openGlobalSortCompactTestDB(t, dir)
 		mgr := NewCollectionManager(d)
+		closeFixture := globalSortFixtureCloser(t, mgr, d)
 		col := createGlobalSortHitsSchemaCollection(t, mgr, "hits", omitPK)
 
 		const numBatches = 16
@@ -735,15 +762,8 @@ func TestGlobalSortMerge_ParallelParityAndSortOrder(t *testing.T) {
 		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
 		}
-		if _, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{}); err != nil {
-			t.Fatalf("ColumnAssetGC: %v", err)
-		}
-		if err := mgr.Close(); err != nil {
-			t.Fatalf("mgr.Close: %v", err)
-		}
-		if err := d.Close(); err != nil {
-			t.Fatalf("d.Close: %v", err)
-		}
+		checkGlobalSortGC(t, ctx, col, d.ColumnAssetRootDir())
+		closeFixture()
 
 		d2, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
 		if err != nil {
@@ -1066,17 +1086,20 @@ func TestGlobalSortMerge_ParallelMidFlightCancelAndErrorCleanup(t *testing.T) {
 				t.Fatalf("expected at least 2 bucket emits before abort, got %d", emitted.Load())
 			}
 
-			// Verify 0 leaked .tca segments on disk.
+			// Workers can finish additional parts while the abort propagates.
 			afterFiles := listColumnAssetSegmentFiles(t, d.ColumnAssetRootDir())
-			var leaked []string
-			for path := range afterFiles {
-				if _, existed := beforeFiles[path]; !existed {
-					leaked = append(leaked, path)
+			for path, size := range beforeFiles {
+				if got, ok := afterFiles[path]; !ok || got != size {
+					t.Fatalf("preexisting segment %q changed after parallel abort: present=%t size=%d want %d", path, ok, got, size)
 				}
 			}
-			sort.Strings(leaked)
-			if len(leaked) != 0 {
-				t.Fatalf("leaked %d unpublished .tca segment(s) after parallel abort: %v", len(leaked), leaked)
+			extra := len(afterFiles) - len(beforeFiles)
+			if rootpublication.StableRelativeNamespaceSupported() {
+				if extra != 0 {
+					t.Fatalf("leaked %d unpublished segments after parallel abort: %v", extra, afterFiles)
+				}
+			} else if extra < int(emitted.Load()) {
+				t.Fatalf("retained %d segments after parallel abort, want at least %d emitted parts", extra, emitted.Load())
 			}
 
 			// Verify 0 leaked StableResourceSet pins or identities.

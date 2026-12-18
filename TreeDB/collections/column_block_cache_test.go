@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -125,7 +126,7 @@ func i5BlockCacheOpenCollection(tb testing.TB, name string, parts, rowsPerPart i
 
 func i5BlockCachePartKey(root, ns string, fileID uint32, offset int64) columnBlockPartKey {
 	return columnBlockPartKey{
-		rootDir:          root,
+		rootDir:          filepath.Clean(root),
 		namespace:        ns,
 		fileID:           fileID,
 		offset:           offset,
@@ -257,7 +258,7 @@ func TestColumnBlockCache_StrictByteBudgetAndLRUEviction(t *testing.T) {
 
 func TestColumnBlockCache_InvalidationAndClose(t *testing.T) {
 	cache := newColumnBlockCache(4 << 20)
-	pkA1 := i5BlockCachePartKey("/tmp/rootA", "ns1", 1, 0)
+	pkA1 := i5BlockCachePartKey("/tmp/./rootA", "ns1", 1, 0)
 	pkA2 := i5BlockCachePartKey("/tmp/rootA", "ns1", 2, 0)
 	pkA3 := i5BlockCachePartKey("/tmp/rootA", "ns2", 1, 0)
 	pkB1 := i5BlockCachePartKey("/tmp/rootB", "ns1", 1, 0)
@@ -1250,7 +1251,7 @@ func TestColumnBlockCache_LookupDictCode64BitOffsets(t *testing.T) {
 
 func TestColumnBlockCache_InternerReclamation(t *testing.T) {
 	cache := newColumnBlockCache(4 << 20)
-	pkA := i5BlockCachePartKey("/tmp/reclaimA", "nsA", 1, 0)
+	pkA := i5BlockCachePartKey("/tmp/./reclaimA", "nsA", 1, 0)
 	pkB := i5BlockCachePartKey("/tmp/reclaimB", "nsB", 1, 0)
 	g := newColumnBlockCachedInt64Granule([]int64{1, 2, 3}, nil, nil)
 

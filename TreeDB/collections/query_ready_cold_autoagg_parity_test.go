@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
 func TestColdAutoAggregateMetadataVsNoAggregateMetadataDualOrderParity(t *testing.T) {
@@ -17,13 +19,18 @@ func TestColdAutoAggregateMetadataVsNoAggregateMetadataDualOrderParity(t *testin
 		t.Fatalf("Checkpoint: %v", err)
 	}
 
-	qrPrep, err := f.col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
-	if err != nil {
-		t.Fatalf("PrepareQueryReadyColumnGeneration: %v", err)
+	mapped := typedcolumn.QueryReadyGenerationFileOpenSupported()
+	var qrFiles QueryReadyColumnGenerationFiles
+	if mapped {
+		qrPrep, err := f.col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			t.Fatalf("PrepareQueryReadyColumnGeneration: %v", err)
+		}
+		defer func() { _ = qrPrep.Close() }()
+		qrFiles = qrPrep.Files()
 	}
-	defer func() { _ = qrPrep.Close() }()
-	qrFiles := qrPrep.Files()
 	mgr := NewCollectionManager(f.db)
+	defer func() { _ = mgr.Close() }()
 	colName := f.col.Meta().Name
 
 	makeReq := func(q string, autoAgg bool) ColumnPhysicalQueryRequest {
@@ -98,7 +105,7 @@ func TestColdAutoAggregateMetadataVsNoAggregateMetadataDualOrderParity(t *testin
 			req := makeReq(q, autoAgg)
 			var res ColumnPhysicalQueryResult
 			var err error
-			if req.AggregateMetadataName == "" {
+			if mapped && req.AggregateMetadataName == "" {
 				res, err = targetCol.RunQueryReadyColumnPhysicalQuery(qrFiles, req)
 			} else {
 				res, err = targetCol.RunColumnPhysicalQuery(req)
@@ -109,6 +116,10 @@ func TestColdAutoAggregateMetadataVsNoAggregateMetadataDualOrderParity(t *testin
 			if autoAgg && (q == "q1" || q == "q3") {
 				if res.Diagnostics.StorageSource != ColumnPhysicalQueryStorageSourceAggregateMetadata {
 					t.Fatalf("%s %s storage source = %q, want aggregate_metadata", label, q, res.Diagnostics.StorageSource)
+				}
+			} else if !mapped {
+				if res.Diagnostics.StorageSource != ColumnPhysicalQueryStorageSourceTypedColumnPartSection {
+					t.Fatalf("%s %s unmapped storage source = %q, want typed column part section", label, q, res.Diagnostics.StorageSource)
 				}
 			} else {
 				if res.Diagnostics.StorageSource != ColumnPhysicalQueryStorageSourceQueryReadyBaseDelta {

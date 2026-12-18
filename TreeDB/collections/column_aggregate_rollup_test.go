@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
 type tcamRollup7100QueryCase struct {
@@ -478,14 +481,23 @@ func TestColumnAggregateRollupSingleReadConsolidation(t *testing.T) {
 	gcStats2, err := f.col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
 		CandidateRefs: stats2.SupersededRefs,
 	})
-	if err != nil {
-		t.Fatalf("ColumnAssetGC for superseded rollup: %v", err)
-	}
-	if gcStats2.SegmentsDeleted == 0 {
-		t.Fatalf("expected superseded rollup segment %d to be deleted by GC, stats=%+v", firstRollupSegmentID, gcStats2)
-	}
-	if _, statErr := os.Stat(firstRollupPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected superseded rollup segment %s to be removed, stat err=%v", firstRollupPath, statErr)
+	if rootpublication.StableRelativeNamespaceSupported() {
+		if err != nil {
+			t.Fatalf("ColumnAssetGC for superseded rollup: %v", err)
+		}
+		if gcStats2.SegmentsDeleted == 0 {
+			t.Fatalf("expected superseded rollup segment %d to be deleted by GC, stats=%+v", firstRollupSegmentID, gcStats2)
+		}
+		if _, statErr := os.Stat(firstRollupPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected superseded rollup segment %s to be removed, stat err=%v", firstRollupPath, statErr)
+		}
+	} else {
+		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || gcStats2.SegmentsDeleted != 0 {
+			t.Fatalf("expected destructive GC to refuse deletion, stats=%+v err=%v", gcStats2, err)
+		}
+		if _, statErr := os.Stat(firstRollupPath); statErr != nil {
+			t.Fatalf("superseded rollup segment missing after refused GC: %v", statErr)
+		}
 	}
 	secondRollupPath := tcamRollup7100SegmentPath(t, f.db.ColumnAssetRootDir(), f.col, stats2.SegmentFileID)
 	if _, statErr := os.Stat(secondRollupPath); statErr != nil {
@@ -713,7 +725,8 @@ func TestColumnAggregateRollupFailClosedCoverageValidation(t *testing.T) {
 
 func TestColumnAggregateRollupAutoConsolidateOnQueryReady(t *testing.T) {
 	ctx := context.Background()
-	f := tcamRollup7100OpenFixture(t, 12, 32, 16)
+	const initialParts = 12
+	f := tcamRollup7100OpenFixture(t, initialParts, 32, 16)
 	defer func() {
 		if f.db != nil {
 			_ = f.db.Close()
@@ -721,21 +734,26 @@ func TestColumnAggregateRollupAutoConsolidateOnQueryReady(t *testing.T) {
 	}()
 
 	files1, stats1, err := f.col.EnsureQueryReadyColumnGeneration(ctx, QueryReadyColumnPreparationOptions{})
-	if err != nil {
-		t.Fatalf("first EnsureQueryReadyColumnGeneration: %v", err)
-	}
-	// Second call must hit the QRBG cache without self-invalidation!
-	files2, stats2, err := f.col.EnsureQueryReadyColumnGeneration(ctx, QueryReadyColumnPreparationOptions{})
-	if err != nil {
-		t.Fatalf("second EnsureQueryReadyColumnGeneration: %v", err)
-	}
-	if files1.Base.Path == "" || files2.Base != files1.Base || stats2 != stats1 {
-		t.Fatalf("expected second EnsureQueryReadyColumnGeneration to hit QRBG cache without rebuild, files1=%+v files2=%+v", files1.Base, files2.Base)
+	wantPartsRead := initialParts
+	if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		if err != nil {
+			t.Fatalf("first EnsureQueryReadyColumnGeneration: %v", err)
+		}
+		// The second call must reuse the cached generation.
+		files2, stats2, err := f.col.EnsureQueryReadyColumnGeneration(ctx, QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			t.Fatalf("second EnsureQueryReadyColumnGeneration: %v", err)
+		}
+		if files1.Base.Path == "" || files2.Base != files1.Base || stats2 != stats1 {
+			t.Fatalf("expected second EnsureQueryReadyColumnGeneration to hit QRBG cache without rebuild, files1=%+v files2=%+v", files1.Base, files2.Base)
+		}
+		wantPartsRead = 1
+	} else if !errors.Is(err, ErrColumnQueryPlanUnsupported) || files1.Base.Path != "" || f.col.HasPreparedQueryReadyColumnGeneration() {
+		t.Fatalf("expected query-ready generation to be unsupported, files=%+v err=%v", files1, err)
 	}
 
-	// Verify auto-consolidation produced valid 1-read rollups.
 	for _, tc := range tcamRollup7100QueryCases() {
-		tcamRollup7100RunAllModes(t, f.col, tc, 1)
+		tcamRollup7100RunAllModes(t, f.col, tc, wantPartsRead)
 	}
 
 	// Also exercise TCMO segment-ownership witness binding with consolidated rollups

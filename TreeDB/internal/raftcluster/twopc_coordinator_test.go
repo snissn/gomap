@@ -1918,6 +1918,13 @@ func TestTwoPCShardParticipant_NativeCOWUniqueIndexValidateAtPrepare(t *testing.
 	}
 }
 
+func TestTwoPCLogs_DirectoryOpenFailureIsFatal(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	if err := syncDirDefault(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing directory: got %v, want ErrNotExist", err)
+	}
+}
+
 func TestTwoPCLogs_SyncParentDirectoryOnCreation(t *testing.T) {
 	var (
 		mu         sync.Mutex
