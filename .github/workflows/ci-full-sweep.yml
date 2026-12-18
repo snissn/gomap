@@ -171,6 +171,10 @@ jobs:
           SHARD_NUM: ${{ matrix.shard }}
         run: |
           set -euo pipefail
+          # Nested authority builds should reuse trimpath objects from vet and test.
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export GOFLAGS="${GOFLAGS:-} -trimpath"
+          fi
           shard_index=$((SHARD_NUM - 1))
           shard_count=3
           tmp_dir="$(mktemp -d)"
@@ -240,7 +244,7 @@ jobs:
     runs-on: macos-latest
     # Cold vet and compilation took 31 minutes on macos-3 in run 50334501395.
     # Keep the per-package test timeout independent of runner setup.
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
