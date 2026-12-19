@@ -16,6 +16,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
@@ -477,6 +478,14 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			d, mgr := ac2OpenDB(t, dir, true)
+			closed := false
+			defer func() {
+				if !closed {
+					_ = mgr.Close()
+					_ = d.Close()
+				}
+			}()
+			canDelete := rootpublication.StableRelativeNamespaceSupported()
 
 			preset := DefaultAutoConvergenceTypedStorageConfig()
 			preset.AutoCompaction.AdaptiveTargetRows = tc.adaptiveTargetRows
@@ -525,7 +534,7 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 
 			// Wait for autonomous convergence: L1 parts with AutoCodecProfile=="balanced",
 			// no mergeable adjacent pairs remaining, consolidated TCMR rollup (when
-			// multi-part L1), and eager GC reclamation.
+			// multi-part L1), and completion of the GC pass.
 			effectiveTarget := tc.targetMergedRows
 			if tc.adaptiveTargetRows {
 				effectiveTarget = AdaptiveTargetMergedPartRows(totalRows, tc.targetMergedRows)
@@ -561,6 +570,9 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 				}
 				rollupOK := !tc.expectTCMRRollup || (foundRollup && coveredParts == uint64(len(parts)) && coveredRows == uint64(totalRows))
 				gcOK := st.SegmentsDeleted >= batches && (!tc.adaptiveTargetRows || st.PendingSupersededRefs == 0)
+				if !canDelete {
+					gcOK = st.GCRuns > 0 && st.SegmentsDeleted == 0 && st.BytesReclaimed == 0
+				}
 				if pErr == nil && partsConverged(parts) && allBalanced && rollupOK && st.CompactionsPerformed >= 1 && st.RowsCompacted >= totalRows && gcOK {
 					break
 				}
@@ -630,11 +642,14 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 				t.Fatalf("converged rows=%d want %d", gotRows, totalRows)
 			}
 
-			// 3. Verify eager GC reclaimed superseded .tca segments on disk.
-			if stAfterIdle.SegmentsDeleted < batches {
+			// 3. Verify reclamation only with exact namespace authority.
+			if canDelete && stAfterIdle.SegmentsDeleted < batches {
 				t.Fatalf("expected eager GC to reclaim superseded L0 .tca segments (>= %d), stats=%+v", batches, stAfterIdle)
 			}
-			if tc.adaptiveTargetRows {
+			if !canDelete && (stAfterIdle.SegmentsDeleted != 0 || stAfterIdle.BytesReclaimed != 0) {
+				t.Fatalf("unexpected reclamation without namespace authority: %+v", stAfterIdle)
+			}
+			if tc.adaptiveTargetRows || !canDelete {
 				gcDry, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
 					DryRun:         true,
 					SegmentDetails: true,
@@ -642,7 +657,10 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 				if err != nil {
 					t.Fatalf("ColumnAssetGC(DryRun): %v", err)
 				}
-				if gcDry.SegmentsEligible != 0 {
+				if !canDelete && gcDry.SegmentsEligible == 0 {
+					t.Fatalf("expected superseded segments to remain on disk: %+v", gcDry)
+				}
+				if canDelete && gcDry.SegmentsEligible != 0 {
 					t.Fatalf("expected 0 unreferenced reclaimable segments after eager GC, got %d (stats=%+v)", gcDry.SegmentsEligible, gcDry)
 				}
 			}
@@ -655,6 +673,7 @@ func TestTypedColumnAutoConvergenceEndToEndZeroManualIntervention(t *testing.T) 
 				t.Fatalf("d.Close: %v", err)
 			}
 
+			closed = true
 			d2, mgr2 := ac2OpenDB(t, dir, false)
 			defer func() {
 				_ = mgr2.Close()
