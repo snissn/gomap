@@ -36,7 +36,7 @@ func exerciseStandaloneNativeBSONSetReceiptNoRefence(t *testing.T, profile treed
 	expectedDurableCommits := uint64(2) // Predecessor and shared strict target batch.
 	const wait = 5 * time.Second
 	opts := StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}}
-	s, err := OpenStandaloneServer(opts)
+	s, err := openStandaloneReceiptFixture(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
