@@ -100,6 +100,21 @@ type chaosDataNode struct {
 
 func openChaosThreeNodeDataCluster(t *testing.T, groupID raftcluster.GroupID) *chaosThreeNodeDataCluster {
 	t.Helper()
+	return openChaosDataClusterWithConfig(t, groupID, chaosRaftConfig)
+}
+
+// With a follower disconnected, one slow durable write on the remaining
+// follower can consume the entire lease before the next acknowledgement.
+func snapshotChaosRaftConfig(id raftcluster.NodeID, trailingLogs uint64) *hraft.Config {
+	cfg := chaosRaftConfig(id, trailingLogs)
+	cfg.HeartbeatTimeout = 2 * time.Second
+	cfg.ElectionTimeout = 2 * time.Second
+	cfg.LeaderLeaseTimeout = 1500 * time.Millisecond
+	return cfg
+}
+
+func openChaosDataClusterWithConfig(t *testing.T, groupID raftcluster.GroupID, config func(raftcluster.NodeID, uint64) *hraft.Config) *chaosThreeNodeDataCluster {
+	t.Helper()
 	nodeIDs := []raftcluster.NodeID{"node-a", "node-b", "node-c"}
 	c := &chaosThreeNodeDataCluster{
 		byID:       make(map[raftcluster.NodeID]*chaosDataNode, len(nodeIDs)),
@@ -149,7 +164,7 @@ func openChaosThreeNodeDataCluster(t *testing.T, groupID raftcluster.GroupID) *c
 			_ = database.Close()
 			t.Fatalf("raftfsm.Open %s: %v", id, err)
 		}
-		raftCfg := chaosRaftConfig(id, 2)
+		raftCfg := config(id, 2)
 		provider, err := raftcluster.OpenHashicorpRaftProvider(raftcluster.HashicorpRaftProviderOptions{
 			Cluster:      cfg,
 			Applier:      fsm,
@@ -698,10 +713,12 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), raftChaosSubtestTimeout())
 		defer cancel()
 
-		cluster := openChaosThreeNodeDataCluster(t, "group-a")
-		leader, catalogVer, createIdx := cluster.ensureCollectionCreated(t, ctx, "items")
+		cluster := openChaosDataClusterWithConfig(t, "group-a", snapshotChaosRaftConfig)
+		_, catalogVer, createIdx := cluster.ensureCollectionCreated(t, ctx, "items")
 		cluster.waitAppliedOn(t, ctx, createIdx, "node-a", "node-b", "node-c")
 
+		// The DDL leader may have changed while the three replicas caught up.
+		leader := cluster.waitForLeader(t, ctx, "")
 		var lagging, healthy *chaosDataNode
 		for _, n := range cluster.nodes {
 			if n.id == leader.id {
@@ -713,9 +730,22 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 				healthy = n
 			}
 		}
-
-		// Isolate lagging follower before advancing log and compacting via snapshot.
 		cluster.disconnectNode(lagging.id)
+
+		// Require a current quorum among the two survivors before the first
+		// single-attempt write. Never replay a possibly committed command.
+		fixedPeerWaitV1(t, ctx, func() bool {
+			for _, n := range []*chaosDataNode{leader, healthy} {
+				proof, err := n.provider.ReadIndex(ctx, raftcluster.ReadIndexBarrier{NodeID: n.id, GroupID: "group-a"})
+				if err == nil && proof.HasQuorum && proof.Index >= createIdx {
+					if n == healthy {
+						leader, healthy = healthy, leader
+					}
+					return true
+				}
+			}
+			return false
+		})
 
 		var lastIndex uint64
 		for i := 1; i <= 8; i++ {
@@ -945,5 +975,15 @@ func TestChaosRaftConfigProvidesSchedulingHeadroom(t *testing.T) {
 	}
 	if cfg.TrailingLogs != 2 {
 		t.Fatalf("TrailingLogs=%d want 2", cfg.TrailingLogs)
+	}
+}
+
+func TestSnapshotChaosRaftConfig(t *testing.T) {
+	cfg := snapshotChaosRaftConfig("node-a", 2)
+	if err := hraft.ValidateConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LeaderLeaseTimeout < 1500*time.Millisecond || cfg.HeartbeatTimeout < 2*time.Second || cfg.ElectionTimeout < 2*time.Second || cfg.TrailingLogs != 2 || cfg.CommitTimeout != 10*time.Millisecond {
+		t.Fatalf("unexpected snapshot coordination or compaction settings: %+v", cfg)
 	}
 }
