@@ -681,7 +681,10 @@ reached.
 
 Backend compact/vacuum, GC/rewrite and leaf-generation maintenance serialize
 through the same flush fence and refresh an equivalent backend basis while
-preserving all cache sources. A failed refresh blocks fresh writes until a
+preserving all cache sources. Prepared native openings and eligible durable
+raw transaction openings join an active checkpoint's basis-refresh fence
+without retaining `writeMu`. They recheck publication readiness before
+admitting a new opening cut. A failed refresh blocks fresh writes until a
 permitted refresh succeeds. Old cuts keep exact physical read/deletion pins.
 Selected-source rewrite uses the existing exclusive writer/rotation fence and
 revalidation before reclaim. `CompactStorage`'s specialized

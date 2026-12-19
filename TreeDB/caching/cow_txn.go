@@ -54,10 +54,10 @@ func (db *DB) InitOwnedCOWTxnWithRawDurableAdmission(tx *ConditionalTxn, owner *
 }
 
 func (db *DB) initOwnedCOWTxn(tx *ConditionalTxn, owner *transactionowner.Owner, durableOrdinaryEligible bool, write func(*Batch, bool) error) error {
-	return db.initOwnedCOWTxnWithOptions(tx, owner, durableOrdinaryEligible, write, 0, false, nil, nil)
+	return db.initOwnedCOWTxnWithOptions(tx, owner, durableOrdinaryEligible, durableOrdinaryEligible, write, 0, false, nil, nil)
 }
 
-func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactionowner.Owner, durableOrdinaryEligible bool, write func(*Batch, bool) error, extraCharge uint64, deferRawDomains bool, batchOwner *cowBatchOwner, snapDst *boundedCachingSnapshot) error {
+func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactionowner.Owner, durableOrdinaryEligible, waitForActiveRefresh bool, write func(*Batch, bool) error, extraCharge uint64, deferRawDomains bool, batchOwner *cowBatchOwner, snapDst *boundedCachingSnapshot) error {
 	if db == nil || db.cow == nil || owner == nil || db.cow.txnOwner != owner {
 		return backenddb.ErrConditionalTxnUnsupported
 	}
@@ -73,7 +73,7 @@ func (db *DB) initOwnedCOWTxnWithOptions(tx *ConditionalTxn, owner *transactiono
 	if err := provider.PreflightPrivateCOWCommand(owner); err != nil {
 		return err
 	}
-	if err := db.beginDirectWriteWithCOWRefreshWait(durableOrdinaryEligible); err != nil {
+	if err := db.beginDirectWriteWithCOWRefreshWait(waitForActiveRefresh); err != nil {
 		return err
 	}
 	defer db.writeMu.RUnlock()

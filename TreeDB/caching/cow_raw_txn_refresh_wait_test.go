@@ -113,6 +113,70 @@ func TestRawTxnRefreshWaitKeepsExistingAdmissionFence(t *testing.T) {
 	}
 }
 
+func TestNativePreparedTxnWaitsForActiveBasisRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		clearRefresh bool
+		want         error
+	}{
+		{name: "transient", clearRefresh: true},
+		{name: "unresolved", want: memtable.ErrCOWCapacity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, backend := nativeBridgeFixture(t, true)
+			defer cache.cow.refreshRequired.Store(false)
+			synctest.Test(t, func(t *testing.T) {
+				// The tail of a pressure checkpoint closes post-frontier
+				// admission while it reconciles the backend basis.
+				cache.checkpointMu.Lock()
+				cache.checkpointWriteCutoverActive.Store(true)
+				cache.checkpointing.Store(true)
+				cache.cow.refreshRequired.Store(true)
+				cache.checkpointMu.Unlock()
+
+				leaveFence := sync.OnceFunc(func() {
+					cache.checkpointMu.Lock()
+					if tc.clearRefresh {
+						cache.cow.refreshRequired.Store(false)
+					}
+					cache.checkpointWriteCutoverActive.Store(false)
+					cache.checkpointing.Store(false)
+					cache.checkpointCond.Broadcast()
+					cache.checkpointMu.Unlock()
+				})
+				defer leaveFence()
+
+				done := make(chan error, 1)
+				go func() {
+					tx, err := backend.BeginPreparedNativeConditionalTxn()
+					if err == nil {
+						err = tx.Close()
+					}
+					done <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatalf("prepared native opening returned %v before the active refresh resolved", err)
+				default:
+				}
+				if waiting := cache.writeWaitForCheckpointActive.Load(); waiting != 1 {
+					t.Fatalf("active checkpoint waiters = %d, want 1", waiting)
+				}
+				if !cache.writeMu.TryLock() {
+					t.Fatal("prepared native opening retained the write read lease during the wait")
+				}
+				cache.writeMu.Unlock()
+
+				leaveFence()
+				if err := <-done; err != tc.want {
+					t.Fatalf("prepared native opening and close returned %v, want %v", err, tc.want)
+				}
+			})
+		})
+	}
+}
+
 // Embedded methods are never called by this admission-only fixture.
 type rawTxnWaitReadinessFixture struct {
 	BackendDB

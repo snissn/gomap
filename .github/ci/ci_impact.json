@@ -12,7 +12,7 @@
     "M0 observation is manual diagnostic-only on a separately fixed product; no forecast starts it or replaces failed M0 acceptance.",
     "Bounded maintenance comparison is a manually granted diagnostic on fixed baseline/candidate products; no forecast starts it or establishes cost, M0 or native acceptance."
   ],
-  "discovery_source_sha256": "e4f43274c6390cc73f78cdc54dc3734d03fae52005e3e22ff0ea4b1f80ea6543",
+  "discovery_source_sha256": "7e5118125af440258b7ec2ed0dd1d079bd3d325c8b9ae1dd5f19895da12e49b5",
   "dynamic_consumers": [
     {
       "behavior": "AST/WalkDir discovery and go test subprocess producer witnesses; all TreeDB test/race members retained",

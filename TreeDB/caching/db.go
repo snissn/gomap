@@ -26800,9 +26800,9 @@ func (db *DB) beginDirectWrite() error {
 	return db.beginDirectWriteWithCOWRefreshWait(false)
 }
 
-// Raw public transactions may arrive during a checkpoint they did not start.
-// Join already-admitted maintenance using the existing checkpoint condition;
-// an idle DB with an unreconciled basis still rejects before any assignment.
+// Eligible transaction openings may arrive during a checkpoint they did not
+// start. Join already-admitted maintenance using the existing checkpoint
+// condition. An idle DB with an unreconciled basis still rejects admission.
 func (db *DB) beginDirectWriteWithCOWRefreshWait(waitForActive bool) error {
 	if !waitForActive && db.cow != nil && db.cow.refreshRequired.Load() && !db.maintenanceActive.Load() {
 		return memtable.ErrCOWCapacity
