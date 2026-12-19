@@ -28,6 +28,9 @@ func TestNativeBSONSetJournalReceiptOwnerNoopAndNoWAL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if profile == treedb.ProfileCommandWALDurable {
+				requireReceiptFixedWriter(t, owner, backend)
+			}
 			manager := NewCollectionManager(backend)
 			t.Cleanup(func() {
 				if err := manager.Close(); err != nil {
