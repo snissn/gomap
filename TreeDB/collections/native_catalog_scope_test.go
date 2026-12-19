@@ -52,6 +52,10 @@ func TestNativeCatalogCompactLifetimeAndAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	budget := held.capture.NativeAllocator().(*memtable.COWBudget)
+	// The held cut stays live while earlier fixture publications settle their refunds.
+	if err := m.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("join fixture cleanup: %v", err)
+	}
 	before := budget.Stats()
 	for range 50 {
 		s, err := m.nativeJSON.captureCatalog("docs")
@@ -98,6 +102,10 @@ func TestNativeCatalogCompactLifetimeAndAdmission(t *testing.T) {
 	}
 	if err := held.Close(); err != nil {
 		t.Fatal(err)
+	}
+	// DDL and release of the older cut can queue refunds that would reopen capacity.
+	if err := m.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("join post-DDL cleanup: %v", err)
 	}
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {

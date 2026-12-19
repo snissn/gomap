@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/snissn/gomap/TreeDB/node"
 	"reflect"
 	"strings"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/node"
 )
 
 func TestNativeTextIteratorSuccessorBacking(t *testing.T) {
@@ -99,6 +99,10 @@ func TestNativeTextScanWorkspace(t *testing.T) {
 		if _, err := c.Insert([]byte(id), []byte(fmt.Sprintf(`{"content":"policy %d","tenant":"one"}`, i))); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Settle refunds from fixture publications before comparing shared budget stats.
+	if err := c.nativeJSON.db.JoinNativeSemanticCleanup(); err != nil {
+		t.Fatalf("join fixture cleanup: %v", err)
 	}
 	read, err := c.nativeJSON.Capture(c.name)
 	if err != nil {
