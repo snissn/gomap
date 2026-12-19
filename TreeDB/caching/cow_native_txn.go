@@ -48,7 +48,9 @@ func (db *DB) BeginPreparedNativeConditionalTxn() (backenddb.NativeConditionalTx
 	}
 	extraCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeConditionalTxn{}) - unsafe.Sizeof(cowBatchOwner{}) - unsafe.Sizeof(boundedCachingSnapshot{})))
 	tx := nativeConditionalTxnPool.Get().(*nativeConditionalTxn)
-	if err := db.initOwnedCOWTxnWithOptions(&tx.ConditionalTxn, db.cow.txnOwner, false, nil, extraCharge, true, &tx.inlineBatch, &tx.inlineSnap); err != nil {
+	// A pressure checkpoint can briefly fence the backend basis. Join that
+	// active wait before admitting this transaction's opening cut.
+	if err := db.initOwnedCOWTxnWithOptions(&tx.ConditionalTxn, db.cow.txnOwner, false, true, nil, extraCharge, true, &tx.inlineBatch, &tx.inlineSnap); err != nil {
 		*tx = nativeConditionalTxn{}
 		nativeConditionalTxnPool.Put(tx)
 		return nil, err
