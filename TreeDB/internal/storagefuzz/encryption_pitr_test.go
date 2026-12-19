@@ -290,7 +290,7 @@ func runEncryptedPITRScenario(t *testing.T, cfg encryptedPITRConfig, seed int64,
 			TargetLSN:         targetLSN,
 			EncryptionKeyRing: ring,
 		})
-		if wantLSN >= manifest.BaseLSN && !rootpublication.StableRelativeNamespaceSupported() {
+		if wantLSN >= manifest.BaseLSN && !rootpublication.StableNamespaceCreationSupported() {
 			if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 				t.Fatalf("%s/%s: expected ErrNamespacePersistenceUnsupported, got %v", cfg.name, label, err)
 			}

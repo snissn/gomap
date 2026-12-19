@@ -525,6 +525,11 @@ func sfRaftEncCheckNoPlaintext(label, rootDir string, needles [][]byte, requireW
 			if entry.IsDir() {
 				continue
 			}
+			// The live ownership lock contains no frames and Windows
+			// prevents a second handle from reading its locked bytes.
+			if d.name == "wal" && entry.Name() == "command-wal-journal-owner.lock" {
+				continue
+			}
 			p := filepath.Join(d.path, entry.Name())
 			raw, err := os.ReadFile(p)
 			if err != nil {

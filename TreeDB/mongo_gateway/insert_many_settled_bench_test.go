@@ -222,7 +222,7 @@ func TestMongoGatewayInsertManyDurableUsesSharedJournalReceipt(t *testing.T) {
 		numBatches = 24
 		batchSize  = 200
 	)
-	s, err := OpenStandaloneServer(StandaloneOptions{
+	s, err := openStandaloneReceiptFixture(StandaloneOptions{
 		Dir:                      t.TempDir(),
 		Profile:                  treedb.ProfileCommandWALDurable,
 		DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},

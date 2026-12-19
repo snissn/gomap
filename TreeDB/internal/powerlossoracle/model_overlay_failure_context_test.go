@@ -188,3 +188,55 @@ func TestOverlayIgnoresVanishedManifestStageTempAndPreservesRenameSync(t *testin
 		t.Fatalf("staged temp path should not be stable: stable=%t err=%v", stable, err)
 	}
 }
+
+func TestOverlayRIDWatermarkRenameDuringWalk(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transient bool
+	}{
+		{"vlog_rid_watermark.json.tmp.781026337", true},
+		{"vlog_rid_watermark.json", false},
+		{"vlog_rid_watermark.json.tmp.", false},
+		{"vlog_rid_watermark.json.tmp.1.old", false},
+		{"other.json.tmp.123", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			first := filepath.Join(root, "a-first")
+			if err := os.WriteFile(first, []byte("stable"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			model, err := Capture(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := model.StableFingerprint()
+			src := filepath.Join(root, tc.name)
+			dst := filepath.Join(root, "moved")
+			if tc.transient {
+				dst = filepath.Join(root, "vlog_rid_watermark.json")
+			}
+			if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// WalkDir has enumerated src but has not opened it yet.
+			identityFromFile := model.identityFromFile
+			renamed := false
+			model.identityFromFile = func(file *os.File) (rootpublication.StableIdentity, error) {
+				id, err := identityFromFile(file)
+				if err == nil && file.Name() == first && !renamed {
+					err = os.Rename(src, dst)
+					renamed = err == nil
+				}
+				return id, err
+			}
+			err = model.Overlay(root)
+			if !renamed || (tc.transient && err != nil) || (!tc.transient && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("renamed=%t transient=%t overlay=%v", renamed, tc.transient, err)
+			}
+			if model.StableFingerprint() != before {
+				t.Fatal("rename without sync changed stable image")
+			}
+		})
+	}
+}

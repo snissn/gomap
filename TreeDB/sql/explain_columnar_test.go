@@ -11,6 +11,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -20,6 +21,18 @@ func qrdQueryExplain(t *testing.T, conn *stdsql.Conn, sqlStr string) (engine, ro
 		t.Fatalf("qrdQueryExplain(%q): %v", sqlStr, err)
 	}
 	return
+}
+
+func qrdAssertAnalyzeScanPath(t *testing.T, notes string, want tdbsql.ColumnarExecutionPath) tdbsql.ColumnarExplainTelemetry {
+	t.Helper()
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		want = tdbsql.ColumnarPathColumnSidecar
+	}
+	tel, ok := tdbsql.ParseColumnarExplainTelemetry(notes)
+	if !ok || !tel.HasAnalyze || tel.Path != want {
+		t.Fatalf("EXPLAIN ANALYZE path=%q want %q (notes=%q)", tel.Path, want, notes)
+	}
+	return tel
 }
 
 func TestExplainColumnarTelemetryRoundTrip(t *testing.T) {
@@ -99,19 +112,13 @@ func TestExplainColumnarPathsAndAnalyze(t *testing.T) {
 		}
 	})
 
-	// 2. Q1 with SET treedb.aggregate_metadata = 'off' -> QueryReadyColumnGeneration.
+	// 2. With aggregate metadata off, Q1 and Q2 scan the column data.
 	t.Run("QueryReadyColumnGenerationPureScan", func(t *testing.T) {
 		qrdExec(t, conn, "SET treedb.aggregate_metadata = 'off'")
 		defer qrdExec(t, conn, "SET treedb.aggregate_metadata = 'auto'")
 
 		_, _, _, _, notes := qrdQueryExplain(t, conn, "EXPLAIN ANALYZE "+q1)
-		tel, ok := tdbsql.ParseColumnarExplainTelemetry(notes)
-		if !ok {
-			t.Fatalf("missing columnar telemetry in notes=%q", notes)
-		}
-		if tel.Path != tdbsql.ColumnarPathQueryReadyGeneration {
-			t.Fatalf("EXPLAIN ANALYZE q1 (off) path=%q want %q (notes=%q)", tel.Path, tdbsql.ColumnarPathQueryReadyGeneration, notes)
-		}
+		tel := qrdAssertAnalyzeScanPath(t, notes, tdbsql.ColumnarPathQueryReadyGeneration)
 		if tel.AggregateMetadataMode != "off" {
 			t.Fatalf("expected aggregate_metadata=off, got %q", tel.AggregateMetadataMode)
 		}
@@ -119,12 +126,8 @@ func TestExplainColumnarPathsAndAnalyze(t *testing.T) {
 			t.Fatalf("expected parts_total>=1 and rows_scanned>0, got %+v", tel)
 		}
 
-		// Q2 also runs on QueryReadyColumnGeneration.
 		_, _, _, _, q2Notes := qrdQueryExplain(t, conn, "EXPLAIN ANALYZE "+q2)
-		q2Tel, ok := tdbsql.ParseColumnarExplainTelemetry(q2Notes)
-		if !ok || q2Tel.Path != tdbsql.ColumnarPathQueryReadyGeneration {
-			t.Fatalf("EXPLAIN ANALYZE q2 path=%q ok=%v (notes=%q)", q2Tel.Path, ok, q2Notes)
-		}
+		qrdAssertAnalyzeScanPath(t, q2Notes, tdbsql.ColumnarPathQueryReadyGeneration)
 	})
 
 	// 3. Q4 Top-K MIN(time_us) ASC LIMIT 3 -> TopKZoneMapPrune with multi-part pruning!
@@ -136,14 +139,11 @@ func TestExplainColumnarPathsAndAnalyze(t *testing.T) {
 		}
 
 		_, _, _, _, aNotes := qrdQueryExplain(t, conn, "EXPLAIN ANALYZE "+q4)
-		aTel, ok := tdbsql.ParseColumnarExplainTelemetry(aNotes)
-		if !ok || aTel.Path != tdbsql.ColumnarPathTopKZoneMapPrune {
-			t.Fatalf("EXPLAIN ANALYZE q4 path=%q ok=%v want %q (notes=%q)", aTel.Path, ok, tdbsql.ColumnarPathTopKZoneMapPrune, aNotes)
-		}
+		aTel := qrdAssertAnalyzeScanPath(t, aNotes, tdbsql.ColumnarPathTopKZoneMapPrune)
 		if aTel.PartsTotal < 2 {
 			t.Fatalf("expected multi-part fixture parts_total >= 2, got %+v", aTel)
 		}
-		if aTel.PartsPruned <= 0 {
+		if typedcolumn.QueryReadyGenerationFileOpenSupported() && aTel.PartsPruned <= 0 {
 			t.Fatalf("expected TopKZoneMapPrune to prune later timestamp parts (parts_pruned > 0), got %+v (notes=%q)", aTel, aNotes)
 		}
 		if aTel.RowsReturned != 3 {

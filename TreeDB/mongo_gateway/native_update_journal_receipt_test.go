@@ -38,7 +38,7 @@ func nativeUpdateReceiptRequest(t *testing.T, col *collections.Collection, id st
 func TestStandaloneNativeUpdateJournalReceiptMembership(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		t.Run(string(profile), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,7 +125,7 @@ func TestStandaloneNativeUpdateJournalReceiptMembership(t *testing.T) {
 func TestStandaloneNativeUpdateJournalReceiptFailureNoReplay(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable} {
 		t.Run(string(profile), func(t *testing.T) {
-			s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
+			s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: profile, DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -215,7 +215,7 @@ func TestStandaloneNativeUpdateJournalReceiptFailureNoReplay(t *testing.T) {
 }
 
 func TestStandaloneNativeJournalFailedBSONSetBatchRetainsInstalledMembership(t *testing.T) {
-	s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
+	s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
 		DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +295,7 @@ func TestStandaloneNativeJournalFailedBSONSetBatchRetainsInstalledMembership(t *
 }
 
 func TestStandaloneNativeJournalSingletonBSONSetRetriesCleanSameRowConflict(t *testing.T) {
-	s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
+	s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
 		DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 	if err != nil {
 		t.Fatal(err)
@@ -479,7 +479,7 @@ func TestStandaloneNativeJournalSingletonBSONSetRetriesCleanSameRowConflict(t *t
 }
 
 func TestStandaloneNativeJournalSingletonUniqueIndexChangeUsesFreshFence(t *testing.T) {
-	s, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
+	s, err := openStandaloneReceiptFixture(StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
 		DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 	if err != nil {
 		t.Fatal(err)

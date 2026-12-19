@@ -5,6 +5,8 @@ package collections
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -12,9 +14,39 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// APFS normally selects a stream. Receipt tests need an eligible writer,
+// so use the same explicit fixed successor as requirePublicFixedWAL.
+func requireReceiptFixedWriter(t *testing.T, owner *treedb.DB, backend *backenddb.DB) {
+	t.Helper()
+	stats := owner.Stats()
+	if stats["treedb.command_wal.writer.container"] == "fixed" {
+		return
+	}
+	active := stats["treedb.command_wal.writer.path"]
+	var seq uint64
+	if n, err := fmt.Sscanf(filepath.Base(active), "commit-l0-%d.log", &seq); err != nil || n != 1 || seq == ^uint64(0) {
+		t.Fatalf("active command segment=%q: %v", active, err)
+	}
+	next := filepath.Join(filepath.Dir(active), commitlog.CommandSegmentName(0, seq+1))
+	w, err := commitlog.NewFixedWriterWithCapacity(next, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.RotateCommandWALActiveSegment(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := owner.Stats()["treedb.command_wal.writer.container"]; got != "fixed" {
+		t.Fatalf("receipt fixture writer=%q want fixed", got)
+	}
+}
 
 func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed, treedb.ProfileNoWALFast} {
@@ -34,6 +66,9 @@ func TestNativeBSONJournalReceiptOriginalOwnerAndFallback(t *testing.T) {
 			backend, err := owner.NativeSemanticBackend()
 			if err != nil {
 				t.Fatal(err)
+			}
+			if profile == treedb.ProfileCommandWALDurable {
+				requireReceiptFixedWriter(t, owner, backend)
 			}
 			manager := NewCollectionManager(backend)
 			t.Cleanup(func() {
@@ -165,6 +200,9 @@ func TestNativeBSONJournalReceiptPhysicalFailureIsTerminal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if profile == treedb.ProfileCommandWALDurable {
+				requireReceiptFixedWriter(t, owner, backend)
+			}
 			manager := NewCollectionManager(backend)
 			t.Cleanup(func() {
 				if err := manager.Close(); err != nil {
@@ -229,7 +267,8 @@ func (t *journalCleanupTxn) Close() error {
 }
 
 func TestNativeBSONJournalReceiptCheckedCleanupInvalidatesSuccess(t *testing.T) {
-	_, _, _, col := historyExpiryFixture(t, &CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}})
+	owner, backend, _, col := historyExpiryFixture(t, &CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}})
+	requireReceiptFixedWriter(t, owner, backend)
 	tx, err := col.nativeJSON.beginPrepared("docs")
 	if err != nil {
 		t.Fatal(err)

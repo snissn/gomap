@@ -16,6 +16,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
@@ -205,6 +206,33 @@ func qrdExec(t *testing.T, conn *stdsql.Conn, sqlStr string) {
 	t.Helper()
 	if _, err := conn.ExecContext(context.Background(), sqlStr); err != nil {
 		t.Fatalf("qrdExec(%q): %v", sqlStr, err)
+	}
+}
+
+func qrdAssertNoCacheActivity(t *testing.T, hits, misses int64) {
+	t.Helper()
+	if hits != 0 || misses != 0 {
+		t.Fatalf("expected no QueryReady cache activity without mmap, got hits=%d misses=%d", hits, misses)
+	}
+}
+
+func qrdAssertCacheStats(t *testing.T, connector *tdbsql.Connector, wantHits, wantMisses int64) {
+	t.Helper()
+	hits, misses := connector.QueryReadyCacheStats()
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		qrdAssertNoCacheActivity(t, hits, misses)
+	} else if hits != wantHits || misses != wantMisses {
+		t.Fatalf("QueryReady cache hits=%d misses=%d, want hits=%d misses=%d", hits, misses, wantHits, wantMisses)
+	}
+}
+
+func qrdAssertCacheActivity(t *testing.T, connector *tdbsql.Connector) {
+	t.Helper()
+	hits, misses := connector.QueryReadyCacheStats()
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		qrdAssertNoCacheActivity(t, hits, misses)
+	} else if hits+misses == 0 {
+		t.Fatalf("expected QueryReady cache activity, got hits=%d misses=%d", hits, misses)
 	}
 }
 
@@ -491,10 +519,11 @@ func TestQueryReadyDispatchParityAllSix(t *testing.T) {
 
 			// Verify Connector cached & reused QueryReadyColumnPreparedGeneration!
 			hits, misses := connector.QueryReadyCacheStats()
-			if misses != 1 {
+			if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+				qrdAssertNoCacheActivity(t, hits, misses)
+			} else if misses != 1 {
 				t.Fatalf("expected exactly 1 QueryReady cache miss, got hits=%d misses=%d", hits, misses)
-			}
-			if hits < 3 {
+			} else if hits < 3 {
 				t.Fatalf("expected >= 3 QueryReady cache hits across q1-q5+qexpr, got hits=%d misses=%d", hits, misses)
 			}
 		})
@@ -528,19 +557,13 @@ func TestQueryReadyStreamSelectParity(t *testing.T) {
 	if gotRows == 0 {
 		t.Fatalf("StreamSelect returned 0 rows")
 	}
-	hits, misses := connector.QueryReadyCacheStats()
-	if misses != 1 || hits != 0 {
-		t.Fatalf("after 1st StreamSelect: hits=%d misses=%d want 0/1", hits, misses)
-	}
-	// Second call must hit the cached prepared generation.
+	qrdAssertCacheStats(t, connector, 0, 1)
+	// The second call reuses the cached prepared generation when supported.
 	_, handled, err = connector.StreamSelect(context.Background(), sel, nil, nil, func([]query.Value) error { return nil })
 	if err != nil || !handled {
 		t.Fatalf("2nd StreamSelect handled=%v err=%v", handled, err)
 	}
-	hits, misses = connector.QueryReadyCacheStats()
-	if hits != 1 || misses != 1 {
-		t.Fatalf("after 2nd StreamSelect: hits=%d misses=%d want 1/1", hits, misses)
-	}
+	qrdAssertCacheStats(t, connector, 1, 1)
 }
 
 func TestQueryReadySessionSettings(t *testing.T) {
@@ -659,10 +682,7 @@ func TestQueryReadyCacheInvalidationCloseReopen(t *testing.T) {
 	if got := countPost(db); got != before {
 		t.Fatalf("2nd query post count = %d, want %d", got, before)
 	}
-	hits, misses := connector.QueryReadyCacheStats()
-	if hits != 1 || misses != 1 {
-		t.Fatalf("before mutation: hits=%d misses=%d want 1/1", hits, misses)
-	}
+	qrdAssertCacheStats(t, connector, 1, 1)
 
 	// Append 2 more post documents -> CollectionStateToken changes -> cache must invalidate!
 	const baseUS int64 = 1725494400_000_000
@@ -681,7 +701,9 @@ func TestQueryReadyCacheInvalidationCloseReopen(t *testing.T) {
 		t.Fatalf("after InsertBatch post count = %d, want %d", after, before+2)
 	}
 	hits2, misses2 := connector.QueryReadyCacheStats()
-	if misses2 < 2 {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		qrdAssertNoCacheActivity(t, hits2, misses2)
+	} else if misses2 < 2 {
 		t.Fatalf("expected cache rebuild (misses >= 2) after token change, got hits=%d misses=%d", hits2, misses2)
 	}
 
@@ -753,7 +775,9 @@ func TestQueryReadyConcurrentDispatchRace(t *testing.T) {
 		t.Fatalf("concurrent query error: %v", err)
 	}
 	hits, misses := connector.QueryReadyCacheStats()
-	if misses == 0 || hits == 0 {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		qrdAssertNoCacheActivity(t, hits, misses)
+	} else if misses == 0 || hits == 0 {
 		t.Fatalf("expected cache reuse under concurrency, got hits=%d misses=%d", hits, misses)
 	}
 }
@@ -1231,18 +1255,13 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 		if err := dbLarge.QueryRowContext(ctx, "EXPLAIN ANALYZE "+q1).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 			t.Fatalf("EXPLAIN ANALYZE with large MaxScanDocs: %v", err)
 		}
-		if !strings.Contains(notes, "QueryReadyColumnGeneration") {
-			t.Fatalf("expected QueryReadyColumnGeneration route with WithMaxScanDocs(1<<40), got notes=%q", notes)
-		}
+		qrdAssertAnalyzeScanPath(t, notes, tdbsql.ColumnarPathQueryReadyGeneration)
 		rows, err := dbLarge.QueryContext(ctx, q1)
 		if err != nil {
 			t.Fatalf("SELECT q1 with large MaxScanDocs: %v", err)
 		}
 		rows.Close()
-		hits, misses := connector.QueryReadyCacheStats()
-		if hits+misses == 0 {
-			t.Fatalf("expected QueryReady cache activity with WithMaxScanDocs(1<<40), got hits=%d misses=%d", hits, misses)
-		}
+		qrdAssertCacheActivity(t, connector)
 
 		// Tight cap smaller than collection row count must fall back and fail closed
 		// with ErrScanLimitExceeded on either eager or deferred error paths.
@@ -1281,9 +1300,7 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 		if err := db.QueryRowContext(ctx, "EXPLAIN ANALYZE "+q2).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 			t.Fatalf("EXPLAIN ANALYZE q2: %v", err)
 		}
-		if !strings.Contains(notes, "QueryReadyColumnGeneration") {
-			t.Fatalf("q2 expected QueryReadyColumnGeneration, got notes=%q", notes)
-		}
+		qrdAssertAnalyzeScanPath(t, notes, tdbsql.ColumnarPathQueryReadyGeneration)
 		rows, err := db.QueryContext(ctx, q2)
 		if err != nil {
 			t.Fatalf("SELECT q2: %v", err)
@@ -1306,10 +1323,7 @@ func TestQueryReadyDispatchReviewFixes(t *testing.T) {
 		if q2Count == 0 {
 			t.Fatalf("q2 returned 0 rows")
 		}
-		hits, misses := connector.QueryReadyCacheStats()
-		if hits+misses == 0 {
-			t.Fatalf("q2 did not use QueryReady cache: hits=%d misses=%d", hits, misses)
-		}
+		qrdAssertCacheActivity(t, connector)
 
 		// Verify q1 with event != '' excludes empty group on both auto_aggregate_metadata and off.
 		q1NonEmpty := `SELECT data.commit.collection AS event, count() AS count FROM bluesky AS data WHERE data.commit.collection != '' GROUP BY event ORDER BY count DESC, event ASC`
@@ -1592,7 +1606,9 @@ func TestQueryReadySQLSkipsColdWideTableQRBG(t *testing.T) {
 		t.Fatalf("six-column aliased vs wide query mismatch: got=%v want=%v", got2, got)
 	}
 	hits2, misses2 := connector.QueryReadyCacheStats()
-	if hits2+misses2 <= beforeSixHits+beforeSixMisses {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		qrdAssertNoCacheActivity(t, hits2, misses2)
+	} else if hits2+misses2 <= beforeSixHits+beforeSixMisses {
 		t.Fatalf("expected 6-column distinct-name/path table (<12 declared columns) to use QueryReady cache, before=(%d,%d) after=(%d,%d)",
 			beforeSixHits, beforeSixMisses, hits2, misses2)
 	}

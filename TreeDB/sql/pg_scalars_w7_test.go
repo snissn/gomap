@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"testing"
+	_ "time/tzdata" // Exercise named zones and DST even on hosts without an IANA database.
 
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )

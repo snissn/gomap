@@ -109,10 +109,17 @@ func TestCachedRangeReaderAt_ParallelPrefetchAndReadAt_25msRTT(t *testing.T) {
 	backend := objstore.NewHTTPBackend(srv.URL, client, nil)
 
 	// 1. Serial ReadAt (PrefetchConcurrency: 1) vs Parallel ReadAt (PrefetchConcurrency: 8).
+	// Both timed readers populate independent cold disk caches. Sharing
+	// one would warm the parallel run and eliminate the origin requests.
+	serialDisk, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache serial: %v", err)
+	}
 	serialReader, err := objstore.NewCachedRangeReaderAt(backend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
 		BlockSize:           objstore.DefaultBlockSize,
 		PrefetchBlocks:      15, // 2 MiB per serial Range GET (matches parallel chunk size)
 		PrefetchConcurrency: 1,
+		DiskCache:           serialDisk,
 		RAMCache:            objstore.NewSharedRangeBlockCache(32 << 20),
 		ETag:                etag,
 	})

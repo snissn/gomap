@@ -10,6 +10,7 @@ import (
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -37,6 +38,7 @@ func TestNativeOrdinaryInsertHistoryExpiry(t *testing.T) {
 // Close and fresh reopen identical for the BSON and trusted projection routes.
 func testNativeOrdinaryInsertHistoryExpiry(t *testing.T, meta *CollectionMeta, id, document []byte,
 	insert func(*Collection) ([][]byte, CollectionInsertStats, error), verifyTyped func(*Collection, bool),
+	setup ...func(*testing.T, *treedb.DB, *backenddb.DB),
 ) CollectionInsertStats {
 	t.Helper()
 	dir := t.TempDir()
@@ -56,6 +58,9 @@ func testNativeOrdinaryInsertHistoryExpiry(t *testing.T, meta *CollectionMeta, i
 	backend, err := owner.NativeSemanticBackend()
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, configure := range setup {
+		configure(t, owner, backend)
 	}
 	manager := NewCollectionManager(backend)
 	managerOpen := true

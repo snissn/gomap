@@ -558,6 +558,12 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 		}
 	}
 
+	// Compaction may skip GC and leave a valid pre-compaction fallback.
+	// Make both durable roots depend on the generation we are about to damage.
+	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+
 	// Capture live manifest refs before closing so we target genuinely live .tca blocks.
 	liveRefs := columnManifestAssetRefsForCollectionM12A(t, db, col)
 	if len(liveRefs) == 0 {
