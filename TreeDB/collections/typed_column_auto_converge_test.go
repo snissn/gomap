@@ -314,69 +314,89 @@ func TestTypedColumnAutoConverge_IdleTailMerge(t *testing.T) {
 			_ = d.Close()
 		}()
 
-		col := tieredCompactCreateCollection(t, mgr, "ac3_idle_tail_multi", tieredCompactTypedStorageConfig(nil))
-
+		ctx := context.Background()
 		const quiesce = 80 * time.Millisecond
-		ctrl, err := col.StartBackgroundColumnCompaction(context.Background(), BackgroundColumnCompactionConfig{
+		cfg := BackgroundColumnCompactionConfig{
 			L0CompactThresholdParts: 4,
 			TargetMergedPartRows:    500,
 			IdleQuiesceDelay:        quiesce,
 			IdleTailMerge:           true,
 			PollInterval:            15 * time.Millisecond,
 			DisableEagerGC:          true,
-		})
-		if err != nil {
-			t.Fatalf("StartBackgroundColumnCompaction: %v", err)
 		}
-		defer ctrl.Stop()
-
-		// Insert 2 L0 parts (below L0CompactThresholdParts=4).
-		for b := 0; b < 2; b++ {
-			ids, docs := tieredCompactMakeBatch(b*20+1, 20)
-			if _, err := col.InsertBatch(ids, docs); err != nil {
-				t.Fatalf("InsertBatch(%d): %v", b, err)
+		loadParts := func(t *testing.T, name string) *Collection {
+			t.Helper()
+			col := tieredCompactCreateCollection(t, mgr, name, tieredCompactTypedStorageConfig(nil))
+			// Insert two L0 parts below the ordinary compaction threshold.
+			for b := 0; b < 2; b++ {
+				ids, docs := tieredCompactMakeBatch(b*20+1, 20)
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch(%d): %v", b, err)
+				}
 			}
-			ctrl.NotifyWrite()
+			return col
 		}
-
-		// Keep signaling write activity across several poll ticks: idle tail
-		// merge MUST stay deferred while writes remain active.
-		activeEnd := time.Now().Add(quiesce + 30*time.Millisecond)
-		for time.Now().Before(activeEnd) {
-			ctrl.NotifyWrite()
-			ctrl.Trigger()
-			time.Sleep(15 * time.Millisecond)
-		}
-		if st := ctrl.Stats(); st.CompactionsPerformed != 0 || st.IdleTailMerges != 0 {
-			t.Fatalf("idle tail merge fired while writes were active: %+v", st)
-		}
-
-		// Stop signaling writes -> after IdleQuiesceDelay, idle tail merge runs.
-		ac3WaitUntil(t, 10*time.Second, "idle tail merge of 2 sub-threshold parts", func() bool {
-			st := ctrl.Stats()
-			return st.IdleTailMerges >= 1 && st.CompactionsPerformed >= 1
-		})
-
-		parts, err := col.InspectTypedColumnPartMetadata(context.Background())
-		if err != nil {
-			t.Fatalf("InspectTypedColumnPartMetadata: %v", err)
-		}
-		if len(parts) != 1 || parts[0].Rows != 40 {
-			t.Fatalf("expected 1 merged ZSTD part with 40 rows after idle tail merge, got %+v", parts)
-		}
-		for colName, codec := range parts[0].ColumnCodecs {
-			if codec != typedcolumn.CompressionZSTD {
-				t.Fatalf("column %q codec=%v want ZSTD after idle tail merge", colName, codec)
+		checkMerged := func(t *testing.T, col *Collection) {
+			t.Helper()
+			parts, err := col.InspectTypedColumnPartMetadata(ctx)
+			if err != nil {
+				t.Fatalf("InspectTypedColumnPartMetadata: %v", err)
+			}
+			if len(parts) != 1 || parts[0].Rows != 40 {
+				t.Fatalf("expected 1 merged ZSTD part with 40 rows after idle tail merge, got %+v", parts)
+			}
+			for colName, codec := range parts[0].ColumnCodecs {
+				if codec != typedcolumn.CompressionZSTD {
+					t.Fatalf("column %q codec=%v want ZSTD after idle tail merge", colName, codec)
+				}
 			}
 		}
 
-		// Wait across several more poll ticks to verify zero busy-looping once converged.
-		beforeStable := ctrl.Stats()
-		time.Sleep(100 * time.Millisecond)
-		afterStable := ctrl.Stats()
-		if afterStable.IdleTailMerges != beforeStable.IdleTailMerges || afterStable.CompactionsPerformed != beforeStable.CompactionsPerformed {
-			t.Fatalf("idle tail merge spun after convergence: before=%+v after=%+v", beforeStable, afterStable)
-		}
+		t.Run("CycleBoundary", func(t *testing.T) {
+			col := loadParts(t, "ac3_idle_tail_boundary")
+			cycleCfg, err := normalizeBackgroundColumnCompactionConfig(col.currentMeta(), cfg)
+			if err != nil {
+				t.Fatalf("normalizeBackgroundColumnCompactionConfig: %v", err)
+			}
+			ctrl := &BackgroundColumnCompactionController{collection: col, cfg: cycleCfg, ctx: ctx}
+			ctrl.NotifyWrite()
+			lastWrite := time.Unix(0, ctrl.lastWriteUnixNano.Load())
+			for _, elapsed := range []time.Duration{0, quiesce / 2, quiesce - time.Nanosecond} {
+				ctrl.runCycleAt(lastWrite.Add(elapsed))
+				if st := ctrl.Stats(); st.CompactionsPerformed != 0 || st.IdleTailMerges != 0 {
+					t.Fatalf("idle tail merge fired %v after the last write: %+v", elapsed, st)
+				}
+			}
+
+			ctrl.runCycleAt(lastWrite.Add(quiesce))
+			if st := ctrl.Stats(); st.CompactionsPerformed != 1 || st.IdleTailMerges != 1 {
+				t.Fatalf("expected one idle tail merge at the %v quiescence boundary: %+v", quiesce, st)
+			}
+			checkMerged(t, col)
+		})
+
+		t.Run("BackgroundWorker", func(t *testing.T) {
+			col := loadParts(t, "ac3_idle_tail_multi")
+			ctrl, err := col.StartBackgroundColumnCompaction(ctx, cfg)
+			if err != nil {
+				t.Fatalf("StartBackgroundColumnCompaction: %v", err)
+			}
+			defer ctrl.Stop()
+
+			ac3WaitUntil(t, 10*time.Second, "idle tail merge of 2 sub-threshold parts", func() bool {
+				st := ctrl.Stats()
+				return st.IdleTailMerges >= 1 && st.CompactionsPerformed >= 1
+			})
+			checkMerged(t, col)
+
+			// Wait across several more poll ticks to verify zero busy-looping once converged.
+			beforeStable := ctrl.Stats()
+			time.Sleep(100 * time.Millisecond)
+			afterStable := ctrl.Stats()
+			if afterStable.IdleTailMerges != beforeStable.IdleTailMerges || afterStable.CompactionsPerformed != beforeStable.CompactionsPerformed {
+				t.Fatalf("idle tail merge spun after convergence: before=%+v after=%+v", beforeStable, afterStable)
+			}
+		})
 	})
 
 	t.Run("RecompressesSingleMinLZTailPartWithoutSpinning", func(t *testing.T) {

@@ -1582,12 +1582,20 @@ func isBackgroundCompactionBenignCancelErr(err error) bool {
 }
 
 func (ctrl *BackgroundColumnCompactionController) runCycle() {
+	ctrl.runCycleAt(time.Time{})
+}
+
+// runCycleAt uses an explicit timestamp when provided. A zero timestamp samples
+// the current time after checking whether the collection can run a cycle.
+func (ctrl *BackgroundColumnCompactionController) runCycleAt(now time.Time) {
 	c := ctrl.collection
 	if c == nil || c.db == nil || c.db.IsClosing() {
 		return
 	}
 
-	now := time.Now()
+	if now.IsZero() {
+		now = time.Now()
+	}
 	writeActive := ctrl.IsWriteActive(now)
 
 	summary, err := c.countUncompactedL0Generations(
