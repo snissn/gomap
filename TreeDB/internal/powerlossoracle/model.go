@@ -151,7 +151,13 @@ func isProcessLocalLockFile(name string) bool {
 // observed volatile entry into overlayDetached so the producer's subsequent
 // NamespaceRename/NamespaceUnlink callback preserves inode and sync state.
 func isTransientStagingFile(name string) bool {
-	return strings.HasPrefix(name, ".wal-ahead-") || strings.HasPrefix(name, "manifest.stage.tmp.")
+	if strings.HasPrefix(name, ".wal-ahead-") || strings.HasPrefix(name, "manifest.stage.tmp.") {
+		return true
+	}
+	// SaveRIDWatermark uses atomicfile.Write with an os.CreateTemp suffix.
+	// A missing published watermark must still fail capture.
+	suffix, ok := strings.CutPrefix(name, "vlog_rid_watermark.json.tmp.")
+	return ok && suffix != "" && strings.Trim(suffix, "0123456789") == ""
 }
 
 func captureExcluding(root string, excluded ...string) (*Model, error) {
