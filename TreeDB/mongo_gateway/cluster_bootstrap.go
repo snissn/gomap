@@ -372,11 +372,25 @@ type ClusterBootstrapServer struct {
 	closeErr  error
 }
 
+type clusterBootstrapRaftTiming struct {
+	heartbeatTimeout   time.Duration
+	electionTimeout    time.Duration
+	leaderLeaseTimeout time.Duration
+}
+
 // OpenClusterBootstrap validates cfg, opens durable per-replica TreeDB + Raft
 // state and durable 2PC WALs, waits for initial shard leader election, starts
 // configured protocol/metrics listeners, and returns the running cluster.
 // On any initialization error, all partially opened resources are cleanly closed.
-func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *ClusterBootstrapServer, retErr error) {
+func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (*ClusterBootstrapServer, error) {
+	return openClusterBootstrap(ctx, cfg, clusterBootstrapRaftTiming{
+		heartbeatTimeout:   150 * time.Millisecond,
+		electionTimeout:    150 * time.Millisecond,
+		leaderLeaseTimeout: 100 * time.Millisecond,
+	})
+}
+
+func openClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig, timing clusterBootstrapRaftTiming) (_ *ClusterBootstrapServer, retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -593,9 +607,9 @@ func OpenClusterBootstrap(ctx context.Context, cfg ClusterBootstrapConfig) (_ *C
 
 			raftCfg := hraft.DefaultConfig()
 			raftCfg.LocalID = hraft.ServerID(p.nodeID)
-			raftCfg.HeartbeatTimeout = 150 * time.Millisecond
-			raftCfg.ElectionTimeout = 150 * time.Millisecond
-			raftCfg.LeaderLeaseTimeout = 100 * time.Millisecond
+			raftCfg.HeartbeatTimeout = timing.heartbeatTimeout
+			raftCfg.ElectionTimeout = timing.electionTimeout
+			raftCfg.LeaderLeaseTimeout = timing.leaderLeaseTimeout
 			raftCfg.CommitTimeout = 10 * time.Millisecond
 			raftCfg.TrailingLogs = 32
 			raftCfg.LogOutput = io.Discard

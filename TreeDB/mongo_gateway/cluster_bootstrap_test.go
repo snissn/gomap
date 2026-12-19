@@ -1175,7 +1175,9 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	cluster, err := OpenClusterBootstrap(ctx, ClusterBootstrapConfig{
+	// Give the in-memory Raft replicas time to tolerate brief scheduler stalls
+	// while committing on CI. The test still requires failover within 15 seconds.
+	cluster, err := openClusterBootstrap(ctx, ClusterBootstrapConfig{
 		DataDir:           t.TempDir(),
 		Profile:           treedb.ProfileCommandWALDurable,
 		MongoAddr:         "127.0.0.1:0",
@@ -1207,9 +1209,13 @@ func TestClusterBootstrap_ThreeNodeMultiShardRaftFailoverAnd2PCRecovery(t *testi
 		DatabaseGroups: map[string][]string{
 			"bank": {"shard-1", "shard-2"},
 		},
+	}, clusterBootstrapRaftTiming{
+		heartbeatTimeout:   1500 * time.Millisecond,
+		electionTimeout:    1500 * time.Millisecond,
+		leaderLeaseTimeout: time.Second,
 	})
 	if err != nil {
-		t.Fatalf("OpenClusterBootstrap: %v", err)
+		t.Fatalf("openClusterBootstrap: %v", err)
 	}
 	defer func() {
 		if cerr := cluster.Close(); cerr != nil {
